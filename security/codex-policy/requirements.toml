@@ -1,0 +1,9 @@
+[permissions.filesystem]
+deny_read = [
+  "/home/box/.codex/auth.json",
+  "/home/box/.pi/agent/auth.json",
+  "/home/box/.claude.json",
+  "/home/box/.claude/.credentials.json",
+  "/home/box/.bb-machines/*/auth.json",
+  "/home/box/.bb-machines/bb.local-38886/auth.json",
+]

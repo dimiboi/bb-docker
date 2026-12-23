@@ -1,0 +1,50 @@
+{
+  "sandbox": {
+    "enableWeakerNestedSandbox": true,
+    "autoAllowBashIfSandboxed": true,
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "filesystem": {
+      "denyRead": [
+        "~/.codex/auth.json",
+        "~/.pi/agent/auth.json",
+        "~/.claude.json",
+        "~/.bb-machines/*/auth.json",
+        "~/.bb-machines/bb.local-38886/auth.json",
+        "~/.claude/.credentials.json"
+      ]
+    },
+    "credentials": {
+      "files": [
+        {
+          "path": "~/.config/gh/hosts.yml",
+          "mode": "mask",
+          "extract": "oauth_token:\\s*(\\S+)",
+          "maskDuplicates": true,
+          "onExtractNoMatch": "deny",
+          "injectHosts": [
+            "api.github.com"
+          ]
+        }
+      ]
+    },
+    "network": {
+      "tlsTerminate": {},
+      "allowedDomains": [
+        "api.github.com"
+      ]
+    }
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/.codex/auth.json)",
+      "Read(~/.pi/agent/auth.json)",
+      "Read(~/.claude.json)",
+      "Read(~/.bb-machines/*/auth.json)",
+      "Read(~/.bb-machines/bb.local-38886/auth.json)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.config/gh/hosts.yml)"
+    ]
+  }
+}

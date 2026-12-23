@@ -1,0 +1,88 @@
+x-base: &base
+  image: bb-controller-local:0.52.0
+  pull_policy: never
+  init: true
+  volumes:
+    - ./data:/home/node
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1.5
+  mem_limit: 768m
+  memswap_limit: 768m
+  pids_limit: 256
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+services:
+  setup:
+    build:
+      context: .
+      network: host
+    <<: *base
+    container_name: bb-setup
+    command: ["start-bb"]
+    network_mode: none
+  bb:
+    <<: *base
+    container_name: bb
+    command: ["/bin/sh", "/etc/bb-box/recover.sh", "bb-server", "--server-bind-host", "0.0.0.0", "--server-port", "38886"]
+    networks:
+      default:
+        aliases: [bb.local]
+    group_add: ["${DOCKER_SOCKET_GID:?Set DOCKER_SOCKET_GID to the numeric group of /var/run/docker.sock}"]
+    volumes:
+      - ./data:/home/node
+      - ./security/recover.sh:/etc/bb-box/recover.sh:ro
+      - ./security/seccomp.json:/etc/bb-box/seccomp.json:ro
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+    depends_on:
+      setup:
+        condition: service_completed_successfully
+    environment:
+      BB_APP_URL: http://bb.local
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:38886:38886"
+  bb-security:
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    image: bb-local/security:v1
+    build:
+      context: ./security/loader
+      network: host
+    container_name: bb-security
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [MAC_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    mem_limit: 64m
+    volumes:
+      - type: bind
+        source: /sys/kernel/security/apparmor/.load
+        target: /aa/.load
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /sys/kernel/security/apparmor/profiles
+        target: /aa/profiles
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/entrypoint.sh", "check"]
+      interval: 30s
+      start_period: 12s
+      start_interval: 2s
+      timeout: 5s

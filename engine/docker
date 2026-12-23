@@ -1,0 +1,72 @@
+#!/usr/bin/python3 -I
+"""Bridge Docker's streaming connections through Claude's CONNECT proxy."""
+import base64
+import http.client
+import os
+import select
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import tempfile
+import contextlib
+from urllib.parse import unquote, urlsplit
+
+cli = "/usr/bin/docker"
+config = os.getenv("DOCKER_CONFIG") or os.path.expanduser("~/.docker")
+if os.getuid() != 1000 or not os.path.isdir(config) or os.access(config, os.W_OK):
+    os.execv(cli, [cli, *sys.argv[1:]])
+
+# Buildx records activity even for a remote builder. Keep sandbox writes temporary.
+def run():
+    if os.getenv("BUILDX_CONFIG"):
+        sys.exit(subprocess.call([cli, *sys.argv[1:]]))
+    with tempfile.TemporaryDirectory(prefix="bb-buildx-") as directory:
+        os.environ["BUILDX_CONFIG"] = directory
+        sys.exit(subprocess.call([cli, *sys.argv[1:]]))
+
+proxy = urlsplit(os.getenv("HTTPS_PROXY", ""))
+if (proxy.hostname != "127.0.0.1" or proxy.scheme != "http" or
+        os.getenv("DOCKER_HOST") or os.getenv("DOCKER_CONTEXT") or
+        subprocess.check_output([cli, "context", "show"]).strip() != b"dev-engine"):
+    run()
+
+headers = {}
+if proxy.username:
+    auth = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+    headers["Proxy-Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+
+class Tunnel(socketserver.BaseRequestHandler):
+    def handle(self):
+        proxy_conn = http.client.HTTPConnection(proxy.hostname, proxy.port, timeout=12)
+        try:
+            proxy_conn.set_tunnel("bb-engine", 2376, headers)
+            proxy_conn.connect()
+            upstream = proxy_conn.sock
+            upstream.settimeout(None)
+            peers = {self.request: upstream, upstream: self.request}
+            while peers:
+                for source in select.select(list(peers), [], [])[0]:
+                    data = source.recv(65536)
+                    if data:
+                        peers[source].sendall(data)
+                    else:
+                        target = peers.pop(source)
+                        with contextlib.suppress(OSError):
+                            target.shutdown(socket.SHUT_WR)
+        except ConnectionError:
+            pass
+        except OSError as exc:
+            print("Docker proxy:", exc, file=sys.stderr)
+        finally:
+            proxy_conn.close()
+
+tls = subprocess.check_output([cli, "context", "inspect", "dev-engine",
+                               "--format", "{{.Storage.TLSPath}}"], text=True).strip()
+with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Tunnel) as listener:
+    listener.daemon_threads = True
+    threading.Thread(target=listener.serve_forever, daemon=True).start()
+    os.environ.update(DOCKER_HOST="tcp://127.0.0.1:%s" % listener.server_address[1],
+                      DOCKER_TLS_VERIFY="1", DOCKER_CERT_PATH=tls + "/docker")
+    run()

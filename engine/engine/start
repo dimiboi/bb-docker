@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+if [ "$(id -u)" = 0 ]; then
+    # Split the local block list on whitespace without expanding globs.
+    set -f
+    for net in "${BB_BRIDGE_CIDR:?}" ${EXTRA_BLOCKED_CIDRS?}; do
+        if ! printf '%s\n' "$net" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}/([1-9]|[12][0-9]|3[0-2])$'; then
+            echo 'Expected an IPv4 network in CIDR notation' >&2
+            exit 1
+        fi
+    done
+    # Only the outer network namespace. A failed rule prevents startup.
+    export XTABLES_LOCKFILE=/tmp/xtables.lock
+    fw() { iptables -w 3 "$@"; }
+    fw -P INPUT DROP
+    fw -P FORWARD DROP
+    fw -P OUTPUT DROP
+    fw -F
+    fw -A INPUT -i lo -j ACCEPT
+    fw -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    fw -A INPUT -s "$BB_BRIDGE_CIDR" -p tcp --dport 2376 -j ACCEPT
+    fw -A OUTPUT -o lo -j ACCEPT
+    fw -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3 $EXTRA_BLOCKED_CIDRS; do
+        fw -A OUTPUT -d "$net" -j REJECT
+    done
+    fw -A OUTPUT -p tcp -m multiport --dports 80,443 -j ACCEPT
+    fw -A OUTPUT -j REJECT
+    exec setpriv --reuid=1000 --regid=1000 --clear-groups --bounding-set=-all,+setuid,+setgid /opt/engine/start
+fi
+[ "$(id -u)" = 1000 ]
+[ "$(awk '/^CapBnd:/{print $2}' /proc/self/status)" = 00000000000000c0 ]
+umask 077
+mkdir -p "$XDG_RUNTIME_DIR"
+exec rootlesskit --net=slirp4netns --mtu=1500 --port-driver=builtin --disable-host-loopback \
+    --copy-up=/etc --copy-up=/run -p 0.0.0.0:2376:2376/tcp \
+    dockerd --host="$DOCKER_HOST" --host=tcp://0.0.0.0:2376 \
+    --tlsverify --tlscacert=/engine-tls/ca.pem --tlscert=/engine-tls/server.pem --tlskey=/engine-tls/server-key.pem \
+    --storage-driver=vfs --feature containerd-snapshotter=false --log-driver=local \
+    --default-address-pool base=10.180.0.0/16,size=24 --bip=10.179.0.1/24

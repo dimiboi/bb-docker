@@ -1,0 +1,13 @@
+# Third-party notices
+
+## Moby security profiles
+
+The worker policies are adapted from [Moby AppArmor v0.2.1](https://github.com/moby/profiles/tree/apparmor/v0.2.1) and [Moby seccomp v0.2.3](https://github.com/moby/profiles/tree/seccomp/v0.2.3). Copyright The Moby Authors. The [Apache License 2.0](MOBY-LICENSE.txt) for those sources is included here.
+
+- [Worker AppArmor profile](../security/loader/policy) changes the profile name, peer rules and permitted mount operations for nested sandboxes.
+- [Worker seccomp profile](../security/seccomp.json) adds selected namespace operations for nested sandboxes.
+- [Engine generator](../engine/generate.py) produces further modified profiles for the rootless development daemon.
+
+## Dependencies
+
+[BB](https://getbb.app), [BB Box](https://github.com/ahkohd/bb-box), [the pinned fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8), Docker, the agent CLIs and external model services are separate projects. Review their terms and licenses before redistributing binaries, images or model weights. This example includes deployment files and references to upstream software.

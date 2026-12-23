@@ -1,0 +1,75 @@
+name: bb-engine
+services:
+  policy:
+    container_name: bb-engine-policy
+    build: ./loader
+    image: bb-local/engine-policy:v1
+    pull_policy: never
+    network_mode: none
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [MAC_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - /sys/kernel/security/apparmor/.load:/aa/.load:rw
+      - /sys/kernel/security/apparmor/profiles:/aa/profiles:ro
+    healthcheck:
+      test: ["CMD", "/entrypoint.sh", "check"]
+      interval: 30s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 5s
+    mem_limit: 64m
+    pids_limit: 16
+    logging: {driver: local}
+  engine:
+    container_name: bb-engine
+    image: bb-local/engine:29.6.2
+    pull_policy: never
+    build:
+      context: ./engine
+      network: host
+    depends_on:
+      policy: {condition: service_healthy}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cpus: 1.5
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 512
+    networks: [bb]
+    environment:
+      BB_BRIDGE_CIDR: "${BB_BRIDGE_CIDR:?Set BB_BRIDGE_CIDR to the IPv4 subnet of bb_default}"
+      EXTRA_BLOCKED_CIDRS: "${EXTRA_BLOCKED_CIDRS?Set EXTRA_BLOCKED_CIDRS to additional local IPv4 ranges or an empty string}"
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, SETPCAP, NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun:rw"]
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    security_opt:
+      - apparmor=bb-rootless-v1
+      - seccomp=./seccomp.json
+      - systempaths=unconfined
+    volumes:
+      - data:/home/rootless/.local/share/docker
+      - ./server:/engine-tls:ro
+    tmpfs:
+      - /tmp:mode=1777,size=128m
+      - /run:uid=1000,gid=1000,mode=755,size=64m
+      - /var/lib/docker:size=1m
+    healthcheck:
+      test: ["CMD","setpriv","--reuid=1000","--regid=1000","--clear-groups","--bounding-set=-all,+setuid,+setgid","docker","-H","unix:///run/user/1000/docker.sock","info","--format","{{.ServerVersion}}"]
+      interval: 45s
+      start_interval: 3s
+      start_period: 25s
+      timeout: 8s
+    logging: {driver: local}
+networks:
+  bb:
+    external: true
+    name: bb_default
+volumes:
+  data:

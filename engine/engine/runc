@@ -1,0 +1,8 @@
+#!/bin/sh
+i=$#
+while [ "$i" -gt 0 ]; do
+ a=$1; shift; set -- "$@" "$a"
+ case "$a" in create|run) set -- "$@" --no-new-keyring;; esac
+ i=$((i-1))
+done
+exec /usr/local/bin/runc "$@"

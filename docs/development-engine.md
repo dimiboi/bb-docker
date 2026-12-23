@@ -1,0 +1,132 @@
+# Give agents a Docker engine for tests
+
+[Overview](../README.md) · [Security model](security.md) · [Maintenance](operations.md)
+
+This optional Compose project lets a worker run Docker builds and application tests without mounting the host socket. The test daemon runs in a sibling container on the Docker host. All development clients share that daemon. Anyone holding a client certificate and key can control it.
+
+## Why a sibling?
+
+Running another container runtime directly inside the worker conflicted with its sandbox. In the reference tests, rootless Podman eventually assembled an image, but running it and building a Dockerfile with `RUN` failed at nested procfs. A separate service keeps the extra permissions away from the editor, agents and project tools. It also lets the engine restart without restarting the BB server.
+
+[The image](../engine/engine/Dockerfile) starts from Docker's rootless DinD image. The [startup script](../engine/engine/start) installs firewall rules, changes to UID 1000 and starts RootlessKit with slirp4netns and host loopback disabled. The outer init retains startup capabilities. The RootlessKit parent has zero effective capabilities and a SETUID/GID bounding set. The nested daemon uses VFS and its own address pools. VFS avoids relying on overlay mounts inside another container. It copies filesystem layers, which can increase build time and disk usage. Monitor the engine volume if you build large images. This is a custom Linux configuration with a shared kernel. Review [the exceptions](security.md) before use.
+
+## Prepare the deployment
+
+Run commands from the project root on the Docker host. Define `worker` as in [installation](installation.md). The root project must already provide the `bb_default` network and `bb-local/security:v1` loader base image. You also need Bash, Python 3, OpenSSL, `/dev/net/tun` and UID 1000 ownership of the server key directory. The worker needs Docker CLI, Buildx, Compose, OpenSSL and Python 3.
+
+```sh
+docker network inspect bb_default --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
+docker image inspect bb-local/security:v1 --format '{{.Id}}'
+test -c /dev/net/tun
+id -u
+docker exec -u box "$worker" sh -ec '
+  /usr/bin/docker --version
+  /usr/bin/docker buildx version
+  /usr/bin/docker compose version
+  openssl version
+  python3 --version
+'
+```
+
+Create a private `engine/.env` file with both settings below. Replace the example subnet with the IPv4 subnet of `bb_default` from the inspection above.
+
+```dotenv
+BB_BRIDGE_CIDR=172.20.0.0/16
+EXTRA_BLOCKED_CIDRS=
+```
+
+The bridge subnet controls which clients can reach the Docker API. Review the [built-in outbound blocks](../engine/engine/start) and add any other local networks to `EXTRA_BLOCKED_CIDRS` as a space-separated list of IPv4 CIDRs. Include any custom blocks from a previous installation. Leave the value empty only if the built-in blocks cover all your local ranges. Compose requires an explicit choice.
+
+- Check that the inner networks `10.179.0.0/24` and `10.180.0.0/16` do not overlap required destinations.
+- Check the worker label in `engine/certs.sh`. Its selector must match exactly one running machine. The reference scripts assume the `box` account and Docker CLI location above.
+- Run certificate generation as the host account with UID 1000 on this rootful, non-remapped Docker installation. The rootless daemon needs read access to the private server key. Adapt ownership deliberately on other systems. Do not make keys world-readable.
+
+## Start the daemon
+
+The first command generates `engine/seccomp.json` and `engine/loader/policy` from the main profiles. Review both before building. Run `init` only for a new CA. Keep the private issuer directory out of all images, containers and repositories.
+
+```sh
+(
+  set -e
+  cd engine
+  umask 077
+  python3 generate.py
+  bash certs.sh init
+  docker compose -p bb-engine config -q
+  docker compose -p bb-engine build
+  docker compose -p bb-engine up -d --wait
+  docker compose -p bb-engine ps
+)
+```
+
+The `policy` service installs `bb-rootless-v1`. The `engine` service waits for its health check. Compose mounts the server certificate directory read-only and stores daemon state in `bb-engine_data`. Only `bb_default` exposes TCP 2376. No host port is published.
+
+## Provision the worker
+
+The worker and daemon have independent lifecycles. A network endpoint lets a replacement worker reconnect without sharing a host socket or mounting host directories. Other services on the bridge can reach the same endpoint, so the daemon requires a trusted client certificate.
+
+The client step creates a private key inside the worker, signs its request with the host-side CA and installs a context named `dev-engine`. It refuses to overwrite an existing context.
+
+```sh
+bash engine/certs.sh client
+docker exec -u box "$worker" /usr/bin/docker context use dev-engine
+docker exec -u box "$worker" /usr/bin/docker info --format '{{.ServerVersion}} {{.Driver}} {{.SecurityOptions}}'
+```
+
+Expect VFS and rootless mode. The engine's own health check uses a local Unix socket. The worker-side check verifies DNS, TCP connectivity and mutual TLS too.
+
+### Support sandboxed clients
+
+Buildx records activity under the Docker configuration directory even when the daemon is remote. The [wrapper](../engine/docker) gives it temporary writable state in read-only sandboxes. Docker's streaming commands can also attempt a direct connection from Claude's isolated network. The wrapper opens a per-command loopback listener and tunnels encrypted traffic through Claude's HTTP CONNECT proxy. The server certificate includes both `bb-engine` and `127.0.0.1` for this reason.
+
+Install the wrapper only if the real CLI is `/usr/bin/docker`. The command refuses to overwrite another wrapper. Install the [Claude launcher](agents.md#bb-cli-and-child-threads) for Claude integration. Open a new session afterward.
+
+```sh
+docker exec -i -u root "$worker" sh -ec '
+  test -x /usr/bin/docker
+  test ! -e /usr/local/bin/docker
+  install -m 0755 /dev/stdin /usr/local/bin/docker
+' < engine/docker
+```
+
+## Test from inside the worker
+
+Run these commands in the agent's terminal. Check that `docker context show` prints `dev-engine`. Avoid explicit `--context` or `DOCKER_HOST` overrides in Claude as they can override the relay. The following test creates its own temporary directory, builds a tiny HTTP service, fetches it over Compose DNS, then cleans up the test project.
+
+```sh
+(
+  set -eu
+  test "$(docker context show)" = dev-engine
+  work=$(mktemp -d)
+  cd "$work"
+  export COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
+  trap 'docker compose down --rmi local; rm -f Dockerfile compose.yaml; rmdir "$work"' EXIT
+  cat > Dockerfile <<'EOF'
+FROM busybox:1.37.0-musl
+RUN mkdir /www && echo ready >/www/index.html
+CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
+EOF
+  cat > compose.yaml <<'EOF'
+services:
+  app:
+    build: .
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  probe:
+    image: busybox:1.37.0-musl
+    command: ["wget", "-qO-", "http://app:8080"]
+EOF
+  docker compose up -d --build --wait app
+  docker compose run --rm -T --no-deps probe
+  docker compose exec -T app cat /www/index.html
+)
+```
+
+Both checks should print `ready`. The daemon keeps shared base images and build cache. Do not run a global prune on a shared engine.
+
+## Adapt a real project
+
+The Docker client sends a build context to the daemon. A bind mount such as `.:/app` resolves on the daemon's filesystem and will miss the worker checkout. Use `COPY` with a restrictive `.dockerignore`, `docker cp`, or a named volume. Test with a sibling service on the Compose network. Published app ports remain inside the engine's network namespace. A browser on the laptop cannot use the worker's `localhost` to reach them.

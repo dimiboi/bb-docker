@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""Allow BB's session relay and the dev engine through Claude's Linux proxy."""
+import json
+import os
+import re
+import sys
+
+cli = os.path.expanduser("~/.local/bin/claude")
+args = sys.argv[1:]
+match = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/?", os.getenv("BB_SERVER_URL", ""))
+if match and os.getenv("BB_THREAD_TOKEN") and "--settings" in args:
+    i = args.index("--settings") + 1
+    if i < len(args) and args[i].lstrip().startswith("{"):
+        settings = json.loads(args[i])
+        network = settings.setdefault("sandbox", {}).setdefault("network", {})
+        network.setdefault("allowedDomains", []).append("127.0.0.1:" + match[1])
+        # Only the BB CLI should use Node's HTTP proxy for loopback.
+        command = """test -n "$CLAUDE_ENV_FILE" && printf '%s\\n' 'bb() { NO_PROXY= no_proxy= NODE_USE_ENV_PROXY=1 "$BB_CLI" "$@"; }' >> "$CLAUDE_ENV_FILE" """
+        thread = os.getenv("BB_THREAD_ID", "")
+        if re.fullmatch(r"thr_[A-Za-z0-9_-]+", thread):
+            command = command.replace("'bb() {", "'export BB_THREAD_ID=" + thread + "' 'bb() {")
+        if os.path.isfile("/usr/local/bin/docker"):
+            network["allowedDomains"].extend(["bb-engine:2376", "auth.docker.io:443"])
+        settings.setdefault("hooks", {}).setdefault("SessionStart", []).append(
+            {"hooks": [{"type": "command", "command": command}]})
+        args[i] = json.dumps(settings)
+os.execv(cli, [cli, *args])
