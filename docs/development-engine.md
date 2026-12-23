@@ -135,7 +135,7 @@ EOF
 )
 ```
 
-Both checks should print `ready`. The daemon keeps shared base images and build cache. Do not run a global prune on a shared engine.
+Both checks should print `ready`. A real task follows the same pattern. For example, an agent fixing a database query builds the app with `COPY`, starts it and PostgreSQL with Compose, checks `http://app:8080` from a test container on the same network, then removes the stack. The daemon keeps shared base images and build cache. Do not run a global prune on a shared engine.
 
 ## Adapt a real project
 

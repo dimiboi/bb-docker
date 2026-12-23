@@ -2,9 +2,11 @@
 *
 !*/
 !/.gitignore
+!/AGENTS.md
 !/.dockerignore
 !/Dockerfile
 !/README.md
+!/LICENSE
 !/docker-compose.yaml
 !/.deploy.env.example
 !/.github/workflows/validate.yaml
@@ -25,7 +27,6 @@
 !/vm/worker.sh
 !/vm/check.sh
 !/docs/vm.md
-!/docs/MOBY-LICENSE.txt
 !/docs/agents.md
 !/docs/box.example.json
 !/docs/development-engine.md

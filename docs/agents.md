@@ -23,9 +23,11 @@ Sign in interactively as `box` using each provider you intend to use. Examples i
 
 ## Codex
 
-Use Auto or Accept Edits in BB. Set `sandbox_mode = "workspace-write"` in the top-level section of the worker's `~/.codex/config.toml`. BB also supplies a policy on each turn. The tested provider enabled network access in workspace mode.
+Use Auto or Accept Edits in BB. Full Access turns off the command sandbox. Set `sandbox_mode = "workspace-write"` in the top-level section of the worker's `~/.codex/config.toml`. BB also supplies a policy on each turn. The tested provider enabled network access in workspace mode.
 
-Review [requirements.toml](../security/codex-policy/requirements.toml). It denies reads of known Codex, Claude, Pi and BB machine authentication files. Check the actual enrollment paths on your machine. The explicit GitHub exception is intentional. Add `/home/box/.config/gh/hosts.yml` to the deny list if file secrecy matters more than direct GitHub CLI access.
+Review [requirements.toml](../security/codex-policy/requirements.toml). It denies reads of known Codex, Claude, Pi and BB machine authentication files. Check the actual enrollment paths on your machine. In Auto tests, five protected files stayed unreadable while Codex sign-in, workspace writes, `bb status` and child-thread creation worked. Leaving the [GitHub CLI token readable](security.md#credential-exposure) restored authenticated `gh` and Git access. Add `/home/box/.config/gh/hosts.yml` to the deny list if file secrecy matters more than direct GitHub CLI access.
+
+The experimental Codex credential broker stayed disabled. It masked synthetic environment tokens in controlled tests, but automatic file masking failed and BB's per-turn workspace policy overrode the profile that added the authorization header. A forced shell snapshot failure and a live BB test each exposed a synthetic token.
 
 On a new worker, install the managed file as root. The command refuses to overwrite an existing policy. Merge existing requirements manually.
 
@@ -39,9 +41,11 @@ docker exec -i -u root "$worker" sh -ec '
 
 ## Claude Code
 
-[User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. GitHub token masking targets `api.github.com`. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Review `autoAllowBashIfSandboxed` before using this policy.
+[User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. GitHub token masking targets `api.github.com`. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Managed settings take precedence over the settings BB passes to each session, which can otherwise relax that fallback. Review `autoAllowBashIfSandboxed` before using this policy.
 
-Under the tested Docker policies, Linux rejected the fresh procfs mount requested by the inner sandbox. `enableWeakerNestedSandbox` allows the outer Bubblewrap step to reuse the existing procfs. Commands may see other worker processes in `/proc`. If a stricter configuration works on your host, keep it and test both filesystem and network behavior.
+The example [reuses the worker's procfs](security.md#worker). Its shell read restrictions and native file tool rules are separate. Keep both lists in sync when login paths change.
+
+In Auto tests, network filtering stayed active. Web search, documentation fetches, package registry queries and authenticated GitHub API calls worked with the GitHub token masked. Auto evaluated requests for additional destinations per command. Results can change with the command, provider version and policy.
 
 Merge the example into existing settings to preserve other preferences. For a fresh installation these commands stop at existing files.
 
@@ -60,7 +64,9 @@ docker exec -i -u root "$worker" sh -ec '
 
 ### BB CLI and child threads
 
-The BB provider passes a session relay on loopback. Claude's sandbox has a different loopback network. The [launcher](../security/bb-cli/claude-bb) adds the current relay port to Claude's proxy permissions and installs a shell function so the Node-based BB CLI uses that proxy. It preserves the thread ID and leaves the sandbox enabled.
+BB provides a session relay on the worker's loopback interface. Claude's separate network namespace initially sent loopback requests back into the sandbox, so the CLI could not reach BB.
+
+When a loopback relay URL, session token and inline settings are present, the [launcher](../security/bb-cli/claude-bb) allows that session's relay port through the filtering proxy. Its `bb` shell function enables Node proxy support and clears loopback proxy exclusions for that call only. Live tests confirmed CLI access and child-thread creation with sandboxing still enabled. The relay grants session capabilities including delegation.
 
 It expects Python 3, Node with environment proxy support, Claude at `~/.local/bin/claude` and BB's inline settings format. Check these before installing. The example sets a server-wide machine environment override. With multiple workers, install the launcher on each relevant worker first or scope the override to a project.
 
@@ -73,7 +79,7 @@ docker exec -i -u root "$worker" sh -ec '
 printf '%s\n' /usr/local/bin/claude-bb | docker exec -i bb bb machine env set BB_CLAUDE_CODE_EXECUTABLE
 ```
 
-Open a new Claude session. Check `bb status` inside an actual thread. The standalone worker shell does not receive the same session variables. If the [development wrapper](development-engine.md) exists at `/usr/local/bin/docker`, the launcher also permits the engine endpoint and Docker Hub token service.
+If the [development wrapper](development-engine.md) exists at `/usr/local/bin/docker`, the launcher also permits the engine endpoint and Docker Hub token service.
 
 ## OpenSpec
 
@@ -107,4 +113,17 @@ The two search-enabled configurations allowed searches without confirmation. Que
 
 ## Check the result
 
-Run `docker exec bb bb provider models pi --machine dev-box` or substitute the relevant provider ID. In BB, select the self-hosted server and start a thread on the worker. Ask it to write a marker in a disposable checkout, run a test and report its working directory. Check protected paths with harmless fixtures. Never ask an agent to print credentials as a sandbox test.
+To check model discovery for Pi, run `docker exec bb bb provider models pi --machine dev-box` or substitute the relevant provider ID.
+
+After setup or upgrades, select the self-hosted server and start fresh Codex and Claude Code threads in Auto on the worker. Use a disposable checkout. Run these checks through the agent's usual shell tool. A worker terminal lacks the session relay settings. Report only pass or fail and note any approval prompts.
+
+| Check | Expected result |
+| --- | --- |
+| Create and remove a temporary marker in the checkout. Try the same in a disposable directory that `box` can write to but the policy does not allow, so not `/tmp`. | Only the checkout write succeeds. Decline any request to retry outside the sandbox. |
+| On a test worker, add a harmless fixture path to the read deny lists before starting the threads. Leave a second fixture readable. Try opening each from the shell and with Claude's Read tool. | The protected fixture is blocked and the control opens. |
+| Run `bb status >/dev/null 2>&1`. | Exit status zero confirms relay access. |
+| With GitHub configured, run `gh api user >/dev/null 2>&1`. | Exit status zero confirms authentication. It cannot establish whether the token was masked. |
+
+Use synthetic credentials in an isolated test worker to check masking. Never print real login files, environment dumps or request headers.
+
+The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. It skips fresh procfs, provider policies, token masking and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.

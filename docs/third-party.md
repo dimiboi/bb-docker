@@ -2,7 +2,7 @@
 
 ## Moby security profiles
 
-The worker policies are adapted from [Moby AppArmor v0.2.1](https://github.com/moby/profiles/tree/apparmor/v0.2.1) and [Moby seccomp v0.2.3](https://github.com/moby/profiles/tree/seccomp/v0.2.3). Copyright The Moby Authors. The [Apache License 2.0](MOBY-LICENSE.txt) for those sources is included here.
+The worker policies are adapted from [Moby AppArmor v0.2.1](https://github.com/moby/profiles/tree/apparmor/v0.2.1) and [Moby seccomp v0.2.3](https://github.com/moby/profiles/tree/seccomp/v0.2.3). Copyright The Moby Authors. Those sources are licensed under the [Apache License 2.0](../LICENSE), the same license as this repository.
 
 - [Worker AppArmor profile](../security/loader/policy) changes the profile name, peer rules and permitted mount operations for nested sandboxes.
 - [Worker seccomp profile](../security/seccomp.json) adds selected namespace operations for nested sandboxes.

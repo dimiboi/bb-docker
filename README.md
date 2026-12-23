@@ -1,37 +1,25 @@
-# Self-host BB with Docker
+# bb-docker
 
-Start a coding task in [BB](https://getbb.app) on your laptop, close the lid, and review the diff on your phone.
+[![Validate](https://github.com/dimiboi/bb-docker/actions/workflows/validate.yaml/badge.svg)](https://github.com/dimiboi/bb-docker/actions/workflows/validate.yaml)
+[![Deployment E2E](https://github.com/dimiboi/bb-docker/actions/workflows/e2e.yaml/badge.svg)](https://github.com/dimiboi/bb-docker/actions/workflows/e2e.yaml)
 
-In your BB client, select the **BB server** (the controller) on your always-on Linux host. Start a thread there to give a coding agent its task. The controller stores this conversation and can coordinate the agent’s next tool call while your laptop sleeps. If your laptop hosts the thread, it must stay awake even when a remote worker runs every command.
+Docker Compose files, security profiles and deployment scripts for self-hosting a [BB](https://getbb.app) server on an always-on Linux host, with coding agents working in a sandboxed, persistent worker container.
 
-Agents edit repositories and run commands in a **persistent Ubuntu worker** on the same host. Only agents that build images or run containers need the **development engine**, a second Docker daemon for their apps.
-
-**Internet access is required.** In this setup, desktop, browser and phone clients and the worker’s machine session all use BB Connect, a relay that requires a BB account. The controller connects outbound. The host publishes only `127.0.0.1:38886`. Relay outages during active tasks remain untested.
-
-Agents need a reachable cloud model or [separate inference host](docs/agents.md#local-inference-with-pi). If your laptop serves the model, sleep interrupts inference. Work can also pause for your approval.
+Start a task from your laptop or phone, close the lid, and let the agent keep working on the host. Review the diff later from any BB client.
 
 > [!WARNING]
-> **Use this setup for one trusted owner.** The controller and its plugins can administer the host through `/var/run/docker.sock`. Agents share a Linux account and can affect each other’s files, credentials and development containers. Use separate infrastructure for mutually untrusted workloads. Review the [security model](docs/security.md) before installation.
+> **Use this setup for one trusted owner.** The controller and its plugins can administer the host through `/var/run/docker.sock`. Agents share a Linux account and can affect each other's files, credentials and development containers. Use separate infrastructure for mutually untrusted workloads. Read the [security model](docs/security.md) before installing.
 
-## Check your host
+## What you get
 
-- **Required** — Native Linux Docker Engine with a local Unix socket, BuildKit, Compose, cgroup v2, custom AppArmor profiles, seccomp and unprivileged user namespaces. Allow DNS and outbound HTTPS.
-- **Optional development engine** — The host also needs `/dev/net/tun`, Bash, Python 3 and OpenSSL. Check the [worker tools and network prerequisites](docs/development-engine.md#prepare-the-deployment).
-- **Capacity** — The worker’s two CPUs and 2 GiB of RAM are example limits. The 5500 MiB host memory reserve affects whether the worker can be created. Neither defines minimum hardware. Review [capacity planning](docs/operations.md#capacity-planning).
+- **Controller.** The BB server runs in Docker and stores threads, identity and plugin data in `data/`. The host publishes only `127.0.0.1:38886`. Clients reach it through BB Connect, BB's hosted relay, so no inbound port is needed.
+- **Persistent worker.** An Ubuntu container where Codex, Claude Code and Pi edit repositories and run commands. A custom AppArmor profile and seccomp filter let each provider sandbox its shell commands with Bubblewrap.
+- **Optional development engine.** A separate rootless Docker daemon, reached over mutual TLS. Agents can build images and run Compose stacks without access to the host socket.
+- **Reviewed deployments.** `just plan`, `just deploy`, `just status` and `just rollback` ship a committed revision over SSH and keep the previous release.
+- **Agent setup.** Provider sandbox policies, a launcher that lets sandboxed Claude Code reach the BB CLI, and `just openspec` to install the OpenSpec CLI and global skills.
+- **Tests.** Offline checks, plus an end-to-end deployment suite in a disposable Debian VM that also runs on GitHub Actions.
 
-The reference deployment runs on an amd64 host with Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. A Debian 12 ARM64 VM also exercised fresh installation and cold boot with a smaller test worker. Docker Desktop and host OS upgrades remain unverified.
-
-**[Start with installation](docs/installation.md)** to bring up BB with manual Compose or deploy a reviewed commit over SSH. If BB is already running on your host, follow the [adoption guide](docs/operations.md#adopt-an-existing-installation) to preserve its state.
-
-Run `just test` for offline checks. Run `just e2e` for a deployment rehearsal in a [disposable Debian VM](docs/vm.md). [GitHub Actions](docs/vm.md#github-actions) runs the same suite on AMD64 for pull requests and pushes to `main`. The [deployment guide](docs/operations.md#deploy-reviewed-commits) covers `just plan`, `just deploy`, `just status` and `just rollback`.
-
-## How BB runs a task
-
-Containers let you reuse your existing Docker host without managing a separate VM, but they share the host kernel.
-
-The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker’s security profile. The **[BB Box](https://github.com/ahkohd/bb-box) plugin** runs in the controller and asks the host Docker daemon to create the worker as a sibling container. You’ll see the worker in `docker ps` and BB’s machine list, outside Compose.
-
-Installation uses a [pinned BB Box fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8) because it passes a named AppArmor profile and a seccomp file to Docker. Other versions must support both [configuration fields](docs/box.example.json).
+## How it fits together
 
 ```mermaid
 flowchart TB
@@ -49,32 +37,80 @@ flowchart TB
     Worker --> Model["Cloud or self-hosted model"]
 ```
 
-### Testing a web app fix against PostgreSQL
+The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The [BB Box](https://github.com/ahkohd/bb-box) plugin in the controller asks the host Docker daemon to create the worker as a sibling container. The worker appears in `docker ps` and in BB's machine list, outside Compose. Installation pins a [BB Box fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8) that passes the named AppArmor profile and seccomp file to Docker.
 
-1. With the self-hosted server selected in BB, choose the worker for a new thread. Ask the agent to fix a failing database query and add a regression test.
-2. The agent edits the checkout. The worker’s Docker CLI sends the build context to the development engine.
-3. Compose starts the app and PostgreSQL. A test container calls `http://app:8080` by service name and checks the response against the expected records.
-4. The agent removes the test stack and reports the result. Reopen the thread on your phone to review the diff and test output.
+Select the self-hosted server in your BB client so threads live on the controller. A thread hosted on your laptop stops when the laptop sleeps, even if the worker runs every command. Agents also need a reachable model, either a cloud provider or a [separate inference host](docs/agents.md#local-inference-with-pi), and work can pause for your approval. If your laptop serves the model, inference stops when it sleeps.
 
-## What survives a restart
+## Requirements
 
-The controller stores identity, threads and plugin data in `data/`, mounted at `/home/node`. For SSH deployments, it lives at the deployment root outside the release directories. Reusing it preserves state across controller replacement.
+- A native Linux Docker Engine with a local Unix socket, BuildKit, Compose, cgroup v2, custom AppArmor profiles, seccomp and unprivileged user namespaces.
+- Outbound DNS and HTTPS, and a BB account for BB Connect.
+- For the development engine: `/dev/net/tun`, Bash, Python 3 and OpenSSL. See its [prerequisites](docs/development-engine.md#prepare-the-deployment).
+- Enough memory for the controller, the worker and a host reserve. The defaults are examples, not minimums. See [capacity planning](docs/operations.md#capacity-planning).
 
-The worker’s writable layer keeps checkouts, tools and sign-ins across threads and restarts of the same container. Reuse saves setup time, but concurrent edits can collide. Separate Git worktrees reduce conflicts while sharing account access.
+## Get started
 
-**Back up checkouts separately from the controller home.** Deleting or replacing the worker can lose local changes. Restoring a snapshot replaces its disk, so save newer work first. Development images, cache and volumes live separately in `bb-engine_data`, outside worker snapshots. See [backup and recovery](docs/operations.md#what-to-back-up).
+1. Read the [security model](docs/security.md).
+2. [Install BB and the worker](docs/installation.md), either with manual Compose or by deploying a reviewed commit over SSH. If BB already runs on the host, [adopt the existing installation](docs/operations.md#adopt-an-existing-installation) to keep its state.
+3. [Configure the agents](docs/agents.md): sign in, apply the sandbox policies and check the result.
+4. Optionally, [add the development engine](docs/development-engine.md) for agents that build images or run containers.
 
-## Why optional Docker tests use a second daemon
+## Everyday commands
 
-Codex and Claude Code use Bubblewrap to sandbox shell commands. The worker’s AppArmor and seccomp rules allow the namespace and mount operations it needs. Starting containers requires broader permissions. The [optional Compose project](engine/docker-compose.yaml) gives the rootless development engine separate profiles, storage, networking and resource limits.
+| Command | What it does |
+| --- | --- |
+| `just test` | Runs offline checks of scripts, policies, Compose and deployment behavior. |
+| `just lint` | Runs ShellCheck. |
+| `just plan` | Previews what the committed `HEAD` would change on the host. |
+| `just deploy` | Deploys the committed `HEAD` over SSH. |
+| `just status` | Shows the current release and service health. |
+| `just rollback` | Reapplies the previous release. Persistent data is not reverted. |
+| `just openspec` | Installs the pinned OpenSpec CLI and global skills in the worker. |
+| `just e2e` | Runs the deployment and recovery suite in a disposable Debian VM. |
 
-To keep host administration out of agent commands, the worker’s Docker CLI connects to the development engine over mutual TLS. The host socket stays out of the worker. Anyone with the client certificate and key controls every project on the development engine.
+Run `just` for the full list. The [deployment guide](docs/operations.md#deploy-reviewed-commits) covers the SSH settings, and the [VM guide](docs/vm.md) covers the test guest.
 
-- **Bind mounts** such as `.:/app` resolve on the development engine’s filesystem and miss the worker checkout. Use Dockerfile `COPY` with a restrictive `.dockerignore`, or `docker cp`.
-- **Published ports** stay inside the development engine’s network. A laptop browser cannot reach the app at `localhost:8080`. Run a browser or HTTP probe as a Compose service on the app network. See the [working HTTP example](docs/development-engine.md#test-from-inside-the-worker).
+## Documentation
 
-## What was tested
+| Guide | Covers |
+| --- | --- |
+| [Installation](docs/installation.md) | Host checks, configuration, first start, clients, BB Box and the persistent worker. |
+| [Agents](docs/agents.md) | Provider sign-in, Codex and Claude Code sandbox policies, the BB CLI in Claude, OpenSpec, Pi and local inference. |
+| [Security model](docs/security.md) | Trust boundaries, command sandboxes, AppArmor and seccomp, network rules and credential exposure. |
+| [Development engine](docs/development-engine.md) | The rootless Docker daemon for tests, its TLS client and adapting real projects. |
+| [Operations](docs/operations.md) | Deployments, updates, capacity, troubleshooting, backups and start order. |
+| [VM tests](docs/vm.md) | The disposable Debian guest, GitHub Actions and what the suite proves. |
+| [Third-party notices](docs/third-party.md) | Adapted Moby security profiles and dependencies. |
 
-Checks covered shell sandboxing for Codex and Claude Code, inference with the Pi coding agent, multi-stage builds, Compose HTTP requests and volume persistence across a development engine restart. The Claude Docker test used the installed CLI with a simulated model response. The development engine rejected a client without a certificate and blocked sample connections to private destinations.
+## Repository layout
 
-[Operations and troubleshooting](docs/operations.md) · [Third-party notices and adapted Moby policies](docs/third-party.md)
+```text
+docker-compose.yaml  Controller, setup and worker security loader
+Dockerfile           Controller image
+entrypoint.sh        Controller first-run setup
+config/              Example environment files for bb and the engine
+security/            Worker AppArmor loader, seccomp, provider policies, BB CLI launcher
+engine/              Optional rootless development engine and its TLS tooling
+scripts/             SSH deployment client and host, OpenSpec installer
+vm/                  Debian VM test harness
+tests/               Offline test suite
+docs/                Guides
+```
+
+## Limitations
+
+- Containers share the host kernel. The worker is hardened, not isolated like a VM.
+- Agents share one Linux account, and sandboxed commands can see other processes in the worker. See [how command sandboxes work](docs/security.md#how-command-sandboxes-work).
+- Clients and the worker depend on BB Connect. Relay outages during active tasks are untested.
+- Restoring or recreating the worker can lose local checkouts. Push work regularly and see [what to back up](docs/operations.md#what-to-back-up).
+- In the development engine, bind mounts and published ports behave differently from a local Docker. See [adapting a real project](docs/development-engine.md#adapt-a-real-project).
+
+## Status
+
+This is a personal reference deployment. It runs on amd64 with Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. Fresh installation and cold boot were also tested in a Debian 12 ARM64 VM. Docker Desktop and host OS upgrades are untested.
+
+Manual checks on the reference host covered shell sandboxing for Codex and Claude Code, Pi inference, multi-stage builds, Compose HTTP requests and volume persistence across an engine restart. The Claude Docker test used a simulated model response. The engine rejected a client without a certificate and blocked sample connections to private destinations. The [VM guide](docs/vm.md#what-the-test-proves) and the [agent checks](docs/agents.md#check-the-result) list what the automated tests cover and what they skip.
+
+## License
+
+Copyright 2026 Dmitry Makarov. Licensed under the [Apache License 2.0](LICENSE). The worker security profiles are adapted from Moby under the same license. See [third-party notices](docs/third-party.md).
