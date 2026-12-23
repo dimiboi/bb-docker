@@ -1,17 +1,21 @@
 """Offline deployment lifecycle through the client and the streamed host script."""
 
+import base64
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
+import zlib
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -43,8 +47,17 @@ def fake_command(executable, args):
         python, flag, program, *remote = shlex.split(args[-1])
         assert (python, flag) == ("python3", "-c"), args[:-1]
         # Substitute the host-only socket path. Everything else runs in a new interpreter.
-        program = program.replace('SOCKET = "/var/run/docker.sock"',
-                                  f'SOCKET = {str(work / "docker.sock")!r}')
+        match = re.search(r"b64decode\('([^']+)'\)", program)
+        if match:
+            source = zlib.decompress(base64.b64decode(match.group(1))).decode()
+            source = source.replace('SOCKET = "/var/run/docker.sock"',
+                                    f'SOCKET = {str(work / "docker.sock")!r}')
+            encoded = base64.b64encode(zlib.compress(source.encode(), 9)).decode()
+            program = ("import base64,zlib;exec(zlib.decompress("
+                       f"base64.b64decode({encoded!r})))")
+        else:
+            program = program.replace('SOCKET = "/var/run/docker.sock"',
+                                      f'SOCKET = {str(work / "docker.sock")!r}')
         os.execv(sys.executable, [sys.executable, "-c", program, *remote])
 
     assert executable == "docker", executable
@@ -170,6 +183,9 @@ def fake_command(executable, args):
     elif args[:2] == ["volume", "create"]:
         return
     elif args[0] == "run":
+        if state.get("fail_backup"):
+            state_file.write_text(json.dumps(state))
+            sys.exit(1)
         if "du -sb" in args[-1]:
             sys.stdout.buffer.write(b"1024\t.\n")
         else:
@@ -535,6 +551,10 @@ class DeploymentTests(unittest.TestCase):
         backup = backups[0]
         self.assertRegex(backup.name, r"^\d{8}T\d{6}Z-pre-deploy-aaaaaaa$")
         self.assertEqual(stat_mode(backup), 0o700)
+        manifest = json.loads((backup / "manifest.json").read_text())
+        self.assertIs(manifest["automatic"], True)
+        self.assertIs(manifest["includeImages"], False)
+        self.assertFalse((backup / "images.tar.gz").exists())
         for name in ("manifest.json", "SHA256SUMS", "RESTORE.md"):
             self.assertTrue((backup / name).is_file())
             self.assertEqual(stat_mode(backup / name), 0o600)
@@ -557,15 +577,34 @@ class DeploymentTests(unittest.TestCase):
         self.revision(SECOND, change_loader=True)
         baseline = self.state()
         state = self.state()
-        state["fail_save"] = True
+        state["fail_backup"] = True
         self.set_state(state)
-        self.run_action("deploy", "failed (1)")
+        self.run_action("deploy", "Backup volume helper failed")
         after = self.state()
         self.assertEqual(after["containers"], baseline["containers"])
         self.assertEqual(self.pointer("current"), FIRST)
         self.assertFalse((self.host / "releases" / SECOND).exists())
         self.assertNotIn(".staging-", " ".join(
             path.name for path in (self.host / "backups").iterdir()))
+
+    def test_old_release_box_module_without_actions_out_is_supported(self):
+        from scripts import host
+        calls = []
+
+        def converge(src, tag, image_id, worker, box_id, machine_id, *, apply,
+                     reserve=None, status=False, migrating=False, recovering=False,
+                     expected_seccomp=None):
+            calls.append((src, apply, status))
+            return worker, box_id, machine_id
+
+        actions = []
+        result = host.boxes_preview(
+            types.SimpleNamespace(converge=converge), Path("release"),
+            "tag", None, "worker", "box", "machine", apply=False, reserve=4608,
+            status=True, expected_seccomp=None, actions_out=actions)
+        self.assertEqual(result, ("worker", "box", "machine"))
+        self.assertEqual(calls, [(Path("release"), False, True)])
+        self.assertEqual(actions, [])
 
     def test_refuses_active_second_page_and_private_archive(self):
         self.revision(FIRST)

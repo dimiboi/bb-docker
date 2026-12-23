@@ -40,10 +40,44 @@ def volume_tar(files, *, mode=0o600, uid=1000, gid=1000):
         root = tarfile.TarInfo(".")
         root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o700, uid, gid
         tar.addfile(root)
+        directories = set()
         for name, data in sorted(files.items()):
+            parts = name.split("/")
+            for depth in range(1, len(parts)):
+                directory = "./" + "/".join(parts[:depth])
+                if directory not in directories:
+                    directories.add(directory)
+                    item = tarfile.TarInfo(directory)
+                    item.type, item.mode, item.uid, item.gid = tarfile.DIRTYPE, 0o700, uid, gid
+                    tar.addfile(item)
             item = tarfile.TarInfo("./" + name)
             item.size, item.mode, item.uid, item.gid = len(data), mode, uid, gid
             tar.addfile(item, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def archive_name(name):
+    return name[2:] if name.startswith("./") else name
+
+
+def tar_entries(data):
+    entries = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        for member in tar:
+            payload = tar.extractfile(member).read() if member.isfile() else None
+            entries.append((member, payload))
+    return entries
+
+
+def build_tar(entries):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for member, payload in entries:
+            if member.isfile():
+                member.size = len(payload)
+                tar.addfile(member, io.BytesIO(payload))
+            else:
+                tar.addfile(member)
     return buffer.getvalue()
 
 
@@ -64,6 +98,9 @@ class FakeDocker:
         self.events = []
         self.fail_volume = False
         self.fail_sqlite = False
+        self.fail_box_start_once = False
+        self.worker_disconnected = False
+        self.engine_has_workloads = True
         self.active_threads = False
         self.volume_sizes = {"bbbox-fixture-home": 7_045_000,
                              "bb-engine_data": 15_190_000}
@@ -211,6 +248,10 @@ class FakeDocker:
             return result()
         if command[:2] == ["network", "ls"]:
             return result(b"bb_default\n")
+        if command[:3] == ["network", "inspect", "bb_default"]:
+            return result(json.dumps([{
+                "Id": "fixture-network", "Driver": "bridge",
+                "IPAM": {"Config": [{"Subnet": "172.20.0.0/16"}]}}]).encode())
         if command[0] == "compose":
             if "up" in command:
                 service = command[-1]
@@ -262,6 +303,8 @@ class FakeDocker:
             mount = command[command.index("--mount") + 1]
             volume = mount.split("source=", 1)[1].split(",", 1)[0]
             script = command[-1]
+            if "containers/*/config.v2.json" in script:
+                return result(b"yes\n" if self.engine_has_workloads else b"no\n")
             if "du -sb" in script:
                 if self.fail_volume:
                     return result(stderr=b"volume helper failed", code=1)
@@ -273,10 +316,43 @@ class FakeDocker:
                 self.events.append("volume-read:" + volume)
                 data = gzip.compress(self.volumes[volume]["data"])
                 return result(emit(data))
+            if "tar -cf" in script:
+                if self.fail_volume:
+                    return result(stderr=b"volume helper failed", code=1)
+                self.events.append("volume-read:" + volume)
+                entries = tar_entries(self.volumes[volume]["data"])
+                if "for pattern in " in script:
+                    import re
+                    match = re.search(r"for pattern in ([^;]+); do", script)
+                    patterns = match.group(1).split() if match else []
+                    entries = [(member, payload) for member, payload in entries
+                               if member.name == "." or any(
+                                   host._is_excluded(archive_name(member.name), [pattern])
+                                   for pattern in patterns)]
+                    return result(emit(build_tar(entries) if entries else b""))
+                import shlex as _shlex
+                tokens = _shlex.split(script)
+                patterns = [archive_name(token.split("=", 1)[1])
+                            for token in tokens if token.startswith("--exclude=")]
+                entries = [(member, payload) for member, payload in entries
+                           if member.name == "." or not host._is_excluded(
+                               archive_name(member.name), patterns)]
+                return result(emit(build_tar(entries)))
             if "tar -xzf" in script:
                 self.events.append("volume-restore:" + volume)
                 data = stdin_source.read() if hasattr(stdin_source, "read") else b""
                 self.volumes[volume]["data"] = gzip.decompress(data)
+                return result()
+            if "tar -xf" in script:
+                self.events.append("volume-restore-preserved:" + volume)
+                data = stdin_source.read() if hasattr(stdin_source, "read") else b""
+                current = tar_entries(self.volumes[volume]["data"])
+                seen = {member.name for member, _ in current}
+                for member, payload in tar_entries(data):
+                    if member.name not in seen:
+                        current.append((member, payload))
+                        seen.add(member.name)
+                self.volumes[volume]["data"] = build_tar(current)
                 return result()
             raise AssertionError(command)
         if command[0] == "save":
@@ -403,14 +479,18 @@ class FakeDocker:
             return result(json.dumps(rows).encode())
         if command[:5] == ["exec", "bb", "bb", "machine", "list"]:
             running = self.worker()["State"]["Running"]
+            connected = running and not self.worker_disconnected
             return result(json.dumps([{"id": MACHINE, "name": "dev-box",
                                        "machineProviderId": "bb-box",
-                                       "status": "connected" if running else "disconnected"}]).encode())
+                                       "status": "connected" if connected else "disconnected"}]).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "stop"]:
             self.worker()["State"].update(Running=False, Status="exited", Pid=0)
             self.events.append("stop:worker")
             return result(b'{"ok":true}')
         if command[:5] == ["exec", "bb", "bb", "box", "start"]:
+            if self.fail_box_start_once:
+                self.fail_box_start_once = False
+                return result(stderr=b"unknown_command", code=1)
             self.worker()["State"].update(Running=True, Status="running", Pid=20)
             self.events.append("start:worker")
             return result(b'{"ok":true}')
@@ -534,7 +614,7 @@ class BackupTest(unittest.TestCase):
             self.assertTrue(record["file"].endswith(".tar.gz"), record["file"])
         self.assertTrue((directory / "data.tar.gz").read_bytes().startswith(b"\x1f\x8b"))
         self.assertTrue((directory / "worker-home.tar.gz").read_bytes().startswith(b"\x1f\x8b"))
-        self.assertTrue((directory / "images.tar.gz").read_bytes().startswith(b"\x1f\x8b"))
+        self.assertFalse((directory / "images.tar.gz").exists())
         self.assertNotIn("private-value", (directory / "manifest.json").read_text())
         self.assertNotIn("private tls", (directory / "manifest.json").read_text())
         self.assertNotIn("private ca", (directory / "manifest.json").read_text())
@@ -633,6 +713,28 @@ class BackupTest(unittest.TestCase):
         with self.assertRaisesRegex((RuntimeError, SystemExit), "unsafe path"):
             host._validate_backup(directory, backup_id)
 
+    def test_backup_retries_transient_unknown_box_start_after_restart(self):
+        self.fake.fail_box_start_once = True
+        backup_id = self.backup()
+        host._validate_backup(self.backup_dir(backup_id), backup_id)
+        self.assertTrue(self.fake.containers[WORKER]["State"]["Running"])
+        self.assertEqual([event for event in self.fake.events
+                          if event.startswith(("stop:", "start:"))],
+                         ["stop:worker", "stop:engine", "stop:bb",
+                          "start:bb", "start:worker", "start:engine"])
+
+    def test_verified_backup_is_published_when_restart_verification_fails(self):
+        self.fake.worker_disconnected = True
+        with self.assertRaisesRegex((RuntimeError, SystemExit), "was verified"):
+            self.backup()
+        backups = sorted(path for path in (self.root / "backups").iterdir()
+                         if not path.name.startswith("."))
+        self.assertEqual(len(backups), 1)
+        host._validate_backup(backups[0], backups[0].name)
+        self.assertTrue(self.fake.containers[WORKER]["State"]["Running"])
+        self.assertTrue(self.fake.containers["bb"]["State"]["Running"])
+        self.assertTrue(self.fake.containers["bb-engine"]["State"]["Running"])
+
     def test_backup_failure_restarts_services_and_cleans_staging(self):
         self.fake.fail_volume = True
         with self.assertRaisesRegex((RuntimeError, SystemExit), "volume helper"):
@@ -682,7 +784,7 @@ class BackupTest(unittest.TestCase):
         self.assertIn("compose-up:bb", self.fake.events)
         self.assertEqual(self.fake.containers[WORKER]["State"]["Running"], True)
         self.assertEqual(self.fake.containers["bb-engine"]["State"]["Running"], True)
-        self.assertIn("images-load", self.fake.events)
+        self.assertNotIn("images-load", self.fake.events)
         self.assertIn("volume-restore:" + HOME_VOLUME, self.fake.events)
         self.assertIn("volume-restore:bb-engine_data", self.fake.events)
         self.assertIn("sqlite-check", self.fake.events)
@@ -744,10 +846,140 @@ class BackupTest(unittest.TestCase):
         self.assertFalse(self.fake.containers["bb"]["State"]["Running"])
         self.assertFalse(self.fake.containers["bb-engine"]["State"]["Running"])
 
+    def test_backup_scoped_excludes_engine_volume_and_reports(self):
+        extra = []
+        for name in ("data/.bb/plugins/cache/pkg.py", "data/.npm/cache", "data/.bb/logs/log"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("excluded\n")
+            extra.append(name)
+        worker_data = volume_tar({
+            "marker": b"home-state\n",
+            "projects/app/notes.txt": b"unpushed work\n",
+            ".ssh/authorized_keys": b"key\n",
+            ".ssh/id_ed25519": b"private-key\n",
+            ".bb-machines/bb.local/config.json": b"machine config\n",
+            ".bb-machines/bb.local/thread-storage/thread.json": b"thread state\n",
+            ".npm/_cacache/cache": b"cache\n",
+            "stocktmp/debug.log": b"debug\n",
+            ".codex/packages/standalone/pkg": b"package\n",
+            ".local/share/claude/version": b"runtime\n",
+            ".cache/cache": b"cache\n",
+            ".bb-machines/bb.local/plugins/plugin.js": b"plugin\n",
+        })
+        self.fake.volumes[HOME_VOLUME]["data"] = worker_data
+        self.fake.engine_has_workloads = False
+        self.fake.events.clear()
+        backup_id = self.backup()
+        manifest = host._validate_backup(self.backup_dir(backup_id), backup_id)
+        output = self.output.getvalue()
+        self.assertIn("Backup projected payload:", output)
+        self.assertIn("image archives: skipped", output)
+        self.assertIn("engine volume: skipped (no containers or volumes)", output)
+        self.assertIn("services stopped ", output)
+        self.assertIn("size ", output)
+        self.assertEqual(manifest["includeImages"], False)
+        self.assertEqual(manifest["automatic"], False)
+        self.assertEqual(manifest["excludes"]["data"], list(host.DATA_BACKUP_EXCLUDES))
+        self.assertEqual(manifest["excludes"]["workerHome"], list(host.WORKER_HOME_EXCLUDES))
+        self.assertFalse(manifest["engine"]["volumeIncluded"])
+        self.assertEqual(manifest["engine"]["volumeSkipped"], "no containers or volumes")
+        directory = self.backup_dir(backup_id)
+        self.assertFalse((directory / "engine-data.tar.gz").exists())
+        self.assertFalse((directory / "images.tar.gz").exists())
+        with (directory / "data.tar.gz").open("rb") as stream:
+            entries, _ = archive._read_archive(stream, require_root=False)
+        for name in extra:
+            if name == "data/.bb/plugins/cache/pkg.py":
+                self.assertIn(name, entries)
+            else:
+                self.assertNotIn(name, entries)
+        self.assertIn("data/bb.db", entries)
+        with (directory / "worker-home.tar.gz").open("rb") as stream:
+            entries, _ = archive._read_archive(stream, require_root=True)
+        for name in (".npm/_cacache/cache", "stocktmp/debug.log",
+                     ".codex/packages/standalone/pkg", ".local/share/claude/version",
+                     ".cache/cache", ".bb-machines/bb.local/plugins/plugin.js"):
+            self.assertNotIn(name, entries)
+        for name in ("projects/app/notes.txt", ".ssh/id_ed25519",
+                     ".bb-machines/bb.local/config.json",
+                     ".bb-machines/bb.local/thread-storage/thread.json"):
+            self.assertIn(name, entries)
+        stop_events = [event for event in self.fake.events if event.startswith("stop:")]
+        self.assertEqual(stop_events, ["stop:worker", "stop:bb"])
+
+    def test_restore_preserves_excluded_live_worker_home_paths(self):
+        self.fake.volumes[HOME_VOLUME]["data"] = volume_tar({
+            "marker": b"backup-home\n",
+            "projects/app/notes.txt": b"backup-work\n",
+            ".npm/_cacache/cache": b"backup-cache\n",
+            "stocktmp/debug.log": b"backup-debug\n",
+        })
+        self.fake.engine_has_workloads = False
+        backup_id = self.backup()
+        self.fake.volumes[HOME_VOLUME]["data"] = volume_tar({
+            "marker": b"broken-home\n",
+            ".npm/_cacache/cache": b"live-cache\n",
+            "stocktmp/debug.log": b"live-debug\n",
+            "projects/app/notes.txt": b"broken-work\n",
+        })
+        engine_data = self.fake.volumes["bb-engine_data"]["data"]
+        self.fake.events.clear()
+        host.restore_action(self.root, backup_id, REV)
+        restored = {archive_name(member.name): payload or b""
+                    for member, payload in tar_entries(self.fake.volumes[HOME_VOLUME]["data"])
+                    if member.name != "."}
+        self.assertEqual(restored["projects/app/notes.txt"], b"backup-work\n")
+        self.assertEqual(restored[".npm/_cacache/cache"], b"live-cache\n")
+        self.assertEqual(restored["stocktmp/debug.log"], b"live-debug\n")
+        self.assertEqual(self.fake.volumes["bb-engine_data"]["data"], engine_data)
+        self.assertIn("volume-restore-preserved:" + HOME_VOLUME, self.fake.events)
+        self.assertNotIn("volume-restore:bb-engine_data", self.fake.events)
+
+    def test_optional_compressed_image_archive(self):
+        backup_id = self.backup(include_images=True)
+        manifest = host._validate_backup(self.backup_dir(backup_id), backup_id)
+        self.assertTrue(manifest["includeImages"])
+        images = self.backup_dir(backup_id) / "images.tar.gz"
+        self.assertTrue(images.is_file())
+        self.assertTrue(images.read_bytes().startswith(b"\x1f\x8b"))
+        self.assertIn("images.tar.gz", manifest["components"]["images"]["file"])
+        self.fake.events.clear()
+        self.mutate_broken_state()
+        restored_id = host.restore_action(self.root, backup_id, REV)
+        self.assertTrue(restored_id)
+        self.assertIn("images-load", self.fake.events)
+
+    def test_restore_requires_local_image_when_archive_skipped(self):
+        missing = "sha256:" + "f" * 64
+        with self.assertRaisesRegex(RuntimeError, "image archives were not included"):
+            host._restore_images({"images": [{"id": missing, "tags": ["fixture/missing:1"]}]},
+                                 None)
+
+    def test_automatic_backup_retention_preserves_manual_and_pre_restore(self):
+        manual = self.backup(reason="manual", id_override="20261223T000000Z-manual")
+        snapshot = self.backup(reason="pre-restore", automatic=False,
+                               id_override="20261223T000000Z-pre-restore-old")
+        auto = []
+        for index in range(1, 5):
+            backup_id = self.backup(reason="pre-deploy-aaaaaaa", automatic=True,
+                                    id_override=f"20261223T00000{index}Z-pre-deploy-aaaaaaa")
+            auto.append(backup_id)
+        backups = {path.name for path in (self.root / "backups").iterdir()
+                   if not path.name.startswith(".")}
+        self.assertIn(manual, backups)
+        self.assertIn(snapshot, backups)
+        self.assertNotIn(auto[0], backups)
+        self.assertEqual(set(auto[1:]) & backups, set(auto[1:]))
+        self.assertEqual(len([name for name in backups if "pre-deploy" in name]), 3)
+        self.assertIn("Pruned automatic backup", self.output.getvalue())
+
     def test_backup_estimate_measures_volumes_through_read_only_helper(self):
         import types
         estimate = host._backup_estimate(
-            self.root, [], {"volume": HOME_VOLUME}, {"volume": "bb-engine_data"}, IMAGE_WORKER)
+            self.root, [], {"present": True, "volume": HOME_VOLUME},
+            {"present": True, "volume": "bb-engine_data", "volumeIncluded": True},
+            IMAGE_WORKER, include_images=False)
         self.assertGreaterEqual(
             estimate, self.fake.volume_sizes[HOME_VOLUME] + self.fake.volume_sizes["bb-engine_data"])
         self.assertTrue(self.fake.volumes[HOME_VOLUME].get("Mountpoint") is None)

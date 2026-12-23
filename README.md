@@ -69,8 +69,9 @@ Existing installations keep their worker unmanaged until you opt in. If you have
 | `just status` | Shows the current release and service health. |
 | `just recover` | Repair a failed upgrade by reapplying the last verified release. |
 | `just migrate-worker` | Back up and migrate a compatible legacy worker before rebuilding it. |
-| `just backup` | Create and verify a full-state backup on the host. |
-| `just restore <backup-id>` | Restore a verified backup. A full restore discards later changes. |
+| `just backup` | Create and verify a narrowed state backup on the host (images skipped by default). |
+| `just backup-images` | Create a backup including compressed service image archives. |
+| `just restore <backup-id>` | Restore a verified backup. A full restore discards later changes outside preserved excluded worker paths. |
 | `just rollback` | Reapplies the previous release. Persistent data is not reverted. |
 | `just e2e` | Fast VM lifecycle and deployment checks. |
 | `just e2e-full` | Full worker image upgrade, recovery and sandbox suite in a disposable VM. |

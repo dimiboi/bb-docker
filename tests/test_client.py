@@ -1,7 +1,9 @@
 import ast
+import base64
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -11,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 from scripts.deploy import target
 
@@ -49,9 +52,18 @@ class ClientTests(unittest.TestCase):
             run("git", "add", ".")
             commit()
             client = [sys.executable, "scripts/deploy.py"]
+
+            def remote(text):
+                argv = shlex.split(text)
+                self.assertEqual(argv[:2], ["python3", "-c"])
+                encoded = re.search(r"b64decode\('([^']+)'\)", argv[2]).group(1)
+                decoded = zlib.decompress(base64.b64decode(encoded)).decode()
+                return decoded, argv[3:]
+
             run(*client, "plan")
-            self.assertEqual(shlex.split((root / "command").read_text()),
-                             ["python3", "-c", program, "plan", "/srv/bb", run("git", "rev-parse", "HEAD")])
+            sent, remote_args = remote((root / "command").read_text())
+            self.assertEqual(sent, program)
+            self.assertEqual(remote_args, ["plan", "/srv/bb", run("git", "rev-parse", "HEAD")])
             with tarfile.open(fileobj=io.BytesIO((root / "input").read_bytes())) as release:
                 self.assertNotIn(".deploy.env", release.getnames())
                 self.assertEqual(release.extractfile("scripts/host.py").read().decode(), host_program)
@@ -59,15 +71,25 @@ class ClientTests(unittest.TestCase):
             (root / "command").unlink()
             (root / "input").unlink()
             run(*client, "backup", "My Reason")
-            self.assertEqual(shlex.split((root / "command").read_text()),
-                             ["python3", "-c", program, "backup", "/srv/bb", revision, "my-reason"])
+            sent, remote_args = remote((root / "command").read_text())
+            self.assertEqual(sent, program)
+            self.assertEqual(remote_args, ["backup", "/srv/bb", revision, "my-reason"])
             self.assertEqual((root / "input").read_bytes(), b"")
             (root / "command").unlink()
             (root / "input").unlink()
+            run(*client, "backup", "My Reason", "--images")
+            sent, remote_args = remote((root / "command").read_text())
+            self.assertEqual(sent, program)
+            self.assertEqual(remote_args, ["backup", "/srv/bb", revision, "my-reason", "--images"])
+            self.assertEqual((root / "input").read_bytes(), b"")
+            (root / "command").unlink()
+            (root / "input").unlink()
+            run(*client, "plan", "--images", success=False)
             backup_id = "20261223T142500Z-manual"
             run(*client, "restore", backup_id)
-            self.assertEqual(shlex.split((root / "command").read_text()),
-                             ["python3", "-c", program, "restore", "/srv/bb", revision, backup_id])
+            sent, remote_args = remote((root / "command").read_text())
+            self.assertEqual(sent, program)
+            self.assertEqual(remote_args, ["restore", "/srv/bb", revision, backup_id])
             self.assertEqual((root / "input").read_bytes(), b"")
             (root / "command").unlink()
             run(*client, "restore", "../escape", success=False)

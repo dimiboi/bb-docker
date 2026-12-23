@@ -71,8 +71,10 @@ test "$(npm --version)" != ""
 test "$(npm config get prefix)" = /home/box/.npm-global
 test "$(npm config get globalconfig)" = /opt/fnm/node-versions/v26.15.1/installation/etc/npmrc
 npm_global=$(npm ls -g --depth=0 </dev/null)
-grep -Fq "@fission-ai/openspec@2.3.0" <<<"$npm_global"
-grep -Eq "(^|/)pi@|pi-coding-agent@" <<<"$npm_global"
+if [ -e "$HOME/.npm-global/lib/node_modules/@fission-ai/openspec" ]; then
+    printf "%s\n" "$npm_global" | grep -Fq "@fission-ai/openspec@2.3.0"
+fi
+printf "%s\n" "$npm_global" | grep -Eq "(^|/)pi@|pi-coding-agent@"
 '
 done
 env -i HOME="$HOME" USER=box LOGNAME=box SHELL=/bin/bash LANG=C PATH="$agent_path" sh -c '
@@ -80,8 +82,8 @@ set -eu
 test -z "${FNM_DIR:-}"
 test "$(fnm --version)" = "fnm 1.39.0"
 list=$(fnm list)
-grep -Fq "v26.15.1" <<<"$list"
-grep -Eq "v26.15.1.*default|default.*v26.15.1" <<<"$list"
+printf "%s\n" "$list" | grep -Fq "v26.15.1"
+printf "%s\n" "$list" | grep -Eq "v26.15.1.*default|default.*v26.15.1"
 '
 
 test "$(/usr/local/bin/openspec --version)" = 2.3.0

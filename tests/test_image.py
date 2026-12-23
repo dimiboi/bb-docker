@@ -128,6 +128,7 @@ class WorkerImageTests(unittest.TestCase):
             "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
             "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
             "prefix=/home/box/.npm-global",
+            "globalconfig=$installation/etc/npmrc",
             "export FNM_DIR=/opt/fnm",
             "/etc/profile.d/fnm.sh",
         ):

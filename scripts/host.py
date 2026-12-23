@@ -1,6 +1,7 @@
 """Remote half of deploy.py. Sent over SSH as python3 -c, no checkout needed."""
 
 import fcntl
+import fnmatch
 import gzip
 import hashlib
 import importlib.util
@@ -10,6 +11,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -557,6 +559,13 @@ def recovery_options(boxes, worker, box, machine):
     return {"recovering": True}
 
 
+def boxes_preview(boxes, *args, actions_out=None, **kwargs):
+    # Older retained release modules do not accept newer preview outputs.
+    if "actions_out" in signature(boxes.converge).parameters:
+        kwargs["actions_out"] = actions_out
+    return boxes.converge(*args, **kwargs)
+
+
 def worker_image(releases, key, machine):
     # A build can outlive a failed apply. Keep its exact ID for a migration
     # retry or a later return to these inputs, even if the build cache is gone.
@@ -695,10 +704,10 @@ def deploy(root, action, sha, tmp):
         controller_changed = bool(controller.converge(src, status=status))
         if not migration:
             box_actions = []
-            boxes.converge(src, state["tag"], state["image"], worker, box,
-                           state["machine"], apply=False, reserve=reserve, status=status,
-                           expected_seccomp=expected_policy, actions_out=box_actions,
-                           **resume_worker)
+            boxes_preview(boxes, src, state["tag"], state["image"], worker, box,
+                          state["machine"], apply=False, reserve=reserve, status=status,
+                          expected_seccomp=expected_policy, actions_out=box_actions,
+                          **resume_worker)
 
     if managed:
         if not prior and worker and not migration:
@@ -808,8 +817,9 @@ def deploy(root, action, sha, tmp):
     if action == "deploy" and needs_mutation:
         if not fresh and not offline:
             idle()
-        backup_id = _create_backup(root, reason="pre-deploy-" + sha[:7], sha=sha,
-                                   check_healthy=False, verify_services=True)
+        backup_id = _create_backup(
+            root, reason="pre-deploy-" + sha[:7], sha=sha, check_healthy=False,
+            verify_services=True, automatic=True, include_images=False)
         print(f"Backup {backup_id}", flush=True)
         if not fresh and not offline:
             idle()
@@ -941,10 +951,30 @@ BACKUP_SCHEMA = 1
 BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
 BACKUP_REASON = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 BACKUP_EXCLUDES = {"backups", "migrations", "maintenance", ".maintenance"}
+# Regenerable controller caches/logs excluded from data/ backups.
+DATA_BACKUP_EXCLUDES = (".npm", ".bb/logs")
+# Regenerable worker-home caches, debug directories and runtime package dirs.
+# Keep credentials, machine identity, sessions/thread storage and projects.
+WORKER_HOME_EXCLUDES = (
+    ".npm/_cacache",
+    ".npm/_prebuilds",
+    ".npm/_logs",
+    "stocktmp",
+    ".codex/packages",
+    ".cache",
+    ".local/share/claude",
+    ".local/share/fnm",
+    ".bb-machines/*/plugins",
+    ".bb-machines/*/npm",
+    ".bb-machines/*/plugin-host-artifacts",
+    ".bb-machines/*/logs",
+)
+AUTO_BACKUP_KEEP = 3
 CHECKSUM = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)")
 CONTAINER_ID_FULL = re.compile(r"[0-9a-f]{64}")
 METADATA = {"manifest.json", "SHA256SUMS", "RESTORE.md"}
 VOLUME_HELPERS = {"worker-home.tar.gz", "engine-data.tar.gz"}
+EXCLUDE_PATTERN = re.compile(r"[A-Za-z0-9._*/-]+")
 
 
 def _backup_private(path, *, directory):
@@ -1010,7 +1040,16 @@ def _sha256_file(path):
     return digest_value.hexdigest()
 
 
-def _tree_size(path):
+def _is_excluded(path, excludes):
+    parts = path.split("/")
+    for index in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:index])
+        if any(fnmatch.fnmatchcase(prefix, pattern) for pattern in excludes):
+            return True
+    return False
+
+
+def _tree_size(path, excludes=()):
     total = 0
     if path.is_symlink() or not path.exists():
         return 0
@@ -1020,9 +1059,20 @@ def _tree_size(path):
         except OSError:
             return 0
     for current, directories, filenames in os.walk(path, followlinks=False):
-        directories[:] = [name for name in directories if name not in BACKUP_EXCLUDES]
+        root = Path(current)
+        kept = []
+        for name in directories:
+            relative = (root / name).relative_to(path).as_posix()
+            if name not in BACKUP_EXCLUDES and not _is_excluded(relative, excludes):
+                kept.append(name)
+        directories[:] = kept
         for name in filenames:
-            item = Path(current) / name
+            if name in BACKUP_EXCLUDES:
+                continue
+            item = root / name
+            relative = item.relative_to(path).as_posix()
+            if _is_excluded(relative, excludes):
+                continue
             try:
                 info = item.lstat()
             except OSError:
@@ -1047,7 +1097,7 @@ def _tar_xattrs(path):
     return headers
 
 
-def _tar_add(tar, path, arcname, inodes):
+def _tar_add(tar, path, arcname, inodes, excludes=()):
     info = path.lstat()
     member = tarfile.TarInfo(arcname)
     member.uid, member.gid = info.st_uid, info.st_gid
@@ -1058,9 +1108,10 @@ def _tar_add(tar, path, arcname, inodes):
         member.type = tarfile.DIRTYPE
         tar.addfile(member)
         for child in sorted(path.iterdir(), key=lambda item: item.name):
-            if child.name in BACKUP_EXCLUDES:
+            child_name = arcname + "/" + child.name
+            if child.name in BACKUP_EXCLUDES or _is_excluded(child_name, excludes):
                 continue
-            _tar_add(tar, child, arcname + "/" + child.name, inodes)
+            _tar_add(tar, child, child_name, inodes, excludes)
     elif stat.S_ISLNK(info.st_mode):
         member.type = tarfile.SYMTYPE
         member.linkname = os.readlink(path)
@@ -1093,7 +1144,7 @@ def _gnu_tar():
     return result.returncode == 0 and b"GNU tar" in result.stdout
 
 
-def _host_tar_create(root, archive, members):
+def _host_tar_create(root, archive, members, excludes=()):
     members = [name for name in members if (root / name).exists() or (root / name).is_symlink()]
     require(members, "No backup files are present for a component")
     compressed = archive.name.endswith(".gz")
@@ -1102,6 +1153,8 @@ def _host_tar_create(root, archive, members):
                      "--xattrs", "--xattrs-include=*", "--acls"]
         for name in sorted(BACKUP_EXCLUDES):
             arguments.extend(("--exclude=" + name, "--exclude=*/" + name))
+        for pattern in excludes:
+            arguments.append("--exclude=" + pattern)
         arguments.extend(("-czf" if compressed else "-cf", str(archive), *members))
         result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, timeout=3600)
@@ -1132,7 +1185,7 @@ def _host_tar_create(root, archive, members):
                     member.pax_headers = _tar_xattrs(parent_path)
                     tar.addfile(member)
                     added.add(parent)
-            _tar_add(tar, root / name, name, inodes)
+            _tar_add(tar, root / name, name, inodes, excludes)
             added.add(name)
     archive.chmod(0o600)
 
@@ -1542,18 +1595,31 @@ def _volume_helper(volume, image, *, read_only, script, stdin_file=None, stdout_
     return result.stdout or b""
 
 
-def _volume_measure(volume, image):
+def _validate_excludes(patterns):
+    require(all(isinstance(pattern, str) and EXCLUDE_PATTERN.fullmatch(pattern)
+                and not pattern.startswith("/") and ".." not in pattern.split("/")
+                for pattern in patterns), "Invalid backup exclusion pattern")
+
+
+def _tar_exclude_flags(patterns, prefix="./"):
+    return " ".join("--exclude=" + shlex.quote(prefix + pattern) for pattern in patterns)
+
+
+def _volume_measure(volume, image, excludes=()):
     require(isinstance(image, str) and image, "No image is available to measure the volume")
-    output = _volume_helper(volume, image, read_only=True, script="exec du -sb .",
-                            capture=True)
+    flags = _tar_exclude_flags(excludes)
+    script = "exec du -sb " + (flags + " " if flags else "") + "."
+    output = _volume_helper(volume, image, read_only=True, script=script, capture=True)
     fields = output.split()
     require(fields and fields[0].isdigit(), "Could not measure backup volume size")
     return int(fields[0])
 
 
-def _volume_capture(volume, image, path, staging):
-    script = ("exec tar -czf - --format=pax --numeric-owner "
-              "--xattrs --xattrs-include='*' --acls .")
+def _volume_capture(volume, image, path, staging, excludes=()):
+    flags = _tar_exclude_flags(excludes)
+    script = ("exec tar -cf - --format=pax --numeric-owner "
+              "--xattrs --xattrs-include='*' --acls "
+              + (flags + " " if flags else "") + ".")
     with path.open("wb") as output:
         _volume_helper(volume, image, read_only=True, script=script, stdout_file=output)
     path.chmod(0o600)
@@ -1567,23 +1633,65 @@ def _volume_capture(volume, image, path, staging):
     return expected
 
 
+def _engine_volume_has_workloads(volume, image):
+    require(isinstance(image, str) and image, "No image is available to inspect the engine volume")
+    script = (
+        "set -eu\n"
+        "found=0\n"
+        "for f in containers/*/config.v2.json; do [ -f \"$f\" ] && found=1; done\n"
+        "for d in volumes/*/_data; do [ -d \"$d\" ] && found=1; done\n"
+        "if [ \"$found\" = 1 ]; then echo yes; else echo no; fi\n"
+    )
+    output = _volume_helper(volume, image, read_only=True, script=script, capture=True)
+    require(output.strip() in (b"yes", b"no"), "Could not inspect backup engine volume")
+    return output.strip() == b"yes"
+
+
+def _preserve_excluded_volume_paths(volume, image, excludes, path):
+    _validate_excludes(excludes)
+    if not excludes:
+        return None
+    script = (
+        "set -eu\n"
+        "paths=''\n"
+        "for pattern in " + " ".join(excludes) + "; do\n"
+        "  for match in $pattern; do\n"
+        "    if [ -e \"$match\" ] || [ -L \"$match\" ]; then\n"
+        "      paths=\"$paths $match\"\n"
+        "    fi\n"
+        "  done\n"
+        "done\n"
+        "[ -n \"$paths\" ] || exit 0\n"
+        "exec tar -cf - --format=pax --numeric-owner --xattrs "
+        "--xattrs-include='*' --acls $paths\n"
+    )
+    with path.open("wb") as output:
+        _volume_helper(volume, image, read_only=True, script=script, stdout_file=output)
+    path.chmod(0o600)
+    return path if path.stat().st_size else None
+
+
 def _archive_manifest(path, *, require_root=True):
     with path.open("rb") as stream:
         entries, anchors = _read_archive(stream, require_root=require_root)
     return _manifest(entries, anchors, {})
 
 
-def _backup_estimate(root, images, worker, engine, helper_image):
-    total = sum(_tree_size(root / name) for name in ("data", "config", "engine", "releases"))
-    total += sum(record.get("size", 0) for record in images)
-    for volume in (worker.get("volume"), engine.get("volume")):
-        if volume:
-            total += _volume_measure(volume, helper_image)
+def _backup_estimate(root, images, worker, engine, helper_image, *, include_images):
+    total = _tree_size(root / "data", DATA_BACKUP_EXCLUDES)
+    total += sum(_tree_size(root / name) for name in ("config", "engine", "releases"))
+    if include_images:
+        total += sum(record.get("size", 0) for record in images)
+    if worker.get("present") and worker.get("volumePresent", True) and worker.get("volume"):
+        total += _volume_measure(worker["volume"], helper_image, WORKER_HOME_EXCLUDES)
+    if engine.get("volumeIncluded", True) and engine.get("volume"):
+        total += _volume_measure(engine["volume"], helper_image)
     return total
 
 
 def _compress_file(source, destination):
-    with source.open("rb") as reader, gzip.open(destination, "wb", compresslevel=6) as writer:
+    # Compression happens after services restart; favor downtime over archive size.
+    with source.open("rb") as reader, gzip.open(destination, "wb", compresslevel=1) as writer:
         shutil.copyfileobj(reader, writer, 1024 * 1024)
     destination.chmod(0o600)
     source.unlink()
@@ -1648,6 +1756,40 @@ def _container_exists(name):
     return name in docker("ps", "-a", "--format", "{{.Names}}").splitlines()
 
 
+def _wait_box_cli():
+    for attempt in range(61):
+        try:
+            rows = json.loads(docker("exec", "bb", "bb", "box", "machines", "--json"))
+            if isinstance(rows, list):
+                return
+        except (RuntimeError, ValueError, TypeError, RecursionError):
+            pass
+        if attempt == 60:
+            raise RuntimeError("Timed out waiting for the BB Box plugin CLI")
+        time.sleep(2)
+
+
+def _start_worker_via_box(worker_record, worker_id_value):
+    box = worker_record["box"]
+    last_error = None
+    for attempt in range(61):
+        try:
+            rows = json.loads(docker("exec", "bb", "bb", "box", "machines", "--json"))
+            if not isinstance(rows, list):
+                raise RuntimeError("Unexpected BB Box machine list")
+            docker("exec", "bb", "bb", "box", "start", box,
+                   "--machine", timeout=600)
+            return
+        except (RuntimeError, ValueError, TypeError, RecursionError) as error:
+            last_error = error
+            if _container_running(worker_id_value):
+                return
+            if attempt == 60:
+                raise RuntimeError(
+                    "Could not start the BB Box worker: " + str(last_error)) from None
+            time.sleep(2)
+
+
 def _start_runtime(worker_record, engine_record, *, start_controller, start_worker,
                    start_engine, verify_services, ensure_loaders=False, strict=True,
                    machine_expected=""):
@@ -1658,16 +1800,27 @@ def _start_runtime(worker_record, engine_record, *, start_controller, start_work
     if start_controller and _container_exists("bb"):
         if not _container_running("bb"):
             docker("start", "bb", timeout=120)
-        if verify_services or strict:
-            _wait_controller_health()
+        if verify_services or strict or start_worker or machine_expected:
+            if verify_services or strict:
+                _wait_controller_health()
+            else:
+                try:
+                    for _ in range(31):
+                        try:
+                            docker("exec", "bb", "curl", "-fsS", "--max-time", "5",
+                                   "http://127.0.0.1:38886/health")
+                            break
+                        except RuntimeError:
+                            time.sleep(2)
+                except RuntimeError:
+                    pass
     if start_worker and worker_record.get("present"):
         worker_id_value = worker_record.get("container") or worker_id(allow_stopped=True)[0]
         if _container_running(worker_id_value):
             pass
         elif _container_exists("bb") and _container_running("bb"):
             try:
-                docker("exec", "bb", "bb", "box", "start", worker_record["box"],
-                       "--machine", timeout=600)
+                _start_worker_via_box(worker_record, worker_id_value)
             except RuntimeError:
                 if strict:
                     raise
@@ -1799,9 +1952,6 @@ def _validate_backup(directory, backup_id):
                 and isinstance(record.get("tags"), list)
                 and all(isinstance(tag, str) for tag in record["tags"]) for record in images),
             "Backup image inventory is invalid")
-    if images:
-        require(any(name.startswith("images.tar") for name in component_files),
-                "Backup is missing image archives")
     releases = manifest["releases"]
     for name in ("current", "previous"):
         revision = releases.get(name)
@@ -1824,15 +1974,79 @@ def _validate_backup(directory, backup_id):
             require("worker-home.tar.gz" in component_files, "Backup is missing the worker home")
     engine = manifest["engine"]
     require(isinstance(engine.get("present"), bool), "Backup engine record is invalid")
+    require(type(engine.get("volumeIncluded", True)) is bool,
+            "Backup engine volume inclusion flag is invalid")
+    volume_included = engine.get("volumeIncluded", True)
     if engine.get("volume"):
         require(isinstance(engine.get("volumeLabels"), dict),
                 "Backup engine volume labels are invalid")
-        require("engine-data.tar.gz" in component_files, "Backup is missing the engine volume")
+        if volume_included:
+            require("engine-data.tar.gz" in component_files, "Backup is missing the engine volume")
+        else:
+            require(isinstance(engine.get("volumeSkipped"), str)
+                    and engine["volumeSkipped"],
+                    "Skipped engine volume is missing its reason")
+            require("engine-data.tar.gz" not in component_files,
+                    "Skipped engine volume has an archive")
+    else:
+        require(not volume_included, "Backup engine volume metadata is invalid")
+    include_images = manifest.get("includeImages", True)
+    require(type(include_images) is bool, "Backup includeImages flag is invalid")
+    require(type(manifest.get("automatic", False)) is bool,
+            "Backup automatic flag is invalid")
+    excludes = manifest.get("excludes", {})
+    require(isinstance(excludes, dict) and set(excludes) <= {"data", "workerHome"},
+            "Backup exclusions are invalid")
+    for patterns in excludes.values():
+        require(isinstance(patterns, list), "Backup exclusions are invalid")
+        _validate_excludes(patterns)
+    if images:
+        if include_images:
+            require(any(name.startswith("images.tar") for name in component_files),
+                    "Backup is missing image archives")
+        else:
+            require(not any(name.startswith("images.tar") for name in component_files),
+                    "Backup has unexpected image archives")
     return manifest
 
 
+def _prune_automatic_backups(backups, *, keep=AUTO_BACKUP_KEEP, current_id=None):
+    candidates = []
+    for path in backups.iterdir():
+        if path.name.startswith(".") or not path.is_dir() or path.is_symlink():
+            continue
+        if not BACKUP_ID.fullmatch(path.name):
+            continue
+        try:
+            _backup_private(path, directory=True)
+            manifest_path = path / "manifest.json"
+            _backup_private(manifest_path, directory=False)
+            manifest = json.loads(manifest_path.read_text())
+            if isinstance(manifest, dict) and manifest.get("automatic") is True:
+                candidates.append(path)
+        except (OSError, ValueError, RuntimeError, SystemExit):
+            continue
+    candidates.sort(key=lambda item: item.name, reverse=True)
+    kept = set()
+    if current_id in {path.name for path in candidates}:
+        kept.add(current_id)
+    for path in candidates:
+        if len(kept) >= keep:
+            break
+        kept.add(path.name)
+    pruned = []
+    for path in sorted(candidates, key=lambda item: item.name):
+        if path.name in kept:
+            continue
+        size = sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+        shutil.rmtree(path)
+        pruned.append((path.name, size))
+        print(f"Pruned automatic backup {path.name} ({size / (1024 * 1024):.1f} MiB)", flush=True)
+    return pruned
+
+
 def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=True,
-                   id_override=None):
+                   id_override=None, include_images=False, automatic=False):
     reason = _backup_reason(reason)
     require(re.fullmatch(SHA, sha), "Invalid backup revision")
     _load_box_id(root)
@@ -1845,12 +2059,31 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
         check_auth()
         idle()
     worker_record = _worker_record(root, worker, box, live, strict=check_healthy)
-    engine_record = _engine_record(live)
+    engine_record = dict(_engine_record(live))
     images = _collect_images(root, live, worker)
     helper_image = ((worker_record.get("image") if worker_record.get("present") else None)
                     or (engine_record.get("image") if engine_record.get("present") else None)
                     or (live.get("bb") or {}).get("Image"))
-    estimate = _backup_estimate(root, images, worker_record, engine_record, helper_image)
+    engine_record["volumeIncluded"] = False
+    engine_record["volumeSkipped"] = "volume absent"
+    if engine_record.get("volume"):
+        require(helper_image, "No image is available to inspect the backup engine volume")
+        if _engine_volume_has_workloads(engine_record["volume"], helper_image):
+            engine_record["volumeIncluded"] = True
+            engine_record["volumeSkipped"] = None
+        else:
+            engine_record["volumeSkipped"] = "no containers or volumes"
+    estimate = _backup_estimate(root, images, worker_record, engine_record, helper_image,
+                                include_images=include_images)
+    projected_mib = estimate / (1024 * 1024)
+    print(
+        "Backup projected payload: "
+        f"{projected_mib:.1f} MiB; image archives: "
+        f"{'included' if include_images else 'skipped'}; engine volume: "
+        f"{'included' if engine_record['volumeIncluded'] else 'skipped (' + engine_record['volumeSkipped'] + ')'}; "
+        "expected stopped-service downtime: consistent capture only "
+        "(compression, image saves and verification run after restart)",
+        flush=True)
     free = shutil.disk_usage(root).free
     require(free >= estimate + 16 * 1024**2,
             "Need more free space on the deployment volume for the backup")
@@ -1861,9 +2094,14 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
     staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=backups))
     staging.chmod(0o700)
     worker_running = bool(worker and inspect(worker)["State"].get("Running"))
-    engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
+    engine_running = bool("engine" in live and live["engine"]["State"].get("Running")
+                          and engine_record["volumeIncluded"])
     stopped = {"worker": False, "engine": False, "controller": False}
     published = False
+    services_restarted = False
+    _validate_excludes(WORKER_HOME_EXCLUDES)
+    _validate_excludes(DATA_BACKUP_EXCLUDES)
+    downtime_start = time.monotonic()
     try:
         try:
             if worker_running:
@@ -1883,31 +2121,30 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 _require_stopped(inspect("bb"), "controller")
 
             components = {}
+            pending = []
 
             def record_component(name, filename, size, digest_value):
                 components[name] = {"file": filename, "size": size, "sha256": digest_value}
 
-            def add_tree(name, filename, members):
-                path = staging / filename
-                _host_tar_create(root, path, members)
-                _verify_tree_archive(path, require_root=False)
-                record_component(name, filename, path.stat().st_size, _sha256_file(path))
-                return path
+            def add_tree(name, filename, members, excludes=()):
+                raw = staging / (name + ".tar")
+                _host_tar_create(root, raw, members, excludes)
+                pending.append((name, filename, raw, False))
 
             if worker_record.get("present") and worker_record.get("volumePresent", True):
                 require(helper_image, "No image is available for the worker volume helper")
-                volume_path = staging / "worker-home.tar.gz"
-                _volume_capture(worker_record["volume"], helper_image, volume_path, staging)
-                record_component("worker_home", "worker-home.tar.gz", volume_path.stat().st_size,
-                                 _sha256_file(volume_path))
-            if engine_record.get("volume"):
+                raw = staging / "worker-home.tar"
+                _volume_capture(worker_record["volume"], helper_image, raw, staging,
+                                WORKER_HOME_EXCLUDES)
+                pending.append(("worker_home", "worker-home.tar.gz", raw, True))
+            if engine_record.get("volume") and engine_record["volumeIncluded"]:
                 require(helper_image, "No image is available for the engine volume helper")
-                volume_path = staging / "engine-data.tar.gz"
-                _volume_capture(engine_record["volume"], helper_image, volume_path, staging)
-                record_component("engine_volume", "engine-data.tar.gz", volume_path.stat().st_size,
-                                 _sha256_file(volume_path))
+                raw = staging / "engine-data.tar"
+                _volume_capture(engine_record["volume"], helper_image, raw, staging)
+                pending.append(("engine_volume", "engine-data.tar.gz", raw, True))
             if (root / "data").is_dir() and not (root / "data").is_symlink():
-                add_tree("data", "data.tar.gz", ["data"])
+                add_tree("data", "data.tar.gz", ["data"],
+                         tuple("data/" + pattern for pattern in DATA_BACKUP_EXCLUDES))
             if (root / "config").is_dir() and not (root / "config").is_symlink():
                 add_tree("config", "config.tar.gz", ["config"])
             tls_members = [name for name in ("engine/server", "engine/issuer")
@@ -1918,7 +2155,39 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                                if (root / name).exists() or (root / name).is_symlink()]
             if release_members:
                 add_tree("releases", "releases.tar.gz", release_members)
-            if images:
+            current = _pointer_safe(root, "current")
+            previous = _pointer_safe(root, "previous")
+
+            # Restart before the expensive compression/validation pass so
+            # downtime covers only consistent capture and stopped-volume checks.
+            restart_error = None
+            try:
+                _start_runtime(
+                    worker_record, engine_record,
+                    start_controller=stopped["controller"], start_worker=stopped["worker"],
+                    start_engine=stopped["engine"],
+                    verify_services=bool(verify_services and (bb_running or "bb" in live)),
+                    strict=verify_services, ensure_loaders=False)
+            except BaseException as error:
+                restart_error = error
+                try:
+                    _start_runtime(
+                        worker_record, engine_record,
+                        start_controller=stopped["controller"], start_worker=stopped["worker"],
+                        start_engine=stopped["engine"], verify_services=False,
+                        strict=False, ensure_loaders=False)
+                except BaseException as restart_failure:
+                    restart_error = RuntimeError(
+                        f"{error}; service restart failed: {restart_failure}")
+            services_restarted = True
+            downtime = time.monotonic() - downtime_start if any(stopped.values()) else 0.0
+
+            for name, filename, raw, require_root in pending:
+                path = staging / filename
+                _compress_file(raw, path)
+                _verify_tree_archive(path, require_root=require_root)
+                record_component(name, filename, path.stat().st_size, _sha256_file(path))
+            if include_images and images:
                 image_path = staging / "images.tar"
                 references = []
                 for record in images:
@@ -1933,14 +2202,16 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 record_component("images", "images.tar.gz", compressed_path.stat().st_size,
                                  _sha256_file(compressed_path))
 
-            current = _pointer_safe(root, "current")
-            previous = _pointer_safe(root, "previous")
             manifest = {
                 "schema": BACKUP_SCHEMA,
                 "id": final_id,
                 "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "reason": reason,
+                "automatic": automatic,
                 "revision": sha,
+                "includeImages": include_images,
+                "excludes": {"data": list(DATA_BACKUP_EXCLUDES),
+                             "workerHome": list(WORKER_HOME_EXCLUDES)},
                 "components": components,
                 "images": [{key: record[key] for key in ("id", "tags", "sources")}
                            for record in images],
@@ -1967,7 +2238,9 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 "```\n\n"
                 "Restore order is security and policy loaders, controller, worker through BB Box, then\n"
                 "the development engine. The current broken state is preserved in a private\n"
-                "pre-restore snapshot under the deployment root's backups/ directory first.\n\n"
+                "pre-restore snapshot under the deployment root's backups/ directory first. Excluded\n"
+                "live worker-home paths are preserved and merged back. If image archives were skipped,\n"
+                "the restore requires the recorded images to remain in the local Docker daemon.\n\n"
                 f"Backup ID: {final_id}\n"
                 f"Created: {manifest['createdAt']}\n"
                 f"Revision: {sha}\n"
@@ -1978,31 +2251,39 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
             _write_private(staging / "SHA256SUMS", _checksum_text(staging, names))
             _validate_backup(staging, final_id)
             _fsync_backup_files(staging)
-            _start_runtime(
-                worker_record, engine_record,
-                start_controller=stopped["controller"], start_worker=stopped["worker"],
-                start_engine=stopped["engine"],
-                verify_services=bool(verify_services and (bb_running or "bb" in live)),
-                strict=verify_services, ensure_loaders=False)
             os.rename(staging, final)
             _fsync_directory(backups)
             published = True
+            pruned = (_prune_automatic_backups(backups, current_id=final_id)
+                      if automatic else [])
+            total_size = sum(path.stat().st_size for path in final.rglob("*") if path.is_file())
+            pruned_text = ("; pruned " + ", ".join(name for name, _ in pruned)) if pruned else ""
+            print(
+                f"Backup {final_id}: size {total_size / (1024 * 1024):.1f} MiB "
+                f"(projected payload {projected_mib:.1f} MiB); image archives: "
+                f"{'included' if include_images else 'skipped'}; services stopped "
+                f"{downtime:.1f}s{pruned_text}",
+                flush=True)
+            if restart_error is not None:
+                raise RuntimeError(
+                    f"Backup {final_id} was verified, but services did not restart cleanly: "
+                    + str(restart_error))
             return final_id
         except BaseException as error:
-            restart_error = None
-            if any(stopped.values()):
+            restart_failure = None
+            if any(stopped.values()) and not services_restarted:
                 try:
                     _start_runtime(
                         worker_record, engine_record,
                         start_controller=stopped["controller"], start_worker=stopped["worker"],
                         start_engine=stopped["engine"], verify_services=False,
                         strict=False, ensure_loaders=False)
-                except BaseException as restart_failure:
-                    restart_error = restart_failure
-            if restart_error is not None:
+                except BaseException as failure:
+                    restart_failure = failure
+            if restart_failure is not None:
                 detail = str(error) or type(error).__name__
                 raise RuntimeError(
-                    f"Backup failed and not all stopped services restarted: {restart_error} "
+                    f"Backup failed and not all stopped services restarted: {restart_failure} "
                     f"(original failure: {detail})") from None
             raise
     finally:
@@ -2082,19 +2363,29 @@ def _restore_releases(root, manifest, archive):
 
 
 def _restore_images(manifest, archive):
-    docker("load", "-i", str(archive), timeout=1800)
+    if archive is not None:
+        docker("load", "-i", str(archive), timeout=1800)
     for record in manifest["images"]:
-        references = record["tags"] or [record["id"]]
-        for reference in references:
-            actual = docker("image", "inspect", "--format", "{{.Id}}", reference)
-            require(actual == record["id"], "Restored image does not match the backup")
+        image = record["id"]
+        try:
+            actual = docker("image", "inspect", "--format", "{{.Id}}", image)
+        except RuntimeError:
+            raise RuntimeError(
+                f"Restore requires local image {image}; image archives were not included "
+                "in this backup") from None
+        require(actual == image, "Restored image does not match the backup")
+        for tag in record.get("tags", []):
+            docker("image", "tag", image, tag, timeout=120)
 
 
-def _restore_volume(volume, labels, image, archive, staging):
+def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()):
     require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image),
             "Backup has no image for volume extraction")
     require(image_id(image) == image, "Backup volume helper image is unavailable")
+    _validate_excludes(exclude_patterns)
     info = _volume_metadata(volume)
+    preserved = None
+    preserved_manifest = {}
     if info is None:
         arguments = ["volume", "create"]
         for key, value in sorted(labels.items()):
@@ -2107,6 +2398,12 @@ def _restore_volume(volume, labels, image, archive, staging):
         require(all((info.get("Labels") or {}).get(key) == value
                     for key, value in labels.items()),
                 "Volume labels differ from the backup")
+        if exclude_patterns:
+            preserved_file = staging / (Path(volume).name + "-excluded.tar")
+            preserved = _preserve_excluded_volume_paths(
+                volume, image, exclude_patterns, preserved_file)
+            if preserved is not None:
+                preserved_manifest = _archive_manifest(preserved, require_root=False)
     script = ("set -eu\n"
               "find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n"
               "tar -xzf - --numeric-owner --same-owner --delay-directory-restore "
@@ -2114,7 +2411,17 @@ def _restore_volume(volume, labels, image, archive, staging):
               "sync -f .\n")
     with archive.open("rb") as stream:
         _volume_helper(volume, image, read_only=False, script=script, stdin_file=stream)
+    if preserved is not None:
+        restore_preserved = ("set -eu\n"
+                             "tar -xf - --numeric-owner --same-owner --delay-directory-restore "
+                             "--xattrs --xattrs-include='*' --acls\n"
+                             "sync -f .\n")
+        with preserved.open("rb") as stream:
+            _volume_helper(volume, image, read_only=False, script=restore_preserved,
+                           stdin_file=stream)
     expected = _archive_manifest(archive, require_root=True)
+    combined = dict(expected)
+    combined.update(preserved_manifest)
     with tempfile.TemporaryFile(dir=staging) as readback:
         _volume_helper(volume, image, read_only=True,
                        script=("exec tar -czf - --format=pax --numeric-owner "
@@ -2123,7 +2430,7 @@ def _restore_volume(volume, labels, image, archive, staging):
         readback.seek(0)
         entries, anchors = _read_archive(readback, require_root=True)
         actual = _manifest(entries, anchors, {})
-    require(_matches_restore(expected, actual), "Restored volume does not match the backup")
+    require(_matches_restore(combined, actual), "Restored volume does not match the backup")
 
 
 def _check_restore_targets(manifest):
@@ -2135,7 +2442,7 @@ def _check_restore_targets(manifest):
                         for key, value in worker["volumeLabels"].items()),
                     "Worker home volume labels differ from the backup")
     engine = manifest["engine"]
-    if engine.get("volume"):
+    if engine.get("volume") and engine.get("volumeIncluded", True):
         info = _volume_metadata(engine["volume"])
         if info is not None:
             require(all((info.get("Labels") or {}).get(key) == value
@@ -2158,6 +2465,8 @@ def _restore_release_containers(root, manifest, worker_record):
     engine_enabled = "bb-engine" in env
     require(not manifest["engine"].get("present") or engine_enabled,
             "Restored engine configuration is missing")
+    network_id = bridge()
+    require(not engine_enabled or network_id, "Restored engine requires the bb_default network")
     with tempfile.TemporaryDirectory(dir=root) as temporary:
         scratch = Path(temporary)
         network_flags = []
@@ -2188,6 +2497,8 @@ def _restore_release_containers(root, manifest, worker_record):
         compose("bb", target, "up", "-d", "--wait", "--no-build", "--no-deps",
                 "--force-recreate", "bb")
         _wait_controller_health()
+        if manifest["worker"].get("present"):
+            _wait_box_cli()
 
         worker = dict(worker_record)
         if manifest["worker"].get("present"):
@@ -2329,7 +2640,8 @@ def restore_action(root, backup_id, sha):
                      + "-pre-restore-" + backup_id)
     snapshot_id = _create_backup(
         root, reason="pre-restore", sha=sha, check_healthy=False,
-        verify_services=False, id_override=snapshot_base)
+        verify_services=False, id_override=snapshot_base, automatic=False,
+        include_images=False)
     snapshot_path = str(root / "backups" / snapshot_id)
     print(f"Preserved current state in backups/{snapshot_id}", flush=True)
     try:
@@ -2362,8 +2674,7 @@ def restore_action(root, backup_id, sha):
         _check_restore_targets(manifest)
 
         # Restore order: images, releases and pointers, config/TLS, data, then volumes.
-        if "images.tar.gz" in components:
-            _restore_images(manifest, components["images.tar.gz"])
+        _restore_images(manifest, components.get("images.tar.gz"))
         if "releases.tar.gz" in components:
             _restore_releases(root, manifest, components["releases.tar.gz"])
         else:
@@ -2384,12 +2695,14 @@ def restore_action(root, backup_id, sha):
         volume_staging = Path(tempfile.mkdtemp(prefix=".restore-volume-", dir=root))
         try:
             if manifest["worker"].get("present") and manifest["worker"].get("volumePresent", True):
+                worker_excludes = manifest.get("excludes", {}).get("workerHome", [])
                 _restore_volume(manifest["worker"]["volume"], manifest["worker"]["volumeLabels"],
                                 manifest["worker"]["image"], components["worker-home.tar.gz"],
-                                volume_staging)
-            if manifest["engine"].get("volume"):
-                helper = (manifest["engine"].get("image")
-                          or manifest["worker"].get("image")
+                                volume_staging, exclude_patterns=worker_excludes)
+            if (manifest["engine"].get("volume")
+                    and manifest["engine"].get("volumeIncluded", True)):
+                helper = (manifest["worker"].get("image")
+                          or manifest["engine"].get("image")
                           or (manifest["images"][0]["id"] if manifest["images"] else None))
                 _restore_volume(manifest["engine"]["volume"], manifest["engine"]["volumeLabels"],
                                 helper, components["engine-data.tar.gz"], volume_staging)
@@ -2458,7 +2771,7 @@ def restore_action(root, backup_id, sha):
             f"backup {backup_id} remains intact. Manual recovery required: {message}") from None
 
 
-def backup_action(root, sha, reason):
+def backup_action(root, sha, reason, include_images=False):
     require(re.fullmatch(SHA, sha), "Invalid backup revision")
     environment(root)
     live = _backup_inventory(root)
@@ -2468,7 +2781,8 @@ def backup_action(root, sha, reason):
         check_auth()
         idle()
     return _create_backup(root, reason=reason, sha=sha, check_healthy=False,
-                          verify_services=True)
+                          verify_services=True, include_images=include_images,
+                          automatic=False)
 
 
 def main(action, path, sha, *extra):
@@ -2489,9 +2803,14 @@ def main(action, path, sha, *extra):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             if action == "backup":
-                require(len(extra) <= 1, "Usage: backup [reason]")
-                reason = _backup_reason(extra[0]) if extra else "manual"
-                backup_id = backup_action(root, sha, reason)
+                args = list(extra)
+                include_images = False
+                if args and args[-1] == "--images":
+                    include_images = True
+                    args.pop()
+                require(len(args) <= 1, "Usage: backup [reason] [--images]")
+                reason = _backup_reason(args[0]) if args else "manual"
+                backup_id = backup_action(root, sha, reason, include_images)
                 print(f"Backup {backup_id}", flush=True)
             elif action == "restore":
                 require(len(extra) == 1, "Usage: restore BACKUP-ID")

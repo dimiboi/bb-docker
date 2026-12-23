@@ -72,6 +72,7 @@ class VM:
         if check and result.returncode:
             if capture:
                 sys.stderr.buffer.write(result.stderr)
+                sys.stdout.buffer.write(result.stdout)
             # Avoid printing the entire embedded host program in exception output.
             raise SystemExit(f"{self.name} command failed ({result.returncode})")
         return result
@@ -351,12 +352,22 @@ def converge(src, tag, image_id, worker, box_id, machine_id, **kwargs):
 
 def backup_restore(vm, revision):
     before = managed_worker(vm)
+    marker = "/home/box/.npm/_cacache/vm-preserved"
+    vm.ssh(f"docker exec -u box {before.container} sh -ec "
+           "'mkdir -p \"$HOME/.npm/_cacache\" && printf vm-preserved > \"$HOME/.npm/_cacache/vm-preserved\"'",
+           capture=True)
     result = vm.deploy(revision, "backup", "vm-check", capture=True)
     match = re.search(rb"Backup ([0-9]{8}T[0-9]{6}Z-[A-Za-z0-9-]+)", result.stdout)
     require(match is not None, "Manual backup did not print an ID")
     backup_id = match.group(1).decode()
     backups = vm.ssh("ls -1 /srv/bb/backups", capture=True).stdout.decode().splitlines()
     require(backup_id in backups, "Manual backup directory is missing")
+    manifest_raw = vm.ssh(f"cat /srv/bb/backups/{backup_id}/manifest.json", capture=True).stdout
+    manifest = json.loads(manifest_raw)
+    require(".npm/_cacache" in manifest["excludes"]["workerHome"],
+            "Backup manifest does not record worker-home exclusions")
+    require(manifest["includeImages"] is False,
+            "Manual VM backup unexpectedly included image archives")
     vm.script("check", "persist")
     with fixture_checkout(revision) as fixture:
         changed = fixture("security/recover.sh", "# VM backup and restore fixture")
@@ -372,6 +383,8 @@ def backup_restore(vm, revision):
     restored = managed_worker(vm)
     require((restored.box, restored.machine) == (before.box, before.machine),
             "Full restore changed the worker machine identity")
+    vm.ssh(f"docker exec -u box {restored.container} sh -ec "
+           f"'test \"$(cat {marker})\" = vm-preserved'", capture=True)
     vm.script("check", "persist")
     backups = vm.ssh("ls -1 /srv/bb/backups", capture=True).stdout.decode().splitlines()
     snapshots = [name for name in backups if "-pre-restore-" + backup_id in name]
@@ -397,8 +410,8 @@ def full_lifecycle(vm, revision):
     require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
-    backup_restore(vm, revision)
     vm.script("check", "seed")
+    backup_restore(vm, revision)
 
     before = vm.ids()
     vm.deploy(revision, "plan")

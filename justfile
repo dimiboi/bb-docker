@@ -37,6 +37,10 @@ migrate-worker:
 backup reason="manual":
     python3 scripts/deploy.py backup "{{reason}}"
 
+# Create a backup including compressed service image archives.
+backup-images reason="manual":
+    python3 scripts/deploy.py backup "{{reason}}" --images
+
 # Restore a verified backup by its exact ID. Discards later changes.
 restore backup_id:
     python3 scripts/deploy.py restore "{{backup_id}}"

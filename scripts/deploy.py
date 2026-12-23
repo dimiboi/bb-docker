@@ -1,11 +1,13 @@
 """Send one committed release to the configured Docker host over SSH."""
 
 import argparse
+import base64
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
+import zlib
 
 
 BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
@@ -53,7 +55,11 @@ def payload(action, root, revision, *extra):
     # Use the same commit for the remote program and the input tar stream.
     program = (git("show", revision + ":scripts/archive.py").decode()
                + "\n" + git("show", revision + ":scripts/host.py").decode())
-    command = shlex.join(["python3", "-c", program, action, root, revision, *extra])
+    # Linux limits one exec argument to 128 KiB; keep the remote program compact.
+    encoded = base64.b64encode(zlib.compress(program.encode(), 9)).decode()
+    bootstrap = ("import base64,zlib;"
+                 f"exec(zlib.decompress(base64.b64decode({encoded!r})))")
+    command = shlex.join(["python3", "-c", bootstrap, action, root, revision, *extra])
     return command, release(revision) if action in ("plan", "deploy", "migrate-worker") else b""
 
 
@@ -62,15 +68,21 @@ def main():
     parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover",
                                            "migrate-worker", "backup", "restore"))
     parser.add_argument("argument", nargs="?")
+    parser.add_argument("--images", action="store_true",
+                        help="include compressed service image archives in a backup")
     arguments = parser.parse_args()
     action = arguments.action
     extra = ()
+    if arguments.images and action != "backup":
+        raise SystemExit("--images is only valid with backup")
     if action == "restore":
         if not arguments.argument or not BACKUP_ID.fullmatch(arguments.argument):
             raise SystemExit("restore requires one exact backup ID")
         extra = (arguments.argument,)
     elif action == "backup":
         extra = (backup_reason(arguments.argument or "manual"),)
+        if arguments.images:
+            extra += ("--images",)
     elif arguments.argument is not None:
         raise SystemExit(f"{action} does not take an argument")
     os.chdir(Path(__file__).resolve().parents[1])

@@ -226,9 +226,22 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual([args for args in self.writes if args[0] == "bb"],
                          [("bb", "concurrency-limit", "host", "host_any", "auto")])
 
+    def test_unset_global_limit_is_reconciled(self):
+        controller.converge(ROOT, apply=True)
+        self.writes.clear()
+        self.concurrency = {"globalLimit": None, "hostOverrides": [], "hosts": []}
+        self.assertTrue(controller.converge(ROOT))
+        self.assertTrue(controller.converge(ROOT, apply=True))
+        self.assertEqual(self.writes, [("bb", "concurrency-limit", "global", "1")])
+        self.assertEqual(self.concurrency["globalLimit"], 1)
+        self.writes.clear()
+        self.assertFalse(controller.converge(ROOT, apply=True))
+        self.assertEqual(self.writes, [])
+
     def test_malformed_concurrency_status_blocks_writes(self):
         for value in (
             {"globalLimit": "1", "hostOverrides": [], "hosts": []},
+            {"globalLimit": 0, "hostOverrides": [], "hosts": []},
             {"globalLimit": 1, "hostOverrides": [{"limit": 1}], "hosts": []},
             {"globalLimit": 1, "hostOverrides": [], "hosts": [{"automaticLimit": 2}]},
             {"globalLimit": 1, "hostOverrides": [], "hosts": [

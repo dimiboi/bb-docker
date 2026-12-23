@@ -46,8 +46,9 @@ install -m 0755 "$scratch/fnm/fnm" "$root/bin/fnm"
 
 tar -xJf "$scratch/node.tar.xz" -C "$installation" --strip-components=1
 install -d -m 0755 "$installation/etc"
-cat >"$installation/etc/npmrc" <<'NPMRC'
+cat >"$installation/etc/npmrc" <<NPMRC
 prefix=/home/box/.npm-global
+globalconfig=$installation/etc/npmrc
 update-notifier=false
 fund=false
 NPMRC

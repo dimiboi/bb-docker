@@ -268,7 +268,7 @@ def _desired(src):
 def _concurrency_status():
     result = _read("BB concurrency-limit status", "concurrency-limit", "status")
     global_limit = result.get("globalLimit")
-    if type(global_limit) is not int or global_limit < 1:
+    if global_limit is not None and (type(global_limit) is not int or global_limit < 1):
         raise RuntimeError("Unexpected BB concurrency globalLimit")
     overrides = result.get("hostOverrides")
     if not isinstance(overrides, list):
