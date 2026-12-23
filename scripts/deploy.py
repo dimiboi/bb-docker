@@ -45,18 +45,16 @@ def payload(action, root, revision):
     # Use the same commit for the remote program and the input tar stream.
     program = git("show", revision + ":scripts/host.py").decode()
     command = shlex.join(["python3", "-c", program, action, root, revision])
-    if action == "openspec":
-        return command, git("show", revision + ":scripts/openspec.sh")
-    return command, release(revision) if action in ("plan", "deploy") else b""
+    return command, release(revision) if action in ("plan", "deploy", "migrate-worker") else b""
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "openspec"))
+    parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover", "migrate-worker"))
     action = parser.parse_args().action
     os.chdir(Path(__file__).resolve().parents[1])
     host, root = target(Path(".deploy.env"))
-    if action in ("plan", "deploy", "openspec") and git("status", "--porcelain", "--untracked-files=all"):
+    if action in ("plan", "deploy", "migrate-worker") and git("status", "--porcelain", "--untracked-files=all"):
         raise SystemExit("Commit or set aside local changes first. Only committed files are deployed.")
 
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()

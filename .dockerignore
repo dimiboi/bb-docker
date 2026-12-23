@@ -1,3 +1,7 @@
 *
 !Dockerfile
 !entrypoint.sh
+!security/seccomp.json
+!security/browser-clone.json
+!controller/package.json
+!controller/package-lock.json

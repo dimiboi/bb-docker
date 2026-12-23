@@ -1,0 +1,509 @@
+"""Reconcile the deployment's BB Box plugin, configuration and worker."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import posixpath
+import re
+import subprocess
+import time
+from typing import NamedTuple, Optional
+
+
+PIN = "35585411761f25219d5031abb72f880705bbaea2"
+REPO = "https://github.com/dimiboi/bb-box.git"
+SOURCE = f"git:{REPO}@{PIN}"
+PLUGIN = "bb-box"
+WORKER_NAME = "dev-box"
+HOME = "/home/box"
+CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+BOX_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def _require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def _command(action, *args, timeout=30, payload=None):
+    # CLI failures and even Docker inspect stdout can contain private settings.
+    try:
+        result = subprocess.run(
+            args, input=payload, stdin=subprocess.DEVNULL if payload is None else None,
+            capture_output=True, encoding="utf-8", timeout=timeout,
+        )
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        raise RuntimeError(f"{action} failed to complete") from None
+    _require(result.returncode == 0, f"{action} failed (exit {result.returncode})")
+    return result.stdout.strip()
+
+
+def _object(value, action):
+    _require(isinstance(value, dict), f"{action} returned an unexpected object")
+    return value
+
+
+def _rows(value, action):
+    _require(isinstance(value, list) and all(isinstance(row, dict) for row in value),
+             f"{action} returned an unexpected list")
+    return value
+
+
+def _json(raw, action):
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise RuntimeError(f"{action} returned invalid JSON") from None
+
+
+def _bb(action, *args, timeout=30):
+    return _json(_command(action, "docker", "exec", "bb", "bb", *args, "--json",
+                          timeout=timeout), action)
+
+
+def check_plugin():
+    """Read the pinned plugin's state. Refuse an unsafe repin before writes."""
+    listed = _object(_bb("Read installed BB plugins", "plugin", "list"), "Plugin list")
+    plugins = [row for row in _rows(listed.get("plugins"), "Plugin list")
+               if row.get("id") == PLUGIN]
+    if not plugins:
+        return "missing"
+    _require(len(plugins) == 1, "BB Box plugin identity is ambiguous")
+    source = _object(_bb("Read BB Box plugin source", "plugin", "source", PLUGIN),
+                     "BB Box plugin source")
+    _require(source.get("requested") == SOURCE
+             and source.get("resolved") == f"{REPO}@{PIN} ({PIN[:12]})",
+             "Existing BB Box plugin differs from the pin. BB 0.52.0 cannot change "
+             "its Git commit in place while preserving plugin state.")
+    enabled, state = plugins[0].get("enabled"), plugins[0].get("status")
+    if enabled is False and state == "disabled":
+        return "disabled"
+    _require(enabled is True and state in ("running", "needs-configuration"),
+             "Pinned BB Box plugin is not running. Check BB plugin status.")
+    return state
+
+
+def _ensure_plugin(state, *, fresh):
+    if state == "missing":
+        _bb("Install pinned BB Box plugin", "plugin", "install", "--yes", SOURCE,
+            timeout=1800)
+        state = check_plugin()
+    if state == "disabled":
+        _bb("Enable BB Box plugin", "plugin", "enable", PLUGIN)
+        state = check_plugin()
+    _require(state == "running" or (fresh and state == "needs-configuration"),
+             "Could not verify the pinned BB Box plugin")
+
+
+def _config_file(src, tag, reserve):
+    try:
+        raw = (Path(src) / "config" / "box.json").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise RuntimeError("Cannot read config/box.json") from None
+    desired = _object(_json(raw, "config/box.json"), "config/box.json")
+    backends = _rows(desired.get("backends"), "Managed BB Box backends")
+    _require(type(desired.get("schema")) is int and desired["schema"] == 1
+             and "revision" not in desired and len(backends) == 1
+             and backends[0].get("id") == "docker" and backends[0].get("type") == "docker"
+             and backends[0].get("enabled") is True,
+             "Expected schema 1 and one enabled docker backend in config/box.json")
+    fields = _object(backends[0].get("fields"), "Managed Docker fields")
+    _require(fields.get("home-volume") is True and fields.get("privileged") is False,
+             "Managed Docker backend requires home-volume and unprivileged workers")
+    fields["linux-image"] = tag
+    if reserve is not None:
+        _require(type(reserve) is int and reserve >= 0, "Invalid BB Box memory reserve")
+        fields["reserve-memory-mib"] = reserve
+    return desired
+
+
+def _overlay(live, managed):
+    if not isinstance(live, dict) or not isinstance(managed, dict):
+        return deepcopy(managed)
+    result = live.copy()
+    for key, value in managed.items():
+        result[key] = _overlay(live.get(key), value)
+    return result
+
+
+def _read_config():
+    live = _object(_bb("Read BB Box configuration", "box", "config", "show"),
+                   "BB Box configuration")
+    _require(type(live.get("schema")) is int and live["schema"] == 1
+             and type(live.get("revision")) is int and live["revision"] >= 0,
+             "BB Box configuration has an unsupported schema or revision")
+    return live
+
+
+def _config_draft(live, desired):
+    backends = _rows(live.get("backends"), "Live BB Box backends")
+    docker = [row for row in backends if row.get("id") == "docker"]
+    _require(len(docker) <= 1 and all(row.get("type") == "docker" for row in docker),
+             "Managed Docker backend identity is ambiguous")
+    merged = _overlay(docker[0] if docker else {}, desired["backends"][0])
+    fields = merged["fields"]
+    _require(fields.get("host") in (None, "", "unix:///var/run/docker.sock"),
+             "Managed Docker backend is configured for a different Docker host")
+    draft = _overlay(live, desired)
+    draft["backends"] = [merged if row.get("id") == "docker" else row for row in backends]
+    if not docker:
+        draft["backends"].append(merged)
+    return draft
+
+
+def _apply_config(draft):
+    # The plugin reads files on the controller. Keep the revision in the draft
+    # so BB Box rejects a save if a UI or CLI call changes the config meanwhile.
+    script = """set -eu
+umask 077
+file=$(mktemp /tmp/bb-box-config.XXXXXXXX)
+trap 'rm -f "$file"' EXIT
+cat >"$file"
+bb box config check "$file" >/dev/null
+bb box config apply "$file" --json >/dev/null
+"""
+    _command("Check and apply revision-guarded BB Box configuration",
+             "docker", "exec", "-i", "bb", "sh", "-c", script,
+             payload=json.dumps(draft), timeout=120)
+    saved = _read_config()
+    _require(saved == dict(draft, revision=draft["revision"] + 1),
+             "BB Box did not confirm the intended configuration")
+    return saved
+
+
+class _Worker(NamedTuple):
+    id: str
+    image: str
+    install: str
+    name: str
+    running: bool
+    home: Optional[str]
+    rebuilt_from: Optional[str]
+    seccomp: Optional[dict]
+
+
+def _without_comments(value):
+    if isinstance(value, dict):
+        return {key: _without_comments(item) for key, item in value.items() if key != "comment"}
+    if isinstance(value, list):
+        return [_without_comments(item) for item in value]
+    return value
+
+
+def _docker_seccomp(options):
+    profiles = [option.partition("=")[2] for option in options if option.startswith("seccomp=")]
+    if len(profiles) != 1:
+        return None
+    try:
+        profile = json.loads(profiles[0])
+    except ValueError:
+        return None
+    return _without_comments(profile) if isinstance(profile, dict) else None
+
+
+def _mounts_docker_socket(mount):
+    for key in ("Source", "Destination"):
+        path = posixpath.normpath(mount.get(key) or "")
+        if posixpath.basename(path) == "docker.sock":
+            return True
+        if mount.get("Type") == "bind" and path in ("/", "/var", "/run", "/var/run"):
+            return True
+    return False
+
+
+def _worker_ids(box_id=""):
+    label = "label=bbbox.box" + (f"={box_id}" if box_id else "")
+    return _command("Find Docker BB Box containers", "docker", "ps", "-aq", "--no-trunc",
+                    "--filter", label).splitlines()
+
+
+def _inspect_worker(worker, box_id, apparmor=None):
+    _require(isinstance(worker, str) and CONTAINER_ID.fullmatch(worker)
+             and isinstance(box_id, str) and BOX_ID.fullmatch(box_id),
+             "Invalid BB Box container or box ID")
+    _require(_worker_ids(box_id) == [worker], "Expected exactly one container for the BB Box ID")
+    action = "Inspect BB Box container"
+    rows = _rows(_json(_command(action, "docker", "inspect", worker), action), action)
+    _require(len(rows) == 1, "BB Box container inspect is ambiguous")
+    row = rows[0]
+    config = _object(row.get("Config"), action)
+    labels = _object(config.get("Labels"), action)
+    running = _object(row.get("State"), action).get("Running")
+    image, install, name = row.get("Image"), labels.get("bbbox.install"), labels.get("bbbox.name")
+    _require(row.get("Id") == worker and labels.get("bbbox.box") == box_id
+             and labels.get("bbbox.backend") == "docker" and labels.get("bbbox.kind") == "linux"
+             and isinstance(install, str) and bool(install)
+             and isinstance(name, str) and bool(name) and isinstance(running, bool)
+             and isinstance(image, str) and IMAGE_ID.fullmatch(image)
+             and isinstance(row.get("Name"), str)
+             and re.fullmatch(r"/bbbox-" + re.escape(box_id) + r"(?:-[0-9a-f]{8})?", row["Name"]),
+             "BB Box container identity could not be verified")
+    host = _object(row.get("HostConfig"), action)
+    options = host.get("SecurityOpt") or []
+    _require(isinstance(options, list) and all(isinstance(option, str) for option in options),
+             "Unexpected BB Box Docker security options")
+    _require(host.get("Privileged") is False and not host.get("CapAdd")
+             and all(host.get(key) != "host" for key in ("NetworkMode", "PidMode", "IpcMode", "UTSMode"))
+             and "systempaths=unconfined" not in options,
+             "BB Box worker has unsafe Docker privileges")
+    _require(not apparmor or row.get("AppArmorProfile") == apparmor,
+             "BB Box worker AppArmor profile does not match the deployment")
+    mounts = _rows(row.get("Mounts"), action)
+    _require(not any(_mounts_docker_socket(mount) for mount in mounts),
+             "BB Box worker has a host Docker socket mount")
+    mounts = [mount for mount in mounts if mount.get("Destination") == HOME]
+    home = None
+    if mounts:
+        _require(len(mounts) == 1 and mounts[0].get("Type") == "volume"
+                 and mounts[0].get("Name") == f"bbbox-{box_id}-home" and mounts[0].get("RW") is True,
+                 "Worker home is not mounted from its own writable BB Box volume")
+        home = mounts[0]["Name"]
+    return _Worker(worker, image, install, name, running, home, labels.get("bbbox.rebuild-from"),
+                   _docker_seccomp(options))
+
+
+def _home_labels(worker, box_id):
+    return {"bbbox.box": box_id, "bbbox.install": worker.install, "bbbox.home": "true"}
+
+
+def _verify_volume(worker, box_id):
+    volume = f"bbbox-{box_id}-home"
+    action = "Inspect BB Box home volume"
+    rows = _rows(_json(_command(action, "docker", "volume", "inspect", volume), action), action)
+    _require(len(rows) == 1 and rows[0].get("Name") == volume,
+             "Could not verify the BB Box home volume")
+    labels = _object(rows[0].get("Labels"), action)
+    _require(all(labels.get(key) == value for key, value in _home_labels(worker, box_id).items()),
+             "BB Box home volume ownership labels do not match the worker")
+
+
+def _box_machines():
+    return _rows(_bb("List BB Box machines", "box", "machines"), "BB Box machines")
+
+
+def _bb_machines():
+    return _rows(_bb("List BB machines", "machine", "list"), "BB machines")
+
+
+def _enrollment(box_id, name, machine_id, *, stopped=False):
+    matches = [row for row in _box_machines() if row.get("id") == box_id]
+    _require(len(matches) == 1 and matches[0].get("kind") == "linux"
+             and matches[0].get("provider") == "Docker" and matches[0].get("name") == name,
+             "Could not match the container to its BB Box machine record")
+    box = matches[0]
+    _require(box.get("state") == ("stopped" if stopped else "ready"),
+             "BB Box machine is not in the expected lifecycle state")
+    enrol = _object(box.get("enrol"), "BB Box enrollment")
+    host_id = enrol.get("hostId")
+    _require(not (machine_id and host_id and host_id != machine_id),
+             "BB Box machine ID changed")
+    _require(enrol.get("state") != "failed", "BB Box machine enrollment failed")
+    if enrol.get("state") != "enrolled" or not isinstance(host_id, str) or not host_id:
+        return "", False
+    machines = [row for row in _bb_machines() if row.get("id") == host_id]
+    if not machines:
+        _require(not stopped, "Stopped BB Box worker has no matching BB machine record")
+        return host_id, False
+    # BB allows the machine display name to change independently of the box.
+    # The box's enrollment binds it to the stable host ID checked above.
+    _require(len(machines) == 1 and machines[0].get("machineProviderId") == PLUGIN,
+             "BB machine record does not match the BB Box enrollment")
+    return host_id, machines[0].get("status") == "connected"
+
+
+def _wait_connected(box_id, name, machine_id):
+    deadline = time.monotonic() + 120
+    while True:
+        seen, connected = _enrollment(box_id, name, machine_id)
+        machine_id = machine_id or seen
+        if connected:
+            return machine_id
+        remaining = deadline - time.monotonic()
+        _require(remaining > 0, "Timed out waiting for the BB Box machine to connect")
+        time.sleep(min(2, remaining))
+
+
+def _existing_machine(original, box_id, machine_id, *, apply):
+    if apply and original.running:
+        return _wait_connected(box_id, original.name, machine_id)
+    seen, connected = _enrollment(box_id, original.name, machine_id,
+                                  stopped=not original.running)
+    _require(seen and (connected or not original.running),
+             "Could not verify the existing BB machine and its connection")
+    return seen
+
+
+def machine_identity(worker, box_id):
+    """Read the BB machine ID of a connected or safely stopped BB Box worker."""
+    return _existing_machine(_inspect_worker(worker, box_id), box_id, "", apply=False)
+
+
+def _check_creation():
+    _require(not _worker_ids(), "Found a BB Box container without a selected worker")
+    _require(not any(row.get("name") == WORKER_NAME for row in _bb_machines()),
+             "A BB machine already uses the managed worker name")
+
+
+def _check_image(tag, image_id):
+    actual = _command("Verify managed worker image tag", "docker", "image", "inspect",
+                      "--format", "{{.Id}}", tag)
+    _require(actual == image_id, "Managed worker image tag does not resolve to the expected image ID")
+
+
+def _rebuild(original, box_id, image_id):
+    reply = _object(_bb("Rebuild BB Box machine", "box", "machines", "rebuild", box_id,
+                        timeout=600), "BB Box rebuild")
+    box = _object(reply.get("box"), "BB Box rebuild")
+    image = _object(reply.get("image"), "BB Box rebuild")
+    _require(reply.get("ok") is True and reply.get("home") is True
+             and box.get("id") == box_id and box.get("name") == original.name
+             and image.get("from") == original.image and image.get("to") == image_id,
+             "BB Box did not confirm the expected rebuild")
+
+
+def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=None,
+             status=False, migrating=False, recovering=False, expected_seccomp=None):
+    """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs.
+
+    An explicit migration requires a stopped worker and an independently copied
+    and verified home volume. The caller owns backup, copy and idle checks.
+    """
+    _require(not (apply and status), "BB Box status is check-only")
+    _require(isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", tag),
+             "Invalid worker image tag")
+    _require((image_id is None and not (apply or status))
+             or (isinstance(image_id, str) and IMAGE_ID.fullmatch(image_id)),
+             "Expected the built worker image ID")
+    _require((worker is None and not box_id and not machine_id) or (worker and box_id),
+             "Incomplete saved BB Box worker identity")
+    _require(not migrating or (worker and not status), "Invalid BB Box home migration request")
+    _require(not recovering or (worker and machine_id and not migrating and not status),
+             "Recovery requires a recorded BB machine")
+    _require(expected_seccomp is None or isinstance(expected_seccomp, dict),
+             "Expected a parsed BB Box seccomp policy")
+    expected_seccomp = _without_comments(expected_seccomp)
+    desired = _config_file(src, tag, reserve)
+    apparmor = desired["backends"][0]["fields"].get("sandbox-apparmor-profile")
+    plugin = check_plugin()
+    original = None
+    if worker:
+        original = _inspect_worker(worker, box_id, apparmor)
+        _require(original.home or migrating,
+                 "Worker home is in its container. Use the separate home migration before rebuilding.")
+        _require(original.running or migrating or recovering, "Managed BB Box worker is stopped")
+        _require(original.home or not original.running, "Stop the worker before migrating its home")
+        _verify_volume(original, box_id)
+        _require(plugin not in ("missing", "needs-configuration"),
+                 "Existing worker requires a configured BB Box plugin")
+    else:
+        _check_creation()
+
+    live = draft = None
+    if plugin in ("running", "needs-configuration"):
+        live = _read_config()
+        draft = _config_draft(live, desired)
+        if original:
+            machine_id = _existing_machine(original, box_id, machine_id, apply=apply)
+        else:
+            _require(not any(row.get("name") == WORKER_NAME for row in _box_machines()),
+                     "A BB Box record already uses the managed worker name")
+    config_changed = live is None or live != draft
+    seccomp_drift = original and expected_seccomp is not None and original.seccomp != expected_seccomp
+    rebuild = bool(original and (not original.home or seccomp_drift
+                                or (image_id is not None and image_id != original.image)))
+    start = bool(original and not original.running)
+    actions = []
+    if plugin == "missing":
+        actions.append("Install pinned BB Box plugin")
+    if plugin == "disabled":
+        actions.append("Enable pinned BB Box plugin")
+    if config_changed:
+        actions.append("Reconcile managed BB Box configuration")
+    if plugin == "needs-configuration":
+        actions.append("Reload the configured BB Box plugin before first use")
+    if not original:
+        actions.append("Create the dev-box BB machine")
+    elif seccomp_drift:
+        actions.append("Rebuild the BB Box worker to apply the expected seccomp policy")
+    elif rebuild:
+        actions.append("Rebuild the BB Box worker and preserve its home and machine ID")
+    elif image_id is None:
+        actions.append("Compare the BB Box worker image after the build")
+    if start:
+        actions.append("Start the BB Box machine")
+    if status and actions:
+        raise RuntimeError("BB Box drift requires action. " + ". ".join(actions))
+    if not apply:
+        for action in actions:
+            print(f"Would {action[0].lower()}{action[1:]}")
+        return worker, box_id, machine_id
+
+    _check_image(tag, image_id)
+    if plugin in ("missing", "disabled"):
+        print(actions[0])
+        _ensure_plugin(plugin, fresh=original is None)
+        live = _read_config()
+        draft = _config_draft(live, desired)
+        if original:
+            machine_id = _existing_machine(original, box_id, machine_id, apply=True)
+    if not original:
+        _require(not any(row.get("name") == WORKER_NAME for row in _box_machines()),
+                 "A BB Box record already uses the managed worker name")
+    if live != draft:
+        print("Apply managed BB Box configuration")
+        live = _apply_config(draft)
+
+    if not original:
+        plugin = check_plugin()
+        if plugin == "needs-configuration":
+            # BB keeps the setup status until activation even after config apply.
+            _check_creation()
+            print("Reload the configured BB Box plugin")
+            _bb("Reload BB Box plugin", "plugin", "reload", PLUGIN, timeout=120)
+            plugin = check_plugin()
+        _require(plugin == "running", "Could not verify the configured BB Box plugin")
+
+    if not original or rebuild:
+        _check_image(tag, image_id)
+        _require(_read_config() == live, "BB Box configuration changed before changing the worker")
+
+    if not original:
+        _check_creation()
+        print("Create the dev-box BB machine")
+        created = _object(_bb("Create BB Box machine", "box", "machines", "add", "linux",
+                              "--on", "docker", "--size", "small", "--name", WORKER_NAME,
+                              timeout=600), "BB Box creation")
+        box_id, name = created.get("id"), WORKER_NAME
+        _require(isinstance(box_id, str) and BOX_ID.fullmatch(box_id)
+                 and created.get("name") == name and created.get("state") == "ready",
+                 "BB Box did not confirm the new machine")
+    else:
+        name = original.name
+        if rebuild:
+            _require(_inspect_worker(worker, box_id, apparmor) == original,
+                     "BB Box container changed before rebuild")
+            _verify_volume(original, box_id)
+            print("Rebuild the BB Box worker")
+            _rebuild(original, box_id, image_id)
+
+    ids = _worker_ids(box_id)
+    _require(len(ids) == 1, "Could not locate one container for the BB Box machine")
+    current = _inspect_worker(ids[0], box_id, apparmor)
+    _require(current.image == image_id and current.home and current.name == name
+             and (not original or current.install == original.install)
+             and (not original or (current.id != original.id) == rebuild)
+             and (not rebuild or current.rebuilt_from == original.id),
+             "Managed BB Box container or its replacement did not match the expected identity")
+    _require(expected_seccomp is None or current.seccomp == expected_seccomp,
+             "Managed BB Box worker seccomp does not match the deployment")
+    _verify_volume(current, box_id)
+    if start:
+        print("Start the BB Box machine")
+        _bb("Start BB Box machine", "box", "start", box_id, "--machine", timeout=600)
+        started = _inspect_worker(current.id, box_id, apparmor)
+        _require(started == current._replace(running=True),
+                 "Managed BB Box worker changed or failed to start")
+        current = started
+    _require(current.running, "Managed BB Box container is not running")
+    return current.id, box_id, _wait_connected(box_id, name, machine_id)

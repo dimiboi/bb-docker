@@ -82,7 +82,11 @@ There are two different kinds of nesting. Codex and Claude need to create Linux 
 
 ### Worker
 
-[The worker loader](../security/loader/entrypoint.sh) installs [the worker policy](../security/loader/policy) using the AppArmor parser in its image. The name is `bb-box-nested-v1`. The [seccomp policy](../security/seccomp.json) permits selected namespace operations, including the network-sharing and network-isolated Bubblewrap paths. The Docker client in the controller reads this file. The kernel applies the named AppArmor profile to the worker.
+[The worker loader](../security/loader/entrypoint.sh) installs [the worker policy](../security/loader/policy) using the AppArmor parser in its image. The name is `bb-box-nested-v1`. The [seccomp policy](../security/seccomp.json) permits selected namespace operations, including the network-sharing and network-isolated Bubblewrap paths. The Docker client in the controller reads this file for legacy workers. During the controller build, the [Dockerfile](../Dockerfile) derives `/etc/bb-box/browser-seccomp.json` for managed workers. It permits three additional exact [clone flag combinations](../security/browser-clone.json) for Chrome's user namespace probe, sandboxed zygote and nested PID namespace. These permissions apply to all processes in the worker. The development engine continues to derive its profile from the original policy.
+
+The [worker check](../worker/check.sh) renders a page with the installed Chrome binary and checks the renderer sandbox. The Browser Automation plugin can launch Chrome with `--no-sandbox`. A successful standalone check does not establish the launch flags of a plugin session. Use a verified sandboxed browser for untrusted content.
+
+The kernel applies the named AppArmor profile to the worker.
 
 Commands in the worker reuse its procfs. See [process visibility](#process-visibility).
 

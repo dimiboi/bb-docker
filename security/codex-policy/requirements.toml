@@ -1,5 +1,6 @@
 [permissions.filesystem]
 deny_read = [
+  "/etc/bb-sandbox-canary",
   "/home/box/.codex/auth.json",
   "/home/box/.pi/agent/auth.json",
   "/home/box/.claude.json",

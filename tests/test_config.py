@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import ipaddress
 import json
 import os
@@ -93,6 +95,98 @@ class ComposeConfigTests(OfflineTest):
     def mount(service, target):
         return next(volume for volume in service["volumes"] if volume["target"] == target)
 
+    def test_recovery_of_retained_worker_requires_verified_mount(self):
+        class Retained:
+            def converge(self, migrating=False):
+                pass
+
+        item = {"State": {"Running": False}, "Mounts": []}
+        with patch.object(host, "inspect", return_value=item):
+            with self.assertRaisesRegex(SystemExit, "mounted home"):
+                host.recovery_options(Retained(), BOX_ID, BOX, "machine")
+            item["Mounts"].append(dict(Destination="/home/box", Type="volume",
+                                       Name=f"bbbox-{BOX}-home", RW=True))
+            self.assertEqual(host.recovery_options(Retained(), BOX_ID, BOX, "machine"),
+                             {"migrating": True})
+
+    def test_engine_and_loader_drift_in_status_and_plan(self):
+        # Exercise the host decision with Docker inventory and Compose rendering
+        # stubbed at the boundary. No privileged mounts or devices are created.
+        rev = "a" * 40
+        src = self.root / "releases" / rev
+        (src / "engine").mkdir(parents=True)
+        (src / "engine/seccomp.json").write_text('{"syscalls":[]}')
+        (self.root / "current").symlink_to("releases/" + rev)
+        options = ["apparmor=bb-rootless-v1", "systempaths=unconfined"]
+        model = {
+            "setup": dict(image="bb", build={}),
+            "bb": dict(image="bb", environment={"BB_BOX_ID": BOX}, volumes=[]),
+            "bb-security": dict(volumes=[], network_mode="none"),
+            "policy": dict(volumes=[], network_mode="none", cap_add=["MAC_ADMIN"]),
+            "engine": dict(environment={"EXTRA_BLOCKED_CIDRS": ""}, volumes=[],
+                           security_opt=options + ["seccomp=./seccomp.json"],
+                           sysctls={"net.ipv6.conf.all.disable_ipv6": "1"},
+                           devices=[dict(source="/dev/net/tun", target="/dev/net/tun", permissions="rw")]),
+        }
+        live = {}
+        for name in ("bb", "bb-security", "policy", "engine"):
+            net = model[name].get("network_mode", "bb_default")
+            live[name] = dict(State={"Running": True}, Image=name, Mounts=[],
+                              Config={"Env": ["BB_BOX_ID=" + BOX]}, HostConfig=dict(NetworkMode=net, MaskedPaths=["/proc/kcore"],
+                                              ReadonlyPaths=["/proc/sys"]),
+                              NetworkSettings={"Networks": {net: {}}})
+        live["policy"]["HostConfig"]["CapAdd"] = ["CAP_MAC_ADMIN"]
+        live["engine"]["AppArmorProfile"] = "bb-rootless-v1"
+        live["engine"]["HostConfig"].update(
+            MaskedPaths=[], ReadonlyPaths=[], SecurityOpt=[options[0], 'seccomp={"syscalls":[]}'],
+            Sysctls=model["engine"]["sysctls"],
+            Devices=[dict(PathOnHost="/dev/net/tun", PathInContainer="/dev/net/tun", CgroupPermissions="rw")])
+        record = dict(network="bridge", box=BOX, firewall="baseline", archive=host.digest(host.files(src)),
+                      inputs=host.inputs(src, model), images={key: key for key in live})
+        manifest = src.with_suffix(".json")
+        manifest.write_text(json.dumps(record))
+        manifest.chmod(0o600)
+        rendered = json.dumps(dict(services=model, volumes={"data": {"name": "bb-engine_data"}}))
+
+        def action(kind):
+            with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+                host.deploy(self.root, kind, rev, Path(tmp))
+                return out.getvalue()
+
+        with patch.dict(os.environ), patch.multiple(
+                host, environment=lambda _: {"bb-engine": "env"}, inventory=lambda *a, **kw: live,
+                worker_id=lambda **kw: (BOX_ID, BOX), bridge=lambda: "bridge",
+                docker=lambda *a, **kw: rendered, check_auth=lambda: None, idle=lambda: None,
+                check_state=lambda *a: None, recovery_matches=lambda _: True,
+                check_engine_policies=lambda *a: None, firewall_policy=lambda *a: "baseline",
+                unpack=lambda dest: shutil.copytree(src, dest, dirs_exist_ok=True),
+                command=lambda *a, **kw: None, verify=lambda *a: None):
+            self.assertIn("Health checks passed", action("status"))
+            self.assertIn("Apply: no service changes", action("plan"))
+            for name, field, value in (
+                ("policy", "CapAdd", ["CAP_MAC_ADMIN", "CAP_SYS_ADMIN"]),
+                ("policy", "Mounts", [dict(Type="bind", Source="/", Destination="/host", RW=True)]),
+                ("engine", "MaskedPaths", ["/proc/kcore"]), ("policy", "ReadonlyPaths", []),
+                ("engine", "Devices", []), ("engine", "Sysctls", {}),
+                ("engine", "SecurityOpt", options + ["seccomp=unconfined"]),
+                ("engine", "SecurityOpt", options + ['seccomp={"syscalls":[]}', "label=disable"]),
+                ("bb", "GroupAdd", ["0"]),
+                ("bb", "Devices", live["engine"]["HostConfig"]["Devices"]),
+            ):
+                target = live[name] if field == "Mounts" else live[name]["HostConfig"]
+                with self.subTest(service=name, field=field), patch.dict(target, {field: value}):
+                    with self.assertRaisesRegex(SystemExit, "Service drift: " + name):
+                        action("status")
+                    self.assertIn("Apply: " + name, action("plan"))
+
+    def test_builds_use_the_default_network(self):
+        for project, settings in (("bb", dict(DOCKER_SOCKET_GID="1234")),
+                                  ("bb-engine", dict(BB_BRIDGE_CIDR=BRIDGE, EXTRA_BLOCKED_CIDRS=""))):
+            result = self.config(project, settings)
+            self.assert_ok(result)
+            for service in json.loads(result.stdout)["services"].values():
+                self.assertNotIn("network", service.get("build", {}))
+
     def test_controller_config_preserves_state_and_loopback(self):
         data = self.root / "private data"
         # Compose 2.38 omits false from service binds, while 5.8 omits true.
@@ -187,6 +281,47 @@ class ComposeConfigTests(OfflineTest):
 
 
 class PolicyTests(OfflineTest):
+    def test_provider_inventory_only_relays_versions(self):
+        with patch.object(host, "docker", side_effect=[
+                "codex-cli 0.175.0", "2.1.341 (Claude Code)", "1.9.0", "token=1.2.3",
+                "1.2.3\nprivate", RuntimeError("missing"), subprocess.TimeoutExpired("cli", 10)]):
+            versions = [host.provider_version("worker", tool)
+                        for tool in ("codex", "claude", "pi", "pi", "pi", "pi", "pi")]
+        self.assertEqual(versions, ["0.175.0", "2.1.341", "1.9.0"] + ["unavailable"] * 4)
+
+    def test_worker_build_identity_survives_interrupted_apply(self):
+        key = "a" * 64
+        image = "sha256:" + "b" * 64
+        self.assertIsNone(host.worker_image(self.root, key, "")["image"])
+        record = self.root / ("worker-" + key + ".id")
+        record.write_text(image)
+        record.chmod(0o600)
+        self.assertEqual(host.worker_image(self.root, key, "machine"),
+                         dict(inputs=key, tag="bb-deploy/worker:" + key, image=image, machine="machine"))
+        self.assertIsNone(host.worker_image(self.root, "c" * 64, "")["image"])
+        record.write_text("")
+        with self.assertRaisesRegex(SystemExit, "Invalid recorded worker image"):
+            host.worker_image(self.root, key, "")
+
+    def test_worker_management_is_opt_in_for_existing_hosts(self):
+        self.assertEqual(host.worker_options({}, ROOT, False), (False, None))
+        self.assertEqual(host.worker_options({}, ROOT, True), (True, None))
+        env = self.root / "bb.env"
+        env.write_text("BB_MANAGE_WORKER=1\nBB_WORKER_RESERVE_MIB=2048\n")
+        self.assertEqual(host.worker_options({"bb": str(env)}, ROOT, False), (True, 2048))
+        env.write_text("BB_MANAGE_WORKER=1\nBB_MANAGE_WORKER=0\n")
+        with self.assertRaisesRegex(SystemExit, "Duplicate"):
+            host.worker_options({"bb": str(env)}, ROOT, False)
+
+    def test_managed_browser_policy_extends_only_exact_clone_calls(self):
+        base = host.seccomp((ROOT / "security/seccomp.json").read_text())
+        profile = host.browser_profile(ROOT)
+        expected = [dict(names=["clone"], action="SCMP_ACT_ALLOW",
+                         args=[dict(index=0, value=flags, op="SCMP_CMP_EQ")])
+                    for flags in (0x10000011, 0x70000011, 0x20000011)]
+        base["syscalls"].extend(expected)
+        self.assertEqual(profile, base)
+
     def test_engine_migration_guard_without_live_containers(self):
         current = self.root / "current"
         candidate = self.root / "candidate"
@@ -359,7 +494,14 @@ elif name != 'setpriv':
         self.assertEqual(len(self.commands("setpriv")), 1)
 
         # A first deployment must preserve a legacy engine's extra local ranges.
-        applied = "\n".join(" ".join(rule) for rule in rules)
+        applied = "\n".join(" ".join(rule) for rule in rules if rule != ["-F"])
+        applied = applied.replace("-p tcp --dport", "-p tcp -m tcp --dport").replace(
+            "-j REJECT", "-j REJECT --reject-with icmp-port-unreachable")
+        for invalid in (applied.replace("-P OUTPUT DROP", "-P OUTPUT ACCEPT"),
+                        applied.replace("-A OUTPUT", "-A OUTPUT -j ACCEPT\n-A OUTPUT", 1),
+                        applied.rsplit("\n", 1)[0]):
+            with patch.object(host, "docker", return_value=invalid), self.assertRaises(SystemExit):
+                host.check_firewall(ROOT, self.env)
         with patch.object(host, "docker", return_value=applied):
             host.check_firewall(ROOT, self.env)
             with self.assertRaises(SystemExit):
@@ -371,7 +513,7 @@ elif name != 'setpriv':
             start.write_text((ROOT / "engine/engine/start").read_text().replace("10.0.0.0/8 ", ""))
             self.assertNotEqual(host.firewall_policy(ROOT, self.env),
                                 host.firewall_policy(self.root, self.env))
-            live = {"engine": {"Mounts": [], "NetworkSettings": {"Networks": {"bb_default": {}}},
+            live = {"engine": {"State": {"Running": True}, "Mounts": [], "NetworkSettings": {"Networks": {"bb_default": {}}},
                                "Config": {"Env": [f"{k}={v}" for k, v in self.env.items()]}}}
             volumes = [{"target": "/engine-tls", "source": str(self.root / "engine/server"),
                         "read_only": True},
@@ -379,6 +521,16 @@ elif name != 'setpriv':
             model = {"engine": {"environment": self.env, "volumes": volumes}}
             with self.assertRaisesRegex(SystemExit, "firewall differs"):
                 host.check_state(live, self.root, self.root, model, adopting=False)
+
+    def test_unexpected_engine_mount(self):
+        model = {"volumes": [dict(target="/engine-tls", type="bind", source="/tls", read_only=True)]}
+        item = {"HostConfig": dict(NetworkMode="bb_default", MaskedPaths=["/proc/kcore"],
+                                   ReadonlyPaths=["/proc/sys"]),
+                "NetworkSettings": {"Networks": {"bb_default": {}}},
+                "Mounts": [dict(Destination="/engine-tls", Source="/tls", Type="bind", RW=False)]}
+        self.assertIsNone(host.runtime_mismatch("engine", item, model, self.root))
+        item["Mounts"].append(dict(Destination="/extra", Source="/host", Type="bind", RW=True))
+        self.assertEqual(host.runtime_mismatch("engine", item, model, self.root), "mount destinations")
 
     def test_invalid_input_or_rule_failure_stops_startup(self):
         for settings in (

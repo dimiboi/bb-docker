@@ -1,0 +1,430 @@
+"""Exercise BB Box deployment against the pinned CLI response shapes."""
+
+from contextlib import redirect_stdout
+from copy import deepcopy
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from scripts import box
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OLD = "1" * 64
+NEW = "2" * 64
+BOX_ID = "bx-fixture"
+MACHINE = "host_fixture"
+VOLUME = f"bbbox-{BOX_ID}-home"
+OLD_IMAGE = "sha256:" + "a" * 64
+IMAGE = "sha256:" + "b" * 64
+TAG = "fixture/worker:2"
+NAME = "dev-box"
+INSTALL = "install-fixture"
+SECRET = "private-cli-output"
+SECCOMP = {"defaultAction": "SCMP_ACT_ERRNO",
+           "syscalls": [{"names": ["read"], "action": "SCMP_ACT_ALLOW"}]}
+
+
+class Fixture:
+    def __init__(self, desired):
+        self.plugin = "running"
+        self.pin = box.SOURCE
+        self.config = dict(deepcopy(desired), revision=8)
+        self.config["backends"][0]["fields"]["linux-image"] = TAG
+        self.container = OLD
+        self.image = OLD_IMAGE
+        self.machine = MACHINE
+        self.display_name = NAME
+        self.running = True
+        self.mounted = True
+        self.connected = True
+        self.volume_install = INSTALL
+        self.actions = []
+        self.reads = []
+        self.bad_rebuild = False
+        self.fail_rebuild = False
+        self.change_machine = False
+        self.config_race = False
+        self.tag_image = IMAGE
+        self.reconnect_after = 0
+        self.orphan = False
+        self.rebuilt_from = None
+        self.options = []
+        self.replacement_options = []
+        self.host_config = {"Privileged": False}
+        self.extra_mounts = []
+        self.apparmor = "bb-box-nested-v1"
+
+    def run(self, args, **kwargs):
+        raw = self.dispatch(args, kwargs.get("input"))
+        if isinstance(raw, subprocess.CompletedProcess):
+            return raw
+        return subprocess.CompletedProcess(args, 0, raw if isinstance(raw, str) else json.dumps(raw),
+                                           SECRET)
+
+    def dispatch(self, args, payload):
+        if args[:2] == ("docker", "ps"):
+            self.reads.append("containers")
+            return self.container or ""
+        if args[:2] == ("docker", "inspect"):
+            self.reads.append("container")
+            assert args[2] == self.container
+            return [{
+                "Id": self.container,
+                "Name": f"/bbbox-{BOX_ID}",
+                "Image": self.image,
+                "AppArmorProfile": self.apparmor,
+                "HostConfig": dict(self.host_config, SecurityOpt=self.options),
+                "State": {"Running": self.running},
+                "Config": {"Labels": {"bbbox.box": BOX_ID, "bbbox.kind": "linux",
+                                      "bbbox.backend": "docker", "bbbox.install": INSTALL,
+                                      "bbbox.name": NAME, "bbbox.rebuild-from": self.rebuilt_from}},
+                "Mounts": self.extra_mounts + ([{"Destination": "/home/box", "Type": "volume",
+                                                "Name": VOLUME, "RW": True}] if self.mounted else []),
+            }]
+        if args[:3] == ("docker", "volume", "inspect"):
+            self.reads.append("volume")
+            assert args[3] == VOLUME
+            return [{"Name": VOLUME, "Labels": {"bbbox.box": BOX_ID, "bbbox.home": "true",
+                                               "bbbox.install": self.volume_install}}]
+        if args[:3] == ("docker", "image", "inspect"):
+            self.reads.append("image")
+            assert args[3:] == ("--format", "{{.Id}}", TAG)
+            return self.tag_image
+        if args[:6] == ("docker", "exec", "-i", "bb", "sh", "-c"):
+            self.actions.append("config")
+            assert 'bb box config check "$file"' in args[6]
+            assert args[6].index("config check") < args[6].index("config apply")
+            assert "--replace" not in args[6]
+            draft = json.loads(payload)
+            assert draft["revision"] == self.config["revision"]
+            if self.config_race:
+                self.config["revision"] += 1
+                return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
+            self.config = dict(draft, revision=draft["revision"] + 1)
+            return ""
+        assert args[:4] == ("docker", "exec", "bb", "bb") and args[-1] == "--json", args
+        cli = args[4:-1]
+        self.reads.append(cli)
+        if cli == ("plugin", "list"):
+            rows = [] if self.plugin == "missing" else [
+                {"id": "bb-box", "enabled": self.plugin != "disabled", "status": self.plugin},
+            ]
+            return {"plugins": rows}
+        if cli == ("plugin", "source", "bb-box"):
+            return {"requested": self.pin, "resolved": f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"}
+        if cli == ("plugin", "install", "--yes", box.SOURCE):
+            self.actions.append("install")
+            self.plugin = "needs-configuration"
+            return {"ok": True}
+        if cli == ("plugin", "enable", "bb-box"):
+            self.actions.append("enable")
+            self.plugin = "running"
+            return {"ok": True}
+        if cli == ("plugin", "reload", "bb-box"):
+            self.actions.append("reload")
+            self.plugin = "running" if self.config["backends"] else "needs-configuration"
+            return {"ok": True}
+        if cli == ("box", "config", "show"):
+            return self.config
+        if cli == ("machine", "list"):
+            if not self.machine:
+                return []
+            connected = self.connected
+            if self.reconnect_after:
+                self.reconnect_after -= 1
+                connected = False
+            return [{"id": self.machine, "name": self.display_name, "machineProviderId": "bb-box",
+                     "status": "connected" if connected else "disconnected"}]
+        if cli == ("box", "machines"):
+            return [self.record()] if self.container or self.orphan else []
+        if cli == ("box", "machines", "add", "linux", "--on", "docker",
+                   "--size", "small", "--name", NAME):
+            self.actions.append("create")
+            self.container, self.machine, self.image = NEW, MACHINE, IMAGE
+            return self.record()
+        if cli == ("box", "machines", "rebuild", BOX_ID):
+            self.actions.append("rebuild")
+            if self.fail_rebuild:
+                return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
+            before = self.image
+            self.rebuilt_from = self.container
+            self.container = NEW
+            self.image = OLD_IMAGE if self.bad_rebuild else IMAGE
+            self.mounted = True
+            self.options = self.replacement_options
+            self.reconnect_after = 1
+            if self.change_machine:
+                self.machine = "host_replacement"
+            return {"ok": True, "home": True, "box": {"id": BOX_ID, "name": NAME},
+                    "image": {"from": before, "to": IMAGE}}
+        if cli == ("box", "start", BOX_ID, "--machine"):
+            self.actions.append("start")
+            self.running = True
+            self.connected = True
+            return self.record()
+        raise AssertionError(args)
+
+    def record(self):
+        return {"id": BOX_ID, "name": NAME, "kind": "linux", "provider": "Docker",
+                "state": "ready" if self.running else "stopped",
+                "enrol": {"hostId": self.machine, "state": "enrolled"}}
+
+
+class BoxTest(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.src = Path(sandbox.name)
+        path = self.src / "config" / "box.json"
+        path.parent.mkdir()
+        desired = json.loads((ROOT / "docs" / "box.example.json").read_text())
+        desired["backends"][0]["fields"]["home-volume"] = True
+        path.write_text(json.dumps(desired))
+        self.fixture = Fixture(desired)
+        command = patch.object(box.subprocess, "run", self.fixture.run)
+        command.start()
+        self.addCleanup(command.stop)
+        sleep = patch.object(box.time, "sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+        self.output = StringIO()
+        capturing = redirect_stdout(self.output)
+        capturing.__enter__()
+        self.addCleanup(capturing.__exit__, None, None, None)
+
+    def converge(self, *, apply=False, image_id=IMAGE, status=False, reserve=None,
+                 migrating=False, recovering=False, saved=MACHINE, expected_seccomp=None):
+        worker = self.fixture.container
+        return box.converge(self.src, TAG, image_id, worker, BOX_ID if worker else "",
+                            saved if worker else "", apply=apply, status=status,
+                            reserve=reserve, migrating=migrating, recovering=recovering,
+                            expected_seccomp=expected_seccomp)
+
+    def assert_blocked(self, pattern, **kwargs):
+        with self.assertRaisesRegex(RuntimeError, pattern) as error:
+            self.converge(**kwargs)
+        self.assertNotIn(SECRET, str(error.exception) + self.output.getvalue())
+
+    def test_create_and_then_apply_same_release(self):
+        fake = self.fixture
+        fake.plugin = "missing"
+        fake.config = {"schema": 1, "revision": 0, "backends": [], "kinds": {}, "general": {}}
+        fake.container = fake.machine = None
+        self.assertEqual(self.converge(apply=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["install", "config", "reload", "create"])
+        self.assertEqual(fake.config["backends"][0]["fields"]["reserve-memory-mib"], 2048)
+        self.assertEqual(fake.config["backends"][0]["fields"]["linux-image"], TAG)
+        self.assertEqual(self.converge(apply=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["install", "config", "reload", "create"])
+        self.assertEqual(self.converge(status=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+
+    def test_plan_and_status_are_read_only(self):
+        fake = self.fixture
+        fake.plugin = "missing"
+        fake.container = fake.machine = None
+        self.assertEqual(self.converge(image_id=None), (None, "", ""))
+        self.assertIn("Would install pinned BB Box plugin", self.output.getvalue())
+        self.assertIn("Would create the dev-box BB machine", self.output.getvalue())
+        self.assert_blocked("BB Box drift", status=True)
+        self.assertEqual(fake.actions, [])
+        self.assertNotIn("image", fake.reads)
+
+    def test_existing_worker_refuses_unconfigured_plugin(self):
+        self.fixture.plugin = "needs-configuration"
+        self.assert_blocked("requires a configured BB Box plugin", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_creation_resumes_after_configuration_when_reload_was_interrupted(self):
+        fake = self.fixture
+        fake.plugin = "needs-configuration"
+        fake.container = fake.machine = None
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["reload", "create"])
+
+    def test_plan_existing_without_image_and_status_image_drift(self):
+        self.assertEqual(self.converge(image_id=None, saved=""), (OLD, BOX_ID, MACHINE))
+        self.assertIn("compare the BB Box worker image after the build", self.output.getvalue())
+        self.assert_blocked("Rebuild the BB Box worker", status=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_seccomp_drift_rebuilds_an_up_to_date_image(self):
+        fake = self.fixture
+        fake.image = IMAGE
+        fake.options = ["seccomp=" + json.dumps({"defaultAction": "SCMP_ACT_ALLOW"})]
+        fake.replacement_options = ["seccomp=" + json.dumps(SECCOMP)]
+        self.assertEqual(self.converge(image_id=None, expected_seccomp=SECCOMP),
+                         (OLD, BOX_ID, MACHINE))
+        self.assertIn("rebuild the BB Box worker to apply the expected seccomp policy",
+                      self.output.getvalue())
+        self.assert_blocked("seccomp", status=True, expected_seccomp=SECCOMP)
+        self.assertEqual(fake.actions, [])
+        self.assertEqual(self.converge(apply=True, expected_seccomp=SECCOMP),
+                         (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["rebuild"])
+        self.assertEqual(self.converge(status=True, expected_seccomp=SECCOMP), (NEW, BOX_ID, MACHINE))
+
+    def test_seccomp_comparison_ignores_comments(self):
+        fake = self.fixture
+        fake.image = IMAGE
+        profile = deepcopy(SECCOMP)
+        profile["syscalls"][0]["comment"] = "Read fixture"
+        fake.options = ["seccomp=" + json.dumps(SECCOMP)]
+        self.assertEqual(self.converge(apply=True, expected_seccomp=profile), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, [])
+        self.assertEqual(profile["syscalls"][0]["comment"], "Read fixture")
+
+    def test_rejects_replacement_without_expected_seccomp(self):
+        self.assert_blocked("seccomp does not match", apply=True, expected_seccomp=SECCOMP)
+        self.assertEqual(self.fixture.actions, ["rebuild"])
+
+    def test_unsafe_worker_privileges_refuse_changes(self):
+        fake = self.fixture
+        for override in ({"Privileged": True}, {"CapAdd": ["SYS_ADMIN"]}, {"PidMode": "host"}):
+            with self.subTest(override=override):
+                fake.host_config = dict({"Privileged": False}, **override)
+                self.assert_blocked("unsafe Docker privileges", apply=True)
+        fake.host_config = {"Privileged": False}
+        fake.apparmor = "unconfined"
+        self.assert_blocked("AppArmor profile", apply=True)
+        self.assertEqual(fake.actions, [])
+
+    def test_host_docker_socket_mount_refuses_changes(self):
+        for mount in (
+            {"Type": "bind", "Source": "/run/docker.sock", "Destination": "/tmp/engine.sock"},
+            {"Type": "bind", "Source": "/var/run", "Destination": "/tmp/host-run"},
+        ):
+            with self.subTest(mount=mount):
+                self.fixture.extra_mounts = [mount]
+                self.assert_blocked("host Docker socket mount", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_machine_identity_requires_ready_connected_or_stopped_enrollment(self):
+        fake = self.fixture
+        fake.mounted = False
+        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        fake.connected = False
+        with self.assertRaisesRegex(RuntimeError, "existing BB machine"):
+            box.machine_identity(OLD, BOX_ID)
+        fake.running = False
+        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        self.assertEqual(fake.actions, [])
+
+    def test_rebuild_preserves_config_and_waits_for_same_machine(self):
+        fake = self.fixture
+        config = fake.config
+        config["general"] = {"files": [{"path": ".config/example", "content": {"set": True}}]}
+        config["backends"].append({"id": "tart", "type": "tart", "enabled": False, "fields": {}})
+        config["backends"][0]["fields"].update({"linux-image": "fixture/worker:1", "gpus": False})
+        config["kinds"]["linux"]["presets"]["medium"] = {"cores": 4}
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["config", "rebuild"])
+        self.assertEqual(fake.config["general"], config["general"])
+        self.assertEqual(fake.config["backends"][1], config["backends"][1])
+        self.assertIs(fake.config["backends"][0]["fields"]["gpus"], False)
+        self.assertEqual(fake.config["kinds"]["linux"]["presets"]["medium"], {"cores": 4})
+        self.sleep.assert_called_once_with(2)
+        self.assertNotIn(".config/example", self.output.getvalue())
+
+    def test_config_conflict_stops_before_rebuild(self):
+        fake = self.fixture
+        fake.config_race = True
+        self.assert_blocked("revision-guarded", apply=True, reserve=2048)
+        self.assertEqual(fake.actions, ["config"])
+        self.assertEqual(fake.container, OLD)
+
+    def test_nonlocal_docker_backend_refuses_writes(self):
+        self.fixture.config["backends"][0]["fields"]["host"] = "ssh://example.invalid"
+        self.assert_blocked("different Docker host", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_old_pin_refuses_upgrade_without_uninstall(self):
+        self.fixture.pin = f"git:{box.REPO}@" + "a" * 40
+        self.assert_blocked("cannot change its Git commit in place", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_disabled_pinned_plugin_can_be_enabled(self):
+        fake = self.fixture
+        fake.plugin = "disabled"
+        fake.image = IMAGE
+        self.assertEqual(self.converge(apply=True), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["enable"])
+
+    def test_conflicting_box_record_refuses_creation_before_config(self):
+        fake = self.fixture
+        fake.container = fake.machine = None
+        fake.orphan = True
+        self.assert_blocked("record already uses", apply=True, reserve=2048)
+        self.assertEqual(fake.actions, [])
+
+    def test_ordinary_rebuild_refuses_unmounted_home_even_with_volume(self):
+        self.fixture.mounted = False
+        self.assert_blocked("separate home migration", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_machine_rename_preserves_enrollment_during_migration(self):
+        fake = self.fixture
+        fake.display_name = "renamed-by-owner"
+        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        fake.mounted = fake.running = fake.connected = False
+        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(status=True), (NEW, BOX_ID, MACHINE))
+        self.assert_blocked("machine ID changed", saved="other-machine")
+
+    def test_explicit_migration_rebuilds_stopped_worker_on_same_image_and_starts(self):
+        fake = self.fixture
+        fake.mounted = fake.running = fake.connected = False
+        fake.image = IMAGE
+        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["rebuild", "start"])
+
+    def test_migration_resumes_after_rebuild_when_start_was_interrupted(self):
+        fake = self.fixture
+        fake.container, fake.image, fake.running, fake.connected = NEW, IMAGE, False, False
+        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["start"])
+
+    def test_recover_stopped_worker_requires_own_home_and_enrollment(self):
+        fake = self.fixture
+        fake.container, fake.image, fake.running, fake.connected = NEW, IMAGE, False, False
+        self.assert_blocked("worker is stopped", apply=True)
+        self.assert_blocked("machine ID changed", recovering=True, saved="other", apply=True)
+        fake.mounted = False
+        self.assert_blocked("home is in its container", recovering=True, apply=True)
+        fake.mounted = True
+        self.assertEqual(self.converge(recovering=True, apply=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["start"])
+
+    def test_wrong_volume_labels_refuse_rebuild(self):
+        self.fixture.volume_install = "another-install"
+        self.assert_blocked("volume ownership labels", apply=True)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_target_tag_must_match_image_before_config_changes(self):
+        self.fixture.tag_image = OLD_IMAGE
+        self.assert_blocked("tag does not resolve", apply=True, reserve=2048)
+        self.assertEqual(self.fixture.actions, [])
+
+    def test_rejects_replacement_running_wrong_image_despite_cli_success(self):
+        self.fixture.bad_rebuild = True
+        self.assert_blocked("replacement did not match", apply=True)
+
+    def test_rejects_changed_machine_id_after_rebuild(self):
+        self.fixture.change_machine = True
+        self.assert_blocked("machine ID changed", apply=True, saved="")
+
+    def test_rebuild_failure_keeps_original_for_retry(self):
+        fake = self.fixture
+        fake.fail_rebuild = True
+        self.assert_blocked("Rebuild BB Box machine failed", apply=True)
+        self.assertEqual(fake.container, OLD)
+        fake.fail_rebuild = False
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+
+
+if __name__ == "__main__":
+    unittest.main()

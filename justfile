@@ -7,7 +7,7 @@ test:
 
 # Check shell scripts with ShellCheck.
 lint:
-    shellcheck -S warning vm/*.sh scripts/openspec.sh entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
+    shellcheck -S warning vm/*.sh worker/*.sh worker/start entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
 
 # Preview the committed revision on the configured host.
 plan:
@@ -25,9 +25,17 @@ status:
 rollback:
     python3 scripts/deploy.py rollback
 
-# Install the pinned OpenSpec CLI and global skills in the worker.
-openspec:
-    python3 scripts/deploy.py openspec
+# Restore the current verified release after a failed deployment.
+recover:
+    python3 scripts/deploy.py recover
+
+# Back up and move an existing worker home before its first rebuild.
+migrate-worker:
+    python3 scripts/deploy.py migrate-worker
+
+# Run the production worker image upgrade and recovery suite in a disposable guest.
+e2e-full:
+    python3 -m vm.run e2e-full
 
 # Start or resume the private Debian test guest.
 vm-up:

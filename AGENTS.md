@@ -59,6 +59,13 @@ Use these principles both when designing changes and when reviewing them.
    custom code focused on release coordination and project-specific checks.
    Revisit Ansible if we take on multiple hosts or substantial host provisioning.
 
+10. **Fix root causes by default.** Use evidence to identify the cause of a
+    failure, fix it where it originates and verify the original failing
+    operation. Use a workaround only with the user's explicit approval for
+    that specific issue. An existing workaround or approval for another
+    issue grants no permission. Document each approved workaround in the
+    repository, including its purpose, limitations and removal criteria.
+
 ## Before replacing a worker
 
 Verify that the pinned BB Box version supports `home-volume` and that the

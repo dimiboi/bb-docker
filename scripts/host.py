@@ -2,6 +2,8 @@
 
 import fcntl
 import hashlib
+import importlib.util
+from inspect import signature
 import ipaddress
 import json
 import os
@@ -173,7 +175,7 @@ def environment(root):
     return env
 
 
-def inventory(engine):
+def inventory(engine, *, restore=False):
     names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
     live = {}
     for service, name in NAMES.items():
@@ -189,14 +191,15 @@ def inventory(engine):
             require(item["State"]["Status"] == "exited" and item["State"]["ExitCode"] == 0,
                     "Setup still running or failed")
         else:
-            require(item["State"]["Running"], f"{name} stopped. Check manually.")
+            require(item["State"]["Running"] or restore and item["State"]["Status"] in ("created", "exited"),
+                    f"{name} stopped. Check manually.")
         live[service] = item
     require(engine or not {"policy", "engine"}.intersection(live),
             "Existing engine needs config/engine.env")
     return live
 
 
-def worker_id():
+def worker_id(*, allow_stopped=False):
     selected = os.environ.get("BB_BOX_ID")
     label = "label=bbbox.box" + ("=" + selected if selected else "")
     ids = docker("ps", "-aq", "--no-trunc", "--filter", label).splitlines()
@@ -207,7 +210,9 @@ def worker_id():
     box = worker["Config"]["Labels"]["bbbox.box"]
     require((not selected or box == selected) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", box)
             and re.fullmatch(r"/bbbox-" + box + r"(-[0-9a-f]{8})?", worker["Name"])
-            and worker["State"]["Running"] and worker["AppArmorProfile"] == "bb-box-nested-v1"
+            and (worker["State"]["Running"] or allow_stopped
+                 and worker["State"]["Status"] in ("created", "exited"))
+            and worker["AppArmorProfile"] == "bb-box-nested-v1"
             and not worker["HostConfig"]["Privileged"]
             and NETWORK in worker["NetworkSettings"]["Networks"], "Check worker identity and profile")
     return ids[0], box
@@ -242,14 +247,28 @@ def check_firewall(src, wanted):
     # Older images baked site ranges into /opt/engine/start. Check applied rules.
     rules = docker("exec", "-e", "XTABLES_LOCKFILE=/tmp/xtables.lock", "-u", "0",
                    "bb-engine", "iptables", "-S")
-    sources = re.findall(r"^-A INPUT -s (\S+) .*--dport 2376 .*?-j ACCEPT", rules, re.M)
-    blocked = re.findall(r"^-A OUTPUT -d (\S+) .*?-j (?:REJECT|DROP)", rules, re.M)
     start = (src / "engine/engine/start").read_text()
     defaults, = re.findall(r"for net in ([0-9./ ]+) \$EXTRA_BLOCKED_CIDRS;", start)
-    expected = defaults.split() + wanted["EXTRA_BLOCKED_CIDRS"].split()
-    require(sources == [wanted["BB_BRIDGE_CIDR"]] and
-            set(map(ipaddress.IPv4Network, blocked)) == set(map(ipaddress.IPv4Network, expected)),
-            "Engine firewall differs. Review ranges before migration.")
+    blocked = defaults.split() + wanted["EXTRA_BLOCKED_CIDRS"].split()
+    established = "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    expected = [
+        "-P INPUT DROP", "-P FORWARD DROP", "-P OUTPUT DROP",
+        "-A INPUT -i lo -j ACCEPT", "-A INPUT " + established,
+        f'-A INPUT -s {wanted["BB_BRIDGE_CIDR"]} -p tcp --dport 2376 -j ACCEPT',
+        "-A OUTPUT -o lo -j ACCEPT", "-A OUTPUT " + established,
+        *(f"-A OUTPUT -d {net} -j REJECT" for net in blocked),
+        "-A OUTPUT -p tcp -m multiport --dports 80,443 -j ACCEPT",
+        "-A OUTPUT -j REJECT",
+    ]
+
+    def normalize(line):
+        # iptables -S spells out implicit matches and default reject types.
+        return (line.replace(" -p tcp -m tcp --dport ", " -p tcp --dport ")
+                .replace("ESTABLISHED,RELATED", "RELATED,ESTABLISHED")
+                .replace("/32 ", " ").removesuffix(" --reject-with icmp-port-unreachable"))
+
+    require([normalize(line) for line in rules.splitlines()] == list(map(normalize, expected)),
+            "Engine firewall differs. Review ordered rules and default policies.")
 
 
 def firewall_policy(src, env):
@@ -265,6 +284,106 @@ def limit_mismatch(item, service):
                               ("pids_limit", "PidsLimit", 1), ("memswap_limit", "MemorySwap", 1)):
         if key in service and int(float(service[key]) * scale) != item["HostConfig"][field]:
             return key
+
+
+def security_mismatch(item, model, src):
+    expected = model.get("security_opt", [])
+    host = item["HostConfig"]
+    actual = host.get("SecurityOpt") or []
+    # Compose translates systempaths=unconfined into two empty lists. Docker
+    # inspect can omit the option itself, so verify the effective settings.
+    unconfined = "systempaths=unconfined" in expected
+    if unconfined:
+        if host.get("MaskedPaths") != [] or host.get("ReadonlyPaths") != []:
+            return "system path protections"
+        expected = [v for v in expected if v != "systempaths=unconfined"]
+        actual = [v for v in actual if v != "systempaths=unconfined"]
+    elif not host.get("MaskedPaths") or not host.get("ReadonlyPaths"):
+        return "system path protections"
+
+    def options(values):
+        return sorted("seccomp" if v.startswith("seccomp=") else v.replace(":", "=", 1)
+                      for v in values)
+
+    if options(actual) != options(expected):
+        return "security options"
+    for value in expected:
+        if value.startswith("apparmor=") and item.get("AppArmorProfile") != value.partition("=")[2]:
+            return "AppArmor profile"
+        if value.startswith("seccomp="):
+            # Compose embeds the contents of the engine policy in Docker inspect.
+            profile, = [v.partition("=")[2] for v in actual if v.startswith("seccomp=")]
+            try:
+                applied = seccomp(profile)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return "seccomp profile"
+            if applied != seccomp((src / "engine/seccomp.json").read_text()):
+                return "seccomp profile"
+
+
+def runtime_mismatch(service, item, model, src):
+    host = item["HostConfig"]
+    if host.get("Privileged"):
+        return "privileged"
+    if bool(host.get("ReadonlyRootfs")) != bool(model.get("read_only")):
+        return "read-only root filesystem"
+    for key, field in (("cap_add", "CapAdd"), ("cap_drop", "CapDrop")):
+        actual = {cap.removeprefix("CAP_") for cap in host.get(field) or []}
+        if actual != {cap.removeprefix("CAP_") for cap in model.get(key, [])}:
+            return key
+    ports = sorted((f'{p["target"]}/{p.get("protocol", "tcp")}', p.get("host_ip", ""),
+                    str(p["published"])) for p in model.get("ports", []))
+    bindings = sorted((port, addr["HostIp"], addr["HostPort"])
+                      for port, addresses in (host.get("PortBindings") or {}).items()
+                      for addr in addresses)
+    if bindings != ports or host.get("PublishAllPorts"):
+        return "published ports"
+    if sorted(host.get("GroupAdd") or []) != sorted(map(str, model.get("group_add", []))):
+        return "supplementary groups"
+    devices = sorted((d["PathOnHost"], d["PathInContainer"], d["CgroupPermissions"])
+                     for d in host.get("Devices") or [])
+    if devices != sorted((d["source"], d["target"], d.get("permissions", "rwm"))
+                         for d in model.get("devices", [])):
+        return "devices"
+    if (host.get("Sysctls") or {}) != model.get("sysctls", {}):
+        return "sysctls"
+    # None of these host-level overrides are part of the managed stack.
+    for field in ("DeviceRequests", "DeviceCgroupRules", "VolumesFrom", "PidMode", "UTSMode",
+                  "UsernsMode", "ExtraHosts", "Links"):
+        if host.get(field):
+            return field
+    if host.get("IpcMode") not in (None, "", "private") or host.get("CgroupnsMode") == "host":
+        return "namespace sharing"
+    network = model.get("network_mode", NETWORK)
+    if host.get("NetworkMode") != network or set(item["NetworkSettings"]["Networks"]) != {network}:
+        return "network isolation"
+    mismatch = security_mismatch(item, model, src)
+    if mismatch:
+        return mismatch
+    if service == "bb":
+        env = dict(v.split("=", 1) for v in item["Config"]["Env"])
+        if env.get("BB_BOX_ID", "") != model["environment"]["BB_BOX_ID"]:
+            return "BB_BOX_ID"
+    tmpfs = {value.partition(":")[0]: value.partition(":")[2] for value in model.get("tmpfs", [])}
+    if (host.get("Tmpfs") or {}) != tmpfs:
+        return "temporary mounts"
+    mounts = {m["Destination"]: m for m in item["Mounts"]
+              if m["Type"] != "tmpfs" or m["Destination"] not in tmpfs}
+    if set(mounts) != {v["target"] for v in model["volumes"]}:
+        return "mount destinations"
+    for spec in model["volumes"]:
+        mount = mounts[spec["target"]]
+        if mount["Type"] != spec["type"] or mount["RW"] == spec.get("read_only", False):
+            return "mount type or access"
+        # These two release-relative files can come from an older identical
+        # release. check_state and recovery_matches verify their live contents.
+        if spec["target"] in ("/etc/bb-box/seccomp.json", "/etc/bb-box/recover.sh"):
+            continue
+        if spec["type"] == "volume":
+            if mount["Name"] != "bb-engine_data":
+                return "data volume"
+        elif mount["Source"] != spec["source"]:
+            return "bind source"
 
 
 def seccomp(text):
@@ -320,22 +439,24 @@ def check_state(live, root, src, model, adopting):
             keys = ("BB_APP_URL", "BB_BOX_ID") if service == "bb" else (
                 "BB_BRIDGE_CIDR", "EXTRA_BLOCKED_CIDRS")
             if service == "engine":
-                check_firewall(src, wanted)
+                if item["State"]["Running"]:
+                    check_firewall(src, wanted)
                 if not all(key in actual for key in keys):
                     keys = ()
             for key in keys:
+                # A missing ID can be repaired by recreating bb (runtime_mismatch).
                 if key == "BB_BOX_ID" and not actual.get(key):
                     continue
                 require(actual.get(key) == wanted[key], f"Review existing {key} before migration")
         if service == "engine":
             require(mounts["/engine-tls"]["Source"] == str(root / "engine/server")
                     and not mounts["/engine-tls"]["RW"]
-                    and mounts["/home/rootless/.local/share/docker"]["Name"] == "bb-engine_data"
-                    and item["AppArmorProfile"] == "bb-rootless-v1", "Unexpected engine state")
-            profile, = [v.split("=", 1)[1] for v in item["HostConfig"]["SecurityOpt"]
-                        if v.startswith("seccomp=")]
-            require(seccomp(profile) == seccomp((src / "engine/seccomp.json").read_text()),
-                    "Engine seccomp change requires migration")
+                    and mounts["/home/rootless/.local/share/docker"]["Name"] == "bb-engine_data", "Unexpected engine state")
+            if adopting:
+                require(not security_mismatch(item, model[service], src),
+                        "Review existing engine policy before adoption")
+        if not item["State"]["Running"]:
+            continue  # No exec probes until the retained image is running.
         if service == "bb":
             require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/seccomp.json"))
                     == seccomp((src / "security/seccomp.json").read_text()),
@@ -350,11 +471,11 @@ def check_state(live, root, src, model, adopting):
             require(not mismatch, f"Match existing {service} {mismatch} in config before adoption")
 
 
-def inputs(src, model):
+def inputs(src, model, *, rendered_at=None):
     # Ignore the release directory itself and files outside the build/bind inputs.
     tree = files(src)
-    prefixes = {"bb": ("Dockerfile", ".dockerignore", "entrypoint.sh", "security/recover.sh",
-                       "security/seccomp.json"), "bb-security": ("security/loader/",),
+    prefixes = {"bb": ("Dockerfile", ".dockerignore", "controller/package", "entrypoint.sh", "security/recover.sh",
+                       "security/seccomp.json", "security/browser-clone.json"), "bb-security": ("security/loader/",),
                 "policy": ("engine/loader/", "security/loader/"), "engine": ("engine/engine/",)}
     result = {}
     for service, paths in prefixes.items():
@@ -362,15 +483,99 @@ def inputs(src, model):
             config = [model[service]]
             if service == "bb":
                 config.append(model["setup"]["build"])
-            result[service] = digest([json.dumps(config, sort_keys=True).replace(str(src), "."),
+            result[service] = digest([json.dumps(config, sort_keys=True).replace(str(rendered_at or src), "."),
                                       {p: h for p, h in tree.items() if p.startswith(paths)}])
     return result
+
+
+def release_module(src, name):
+    # SSH sends only this driver. Load helpers from the checked release,
+    # including on recovery, without modifying its file inventory.
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, src / "scripts" / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def worker_options(env, src, default):
+    text = Path(env["bb"]).read_text() if "bb" in env else ""
+    def setting(key, default):
+        values = re.findall(r"^\s*" + key + r"\s*=([^\n]*)$", text, re.M)
+        require(len(values) <= 1, f"Duplicate {key}")
+        return values[0].strip() if values else default
+
+    mode = setting("BB_MANAGE_WORKER", "1" if default and (src / "config/box.json").is_file() else "0")
+    reserve = setting("BB_WORKER_RESERVE_MIB", None)
+    require(mode in ("0", "1"), "Set BB_MANAGE_WORKER to 0 or 1")
+    require(reserve is None or reserve.isdecimal(), "Invalid BB_WORKER_RESERVE_MIB")
+    return mode == "1", int(reserve) if reserve else None
+
+
+def browser_profile(src):
+    policy = seccomp((src / "security/seccomp.json").read_text())
+    for flags in json.loads((src / "security/browser-clone.json").read_text()):
+        policy["syscalls"].append(dict(names=["clone"], action="SCMP_ACT_ALLOW",
+                                       args=[dict(index=0, value=flags, op="SCMP_CMP_EQ")]))
+    return policy
+
+
+def worker_inputs(src):
+    paths = ("worker/", "engine/docker", "security/bb-cli/", "security/codex-policy/",
+             "security/claude-policy/")
+    return digest({p: h for p, h in files(src).items()
+                   if p.startswith(paths) and p != "worker/check.sh"})
+
+
+def image_id(tag):
+    value = docker("image", "inspect", "--format", "{{.Id}}", tag)
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", value), "Expected a worker image ID")
+    return value
+
+
+def recovery_options(boxes, worker, box, machine):
+    item = inspect(worker)
+    if item["State"]["Running"]:
+        return {}
+    require(machine and any(m["Destination"] == "/home/box" and m["Type"] == "volume"
+                            and m["Name"] == f"bbbox-{box}-home" and m["RW"] for m in item["Mounts"]),
+            "Recovery requires a recorded machine and its own mounted home")
+    # Retained releases before the recovering argument only expose the
+    # mounted-home resume path via migrating. They still check volume labels,
+    # enrollment, seccomp and the image before starting the machine.
+    params = signature(boxes.converge).parameters
+    if "migrating" in params and "recovering" not in params:
+        return {"migrating": True}
+    return {"recovering": True}
+
+
+def worker_image(releases, key, machine):
+    # A build can outlive a failed apply. Keep its exact ID for a migration
+    # retry or a later return to these inputs, even if the build cache is gone.
+    path = releases / ("worker-" + key + ".id")
+    image = None
+    if path.exists() or path.is_symlink():
+        private(path)
+        image = path.read_text()
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", image), "Invalid recorded worker image")
+    return dict(inputs=key, tag="bb-deploy/worker:" + key, image=image, machine=machine)
+
+
+def provider_version(worker, tool):
+    # These update independently in the home. Only relay known version formats.
+    try:
+        output = docker("exec", "-u", "box", worker, "sh", "-c",
+                        'PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH" exec "$1" --version',
+                        "sh", tool, timeout=10)
+    except (RuntimeError, subprocess.TimeoutExpired, UnicodeError):
+        return "unavailable"
+    match = re.fullmatch(r"(?:codex-cli )?([0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6})(?: \(Claude Code\))?", output)
+    return match[1] if match else "unavailable"
 
 
 def deploy(root, action, sha, tmp):
     releases = root / "releases"
     current, previous = (pointer(root, name) for name in ("current", "previous"))
-    print(f"current {current or '-'} previous {previous or '-'}", flush=True)
 
     def metadata(rev):
         path = releases / (rev + ".json")
@@ -380,41 +585,66 @@ def deploy(root, action, sha, tmp):
         return record
 
     old = metadata(current) if current else {}
+    # The current symlink publishes the release and its predecessor together.
+    # Older manifests only have the compatibility symlink.
+    previous_link = previous
+    previous = old.get("previous", previous)
+    require(previous is None or re.fullmatch(SHA, previous) and previous != current,
+            "Invalid previous revision")
+    print(f"current {current or '-'} previous {previous or '-'}", flush=True)
+    if previous_link != previous:
+        print("Release drift: previous link differs from the recorded predecessor", flush=True)
+        require(action != "status", "Run recover to reconcile the previous link")
     env = environment(root)
     engine = "bb-engine" in env
     managed_engine = "engine" in old.get("images", {})
     require(not managed_engine or engine, "Managed engine needs config/engine.env")
     docker("compose", "version")
-    live = inventory(engine)
+    restoring = action in ("recover", "rollback") and bool(current)
+    setup_record = releases / "setup.json"
+    starting = not current and action in ("plan", "deploy") and setup_record.exists()
+    live = inventory(engine, restore=restoring or starting)
     volume = engine_volume(managed_engine, live, tmp)
-    worker, box = worker_id()
+    migration = action == "migrate-worker"
+    allow_stopped = migration or (restoring and bool(old.get("worker")))
+    worker, box = worker_id(allow_stopped=allow_stopped)
+    require(not migration or worker, "Migration requires an existing worker")
     network = bridge()
-    fresh = "bb" not in live
+    offline = "bb" in live and not live["bb"]["State"]["Running"]
+    fresh = "bb" not in live or (starting and offline)
+    resume = fresh and "setup" in live
     if fresh:
-        require(not current and not worker and not engine and not any((root / "data").iterdir())
-                and "setup" not in live, "Existing state without controller. Recover manually.")
+        require(not current and not worker and not engine and
+                (starting if resume else not any((root / "data").iterdir())),
+                "Existing state without controller. Recover manually.")
+        if resume:
+            private(setup_record)
+            require(json.loads(setup_record.read_text()) == dict(revision=sha, image=live["setup"]["Image"])
+                    and any((root / "data").iterdir()), "Setup does not match this release")
+            print("Resume after successful setup")
     else:
         require(network and "bb-security" in live, "Missing controller network or loader")
     require(not engine or worker, "Enable the engine after worker provisioning")
     require(not old or old["network"] == network, "Controller network changed")
     require(not old.get("box") or old["box"] == box, "Worker identity changed")
-    if action == "status":
+    status = action == "status"
+    if status:
         print("services:", *live, "worker:", "present" if worker else "absent")
-        if old:
-            for service in sorted(set(old["images"]) | (live.keys() - {"setup"})):
-                require(live.get(service, {}).get("Image") == old["images"].get(service),
-                        f"{service} image differs from current release")
-            require(recovery_matches(releases / current), "Recovery script differs from current release")
-        if not fresh:
-            verify(worker, engine)
-            print("Health checks passed")
-        return
+        if not current:
+            if not fresh:
+                verify(worker, engine)
+            print("No recorded release")
+            return
+        for service in sorted(set(old["images"]) | (live.keys() - {"setup"})):
+            require(live.get(service, {}).get("Image") == old["images"].get(service),
+                    f"{service} image differs from current release")
+        require(recovery_matches(releases / current), "Recovery script differs from current release")
 
-    require(shutil.disk_usage(root).free >= 2 * 1024**3, "Need 2 GiB free on deployment volume")
-    rollback = action == "rollback"
+    require(status or shutil.disk_usage(root).free >= 2 * 1024**3, "Need 2 GiB free on deployment volume")
+    rollback = action in ("rollback", "recover", "status")
     if rollback:
-        require(previous, "No previous successful release")
-        sha = previous
+        sha = previous if action == "rollback" else current
+        require(sha, "No matching successful release")
     target = releases / sha
     require(not target.is_symlink() and not target.with_suffix(".json").is_symlink(),
             "Unsafe release path")
@@ -429,6 +659,56 @@ def deploy(root, action, sha, tmp):
             command(sys.executable, "-I", "generate.py", cwd=src / "engine")
         if target.exists():
             require(files(target) == files(src), "Existing release differs from archive")
+    prior = old.get("worker")
+    # A partial first install may already have started the controller.
+    pending = releases / "worker-bootstrap"
+    if pending.exists() or pending.is_symlink():
+        private(pending)
+        require(pending.read_bytes() == b"managed\n", "Unknown worker bootstrap marker")
+    bootstrap = not current and (fresh or pending.exists())
+    managed, reserve = worker_options(env, src, bootstrap or bool(prior))
+    if rollback:
+        require(not prior or saved.get("worker"),
+                "Cannot cross the worker adoption boundary. Recover the first managed release instead.")
+        managed = managed and bool(saved.get("worker"))
+    if not managed and (src / "config/box.json").exists():
+        print("Worker unmanaged. Explicitly enable BB_MANAGE_WORKER=1 to adopt.")
+    if managed and current and not prior:
+        print("First managed worker release. Rollback across adoption is unavailable. Keep a full backup.")
+    require(not prior or managed, "Refusing to abandon a managed worker")
+    require(not migration or managed, "Enable worker management before migration")
+    def check_controller():
+        plugin = boxes.check_plugin()
+        require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
+        controller.converge(src, status=status)
+        if not migration:
+            boxes.converge(src, state["tag"], state["image"], worker, box,
+                           state["machine"], apply=False, reserve=reserve, status=status,
+                           expected_seccomp=expected_policy, **resume_worker)
+
+    if managed:
+        if not prior and worker and not migration:
+            require(not (root / "migrations" / box / "receipt.json").exists(),
+                    "Unfinished worker migration. Resume with migrate-worker to verify machine identity.")
+        expected_policy = browser_profile(src)
+        boxes = release_module(src, "box")
+        controller = release_module(src, "controller")
+        resume_worker = (recovery_options(boxes, worker, box, prior["machine"])
+                         if restoring and prior and worker else {})
+        key = worker_inputs(src)
+        desired = saved.get("worker") if rollback else prior
+        require(not rollback or desired and desired["inputs"] == key,
+                "Target release has no compatible managed worker")
+        state = (desired.copy() if desired and desired["inputs"] == key else
+                 worker_image(releases, key, prior["machine"] if prior else ""))
+        if state["image"]:
+            require(image_id(state["tag"]) == state["image"], "Worker image tag drifted")
+        else:
+            print("Build worker image", state["tag"])
+        if fresh:
+            print("Bootstrap managed BB settings, plugins and dev-box with persistent home")
+        elif not offline:
+            check_controller()
     if network:
         (tmp / "network.json").write_text(json.dumps({
             "networks": {"default": {"name": NETWORK, "external": True}}}))
@@ -471,27 +751,52 @@ def deploy(root, action, sha, tmp):
                 baseline = firewall_policy(releases / current, settings)
             require(firewall == baseline, "Engine firewall change requires migration")
     check_state(live, root, src, model, not old)
-    if not fresh:
+    if not fresh and not offline:
         check_auth()
     wanted = inputs(src, model)
     if rollback:
         require(wanted.keys() == saved["images"].keys(), "Engine topology changed. Migrate manually.")
+    drift = {s: runtime_mismatch(s, live[s], model[s], src) for s in wanted if s in live}
+    for service, field in drift.items():
+        if field:
+            print(f"{service} drift: {field}", flush=True)
     # Keep the controller available for thread checks until the last restart.
     changed = [s for s in ("bb-security", "policy", "engine", "bb") if s in wanted and
-               (wanted[s] != old.get("inputs", {}).get(s) or s not in live or
+               (wanted[s] != old.get("inputs", {}).get(s) or s not in live or not live[s]["State"]["Running"] or
                 live[s]["Image"] != old["images"][s] or limit_mismatch(live[s], model[s]) or
+                drift[s] or
                 (s == "bb" and not recovery_matches(src)) or
                 (rollback and saved["images"][s] != live[s]["Image"]))]
+    if status:
+        require(not changed, "Service drift: " + ", ".join(changed))
+        verify(worker, engine)
+        if managed:
+            print("BB Box", boxes.PIN[:12], "worker", state["image"])
+            print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
+                                           for tool in ("codex", "claude", "pi")))
+        print("Health checks passed")
+        return
+    if offline and not fresh:
+        # Only the controller and its required loader may be restored before
+        # BB can answer the idle check. Never do worker or engine work first.
+        changed.sort(key=("bb-security", "bb", "policy", "engine").index)
     print("Apply:", " ".join(changed) or "no service changes", flush=True)
-    if changed and not fresh:
+    if (changed or managed and action != "plan") and not fresh and not offline:
         idle()
     if action == "plan":
         return
 
+    rendered_at = src
     if not target.exists():
         releases.mkdir(exist_ok=True)
         src.rename(target)
     src = target
+    if managed and not state["image"]:
+        command("bash", "worker/build.sh", state["tag"], cwd=src, timeout=3600)
+        state["image"] = image_id(state["tag"])
+        built = tmp / "worker.id"
+        built.write_text(state["image"])
+        built.replace(releases / ("worker-" + key + ".id"))
     # Keep images reachable even when Compose rebuilds the same local tag.
     for s, item in live.items():
         if s in changed:
@@ -504,57 +809,104 @@ def deploy(root, action, sha, tmp):
             compose(build, "build", build)
 
     if changed:
-        before = {s: item["Id"] for s, item in live.items()}
-        now = {s: item["Id"] for s, item in inventory(engine).items()}
-        require(worker_id()[0] == worker and network == bridge() and before == now,
+        before = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
+        now = {s: (item["Id"], item["State"]["Running"])
+               for s, item in inventory(engine, restore=restoring or starting).items()}
+        require(worker_id(allow_stopped=allow_stopped)[0] == worker and network == bridge() and before == now,
                 "Deployment changed during build")
-        if fresh:
+        if fresh and not resume:
             require(not any((root / "data").iterdir()), "BB home no longer empty")
+            if managed and not pending.exists():
+                with pending.open("xb") as marker:
+                    marker.write(b"managed\n")
+            marker = tmp / "setup.json"
+            marker.write_text(json.dumps(dict(revision=sha, image=image_id(model["setup"]["image"]))))
+            marker.replace(setup_record)
             compose("setup", "up", "--no-build", "--no-deps", "setup")
             require(inspect("bb-setup")["State"]["ExitCode"] == 0, "Bootstrap failed")
         for s in changed:
-            if not fresh and (s == changed[0] or s in ("bb", "engine")):
+            if not fresh and not offline and (s == changed[0] or s in ("bb", "engine")):
                 idle()
             compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
+            if s == "bb" and offline and not fresh:
+                verify(None, False)
+                idle()
+                if managed:
+                    check_controller()
+                offline = False
 
+    if managed:
+        verify(None, False)
+        idle()
+        require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
+        controller.converge(src, apply=True)
+        idle()
+        require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
+                == expected_policy, "Controller worker policy differs from release")
+        if migration:
+            migrate = release_module(src, "migrate")
+            if any(m["Destination"] == "/home/box" for m in inspect(worker)["Mounts"]):
+                machine = migrate.verify_resume(root, worker, box, state["image"])
+            else:
+                machine = boxes.machine_identity(worker, box)
+                require(not state["machine"] or machine == state["machine"], "Migration identity changed")
+                migrate.prepare(root, worker, box, state["image"], machine)
+            require(not state["machine"] or machine == state["machine"], "Migration identity changed")
+            state["machine"] = machine
+            idle()
+        created = not worker
+        worker, box, state["machine"] = boxes.converge(
+            src, state["tag"], state["image"], worker, box, state["machine"],
+            apply=True, reserve=reserve, expected_seccomp=expected_policy,
+            **({"migrating": True} if migration else resume_worker))
+        if created:
+            # Bind cold-boot recovery to the assigned ID on the very first release.
+            idle()
+            os.environ["BB_BOX_ID"] = model["bb"]["environment"]["BB_BOX_ID"] = box
+            wanted = inputs(src, model, rendered_at=rendered_at)
+            compose("bb", "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", "bb")
+            verify(None, False)
+            boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
+                           apply=True, reserve=reserve, expected_seccomp=expected_policy)
+        controller.converge(src, status=True)
     verify(worker, engine)
     require(recovery_matches(src), "Recovery script differs after apply")
     after = inventory(engine)
+    check_state(after, root, src, model, False)
     images = {s: after[s]["Image"] for s in wanted}
     for service in wanted:
-        mismatch = limit_mismatch(after[service], model[service])
+        mismatch = (limit_mismatch(after[service], model[service])
+                    or runtime_mismatch(service, after[service], model[service], src))
         require(not mismatch, f"{service} {mismatch} differs after apply")
     final_network = bridge()
     require(worker_id()[0] == worker and final_network and (not network or network == final_network),
             "Worker/network changed")
     require(not rollback or images == saved["images"], "Rollback image mismatch")
     record = dict(archive=digest(files(src)), inputs=wanted, images=images, network=final_network,
-                  box=box, firewall=firewall)
+                  box=box, firewall=firewall, previous=current if current != sha else previous)
+    if managed:
+        record["worker"] = state
     manifest = tmp / "manifest"
     manifest.write_text(json.dumps(record))
     manifest.replace(releases / (sha + ".json"))
-    if current != sha:
-        for name, revision in (("previous", current), ("current", sha)):
-            if revision:
-                link = tmp / name
-                link.symlink_to("releases/" + revision)
-                link.replace(root / name)
+    for name, revision in (("current", sha), ("previous", record["previous"])):
+        if not revision and pointer(root, name):
+            (root / name).unlink()
+        elif revision and pointer(root, name) != revision:
+            link = tmp / name
+            link.symlink_to("releases/" + revision)
+            link.replace(root / name)
+    if not current:
+        setup_record.unlink(missing_ok=True)
+    if bootstrap and managed:
+        pending.unlink(missing_ok=True)
     print("Verified", sha)
-
-
-def install_openspec(root):
-    environment(root)
-    worker, _ = worker_id()
-    require(worker, "No BB Box worker")
-    # Stdin is the committed installer. Its npm and OpenSpec output carries no secrets.
-    result = subprocess.run(["docker", "exec", "-i", "-u", "box", worker, "bash", "-s"], timeout=600)
-    require(not result.returncode, f"OpenSpec install failed ({result.returncode})")
 
 
 def main(action, path, sha):
     os.umask(0o077)
     root = Path(path)
-    require(action in ("plan", "deploy", "rollback", "status", "openspec") and re.fullmatch(SHA, sha),
+    require(action in ("plan", "deploy", "rollback", "recover", "status", "migrate-worker") and re.fullmatch(SHA, sha),
             "Invalid action or revision")
     require(root.is_absolute() and root != Path("/") and root.resolve(strict=True) == root
             and root.is_dir() and root.stat().st_uid == os.geteuid()
@@ -565,8 +917,6 @@ def main(action, path, sha):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action == "openspec":
-            return install_openspec(root)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             deploy(root, action, sha, Path(tmp))
     finally:

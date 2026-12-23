@@ -2,12 +2,22 @@
 
 [Overview](../README.md) · [Security model](security.md) · [Next step: configure agents](agents.md)
 
-Choose manual Compose or [SSH deployment from a reviewed commit](operations.md#deploy-reviewed-commits). For manual Compose, use a fresh deployment copy on the Linux host. For SSH deployment, complete the host checks below and follow the deployment guide, then continue with [client pairing](#4-connect-a-client) using `current/` under your deployment root as the project directory. For an existing installation, follow [adoption](operations.md#adopt-an-existing-installation) before applying changes.
+Use [SSH deployment from a reviewed commit](operations.md#deploy-reviewed-commits) by default. For legacy deployments, see [manual Compose limitations](#manual-compose-legacy-path). For SSH deployment, complete the host checks below and follow the deployment guide, then continue with [client pairing](#4-connect-a-client) using `current/` under your deployment root as the project directory. For an existing installation, follow [adoption](operations.md#adopt-an-existing-installation) before applying changes.
 
 Commands below run in Bash on the Linux host from the project root unless marked otherwise. The main Compose project is `bb`. The development engine is optional.
 
 > [!IMPORTANT]
 > Keep account data, keys and private settings outside tracked files. Git ignore rules cannot protect secrets already tracked.
+
+## Managed SSH path
+
+On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
+
+Complete step 1 below, deploy over SSH, then pair your client in step 4. Skip the manual installation commands in steps 2, 3, 5 and 6. Use the [worker lookup](#identify-the-worker) before following the agent guide.
+
+## Manual Compose legacy path
+
+Manual Compose is retained for existing installations and experiments. It does not provide reviewed release coordination, drift reporting, guarded migration or interruption recovery. Follow the steps below only when accepting those operational limits.
 
 ## 1. Check the host
 
@@ -37,7 +47,7 @@ Read [the security model](security.md) before granting the controller its socket
 | `data/` | Create this directory for the image's `node` user, UID 1000. Use mode 0700. Check filesystem ACLs and any user namespace remapping. |
 | [box.example.json](box.example.json) | Review the one-box limit, 5500 MiB memory reserve and two-core, 2 GiB preset. The network must be the one created below. |
 
-The [Dockerfile](../Dockerfile) pins the controller software and Compose names the resulting image. Some builds use `build.network: host` because the test host’s resolver was bound to loopback. Remove that setting if ordinary build networking works. Runtime services use separate network settings.
+The [Dockerfile](../Dockerfile) installs the controller with `npm ci` from the [reviewed lockfile](../controller/package-lock.json). Compose builds use the default Docker network. To check a host’s builder without cached layers, run `docker compose -p bb build --no-cache setup bb-security` after preparing the environment below. For the engine, run `docker compose -p bb-engine build --no-cache engine` from the prepared engine directory. If resolution fails, check DNS and firewall access from the build network before retrying.
 
 For a fresh deployment, create the ignored `.env` file from the socket metadata. If the file already exists, update the setting there instead.
 
@@ -88,12 +98,12 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 ## 5. Install and configure BB Box
 
-The reference build used a [specific fork revision](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8). We chose this revision because it lets the controller pass named AppArmor and file-based seccomp policies to Docker when creating the worker. If you choose another version, check that it supports both fields in [the example configuration](box.example.json) before creating the machine.
+The reference build used a [specific fork revision](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2). We chose this revision because it lets the controller pass named AppArmor and file-based seccomp policies to Docker when creating the worker. If you choose another version, check that it supports both fields in [the example configuration](box.example.json) before creating the machine.
 
-Review the plugin source before installation. If the plugin ID already exists, preserve its settings and resolve the source conflict before proceeding. Removing an existing plugin can affect stored state.
+Review the plugin source before installation. BB 0.52.0 cannot replace an installed commit-pinned plugin in place. An existing `fef0235` installation can continue operating with its original worker. Removing the plugin loses state.
 
 ```sh
-docker exec -it bb bb plugin install git:https://github.com/dimiboi/bb-box.git@fef0235f6df74d3e02692e782f7dd0ceefee56d8
+docker exec -it bb bb plugin install git:https://github.com/dimiboi/bb-box.git@35585411761f25219d5031abb72f880705bbaea2
 docker exec bb bb box backend list
 docker exec -i bb sh -ec 'umask 077; cat > /tmp/box.example.json' < docs/box.example.json
 docker exec bb bb box config check /tmp/box.example.json
@@ -110,7 +120,7 @@ The example points at `/etc/bb-box/seccomp.json` inside the controller and `bb-b
 
 ### Build the Linux image
 
-If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/dimiboi/bb-box/blob/fef0235f6df74d3e02692e782f7dd0ceefee56d8/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
+If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
 
 ```sh
 docker exec bb bb box images build docker/bbbox/linux:1 --pinned
@@ -134,7 +144,9 @@ Check for one ready box and a connected machine. The machine name is your choice
 
 For manual Compose, set `BB_BOX_ID` in the project's `.env` to the **box label** printed above. During an idle period, run `docker compose -p bb up -d --no-deps bb` to apply the setting. For SSH deployments, the next deployment detects a single existing worker. Set `BB_BOX_ID` in the host's `config/bb.env` to select it explicitly.
 
-The remaining guides use `worker` for the current container ID. Set it in each administrator shell after confirming the label.
+## Identify the worker
+
+List workers with `docker ps --filter label=bbbox.box --format '{{.Names}} {{.Label "bbbox.box"}}'`. The remaining guides use `worker` for the current container ID. Set it in each administrator shell after confirming the label.
 
 ```sh
 read -r -p 'Box label: ' box_id

@@ -1,6 +1,11 @@
 #!/bin/bash
 # Runs as root only inside the disposable Debian guest.
 set -euo pipefail
+case ${1:-fast} in
+    fast) manage_worker=0 ;;
+    full) manage_worker=1 ;;
+    *) exit 2 ;;
+esac
 test "$(cat /etc/bb-docker-test)" = bb-docker-test-v1
 test "$(id -u bbtest)" = 1000
 arch=$(dpkg --print-architecture)
@@ -27,7 +32,14 @@ install -d -m 0700 -o bbtest -g bbtest /srv/bb /srv/bb/{data,config,engine}
 docker info --format '{{.ServerVersion}} {{.CgroupVersion}} {{.Driver}} {{json .SecurityOptions}}'
 docker compose version
 if ! test -f /srv/bb/config/bb.env; then
+    umask 077
     printf '%s\n' 'BB_APP_URL=http://bb.local:38886' 'BB_MEMORY=2g' > /srv/bb/config/bb.env
-    chown bbtest:bbtest /srv/bb/config/bb.env
-    chmod 0600 /srv/bb/config/bb.env
 fi
+sed -i -E '/^[[:space:]]*BB_MANAGE_WORKER[[:space:]]*=/d' /srv/bb/config/bb.env
+printf 'BB_MANAGE_WORKER=%s\n' "$manage_worker" >> /srv/bb/config/bb.env
+if [[ $manage_worker == 1 ]]; then
+    sed -i -E '/^[[:space:]]*BB_WORKER_RESERVE_MIB[[:space:]]*=/d' /srv/bb/config/bb.env
+    printf '%s\n' 'BB_WORKER_RESERVE_MIB=2048' >> /srv/bb/config/bb.env
+fi
+chown bbtest:bbtest /srv/bb/config/bb.env
+chmod 0600 /srv/bb/config/bb.env

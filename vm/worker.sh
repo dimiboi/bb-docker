@@ -1,21 +1,22 @@
 #!/bin/bash
-# Provision a real BB Box machine, with a small test image in place of the IDE toolchains.
+# Provision the test engine. Only the fast suite provisions its own worker.
 set -euo pipefail
 cd /srv/bb
 umask 077
-pin=fef0235f6df74d3e02692e782f7dd0ceefee56d8
 bb() { docker exec bb bb "$@"; }
-if ! bb box backend list >/dev/null 2>&1; then
-    bb plugin install --yes "git:https://github.com/dimiboi/bb-box.git@$pin"
-fi
-bb settings general machineServerUrl http://bb.local:38886
-if ! docker ps -aq --filter label=bbbox.box | grep -q .; then
-    # Only send the two startup scripts to the builder, never the controller home.
-    context=$(mktemp -d)
-    trap 'rm -rf "$context"' EXIT
-    cp "data/.bb/plugins/cache/git/github.com/dimiboi/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
-    docker build -q -t bb-test/worker:1 -f - "$context" <<'EOF'
-FROM docker:29.6.2-cli AS cli
+fast_worker() (
+    pin=35585411761f25219d5031abb72f880705bbaea2
+    if ! bb box backend list >/dev/null 2>&1; then
+        bb plugin install --yes "git:https://github.com/dimiboi/bb-box.git@$pin"
+    fi
+    bb settings general machineServerUrl http://bb.local:38886
+    if [ -z "$(docker ps -aq --filter label=bbbox.box)" ]; then
+        # Only send the two startup scripts to the builder, never the controller home.
+        context=$(mktemp -d)
+        trap 'rm -rf "$context"' EXIT
+        cp "data/.bb/plugins/cache/git/github.com/dimiboi/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
+        docker build -q -t bb-test/worker:1 -f - "$context" <<'EOF'
+FROM docker:29.6.2-cli@sha256:be132a9f282288de4afaf63379dff75711fda0147c6b72a9df44e51841402144 AS cli
 FROM bb-controller-local:0.52.0
 USER root
 WORKDIR /
@@ -29,21 +30,28 @@ COPY --chmod=0755 fork-hold /usr/local/libexec/bb-box/fork-hold
 LABEL bbbox.image-version="1" bbbox.fork-hold="1"
 CMD ["/usr/local/sbin/bb-box-start"]
 EOF
-    python3 -c 'import json,sys
+        python3 -c 'import json,sys
 cfg = json.load(sys.stdin)
 fields = cfg["backends"][0]["fields"]
 fields["linux-image"] = "bb-test/worker:1"
+fields["home-volume"] = False
 # Leave room for the worker if the example reserve exceeds the guest capacity.
 with open("/proc/meminfo") as info:
     memory_mib = int(info.readline().split()[1]) // 1024
 if memory_mib < fields["reserve-memory-mib"] + cfg["kinds"]["linux"]["presets"]["small"]["memoryMiB"]:
     fields["reserve-memory-mib"] = 2048
 json.dump(cfg, sys.stdout)' <current/docs/box.example.json |
-        docker exec -i bb sh -ec 'cat >/tmp/box.json'
-    bb box config check /tmp/box.json
-    bb box config apply /tmp/box.json
-    bb box machines add linux --size small --name dev-box
-fi
+            docker exec -i bb sh -ec 'cat >/tmp/box.json'
+        bb box config check /tmp/box.json
+        bb box config apply /tmp/box.json
+        bb box machines add linux --size small --name dev-box
+    fi
+)
+case ${1:-fast} in
+    fast) fast_worker ;;
+    full) ;; # The initial production deploy creates dev-box.
+    *) exit 2 ;;
+esac
 worker=$(docker ps -q --no-trunc --filter label=bbbox.box)
 [[ $worker =~ ^[0-9a-f]{64}$ ]]
 BB_BOX_ID=$(docker inspect --format '{{index .Config.Labels "bbbox.box"}}' "$worker")

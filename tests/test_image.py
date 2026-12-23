@@ -1,0 +1,146 @@
+"""Offline checks for the worker build's inputs and Docker boundary."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+REVISION = "35585411761f25219d5031abb72f880705bbaea2"
+ARCHIVE_HASH = "41840fdb72f9d0783da018fe3b8a373efa2c29adc92bca81a48cd8d7d6a4c573"
+
+
+class WorkerImageTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.release = self.root / "release"
+        self.release.mkdir()
+        shutil.copytree(ROOT / "worker", self.release / "worker")
+        shutil.copytree(ROOT / "security", self.release / "security")
+        (self.release / "engine").mkdir()
+        shutil.copyfile(ROOT / "engine/docker", self.release / "engine/docker")
+        (self.release / "data").mkdir()
+        (self.release / "data/auth.json").write_text("synthetic private state")
+        self.archive = self.root / "upstream.tar.gz"
+        upstream_files = {
+            "docker/Dockerfile": b"FROM ubuntu AS linux\n",
+            "docker/customize.sh": b"",
+            "docker/start": b"",
+            "docker/fork-hold": b"",
+            "proxmox-lxc/host/common.sh": b"",
+            "proxmox-lxc/template/baseline-packages.txt": b"unzip\n",
+            "unrelated": b"outside the selected setup paths",
+        }
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for name, contents in upstream_files.items():
+                entry = tarfile.TarInfo(f"bb-box-{REVISION}/setup/{name}")
+                entry.size = len(contents)
+                archive.addfile(entry, io.BytesIO(contents))
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.context = self.root / "submitted"
+        self.calls = self.root / "docker-calls"
+        self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
+                        FIXTURE=str(self.archive), CONTEXT=str(self.context), CALLS=str(self.calls))
+        self.stub("curl", f"""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    https://codeload.github.com/dimiboi/bb-box/tar.gz/{REVISION}) url=$1 ;;
+                    -o) shift; output=$1 ;;
+                esac
+                shift
+            done
+            test -n "$url"
+            cp "$FIXTURE" "$output"
+        """)
+        self.stub("docker", """
+            printf '%s\\n' "$@" >>"$CALLS"
+            test "$1" = build
+            test "$DOCKER_BUILDKIT" = 1
+            for context do :; done
+            cp -R "$context" "$CONTEXT"
+        """)
+
+    def stub(self, name, script):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\nset -eu\n" + script)
+        path.chmod(0o755)
+
+    def build(self, *args):
+        return subprocess.run(
+            ["bash", "worker/build.sh", *args], cwd=self.release, env=self.env,
+            capture_output=True, text=True,
+        )
+
+    def test_checksum_failure_prevents_build(self):
+        self.assertNotEqual(self.build("local/worker:r1").returncode, 0)
+        self.assertFalse(self.calls.exists())
+
+    def test_build_uses_allowlisted_context_and_one_final_tag(self):
+        # Trust the small fixture for this test and exercise the real checksum check.
+        path = self.release / "worker/build.sh"
+        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        source = path.read_text()
+        self.assertIn(ARCHIVE_HASH, source)
+        path.write_text(source.replace(ARCHIVE_HASH, checksum))
+        result = self.build("local/worker:r1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.calls.read_text().splitlines()
+        self.assertEqual(args[:-1], [
+            "build", "--target", "worker", "--tag", "local/worker:r1",
+            "--build-arg", f"BB_BOX_REVISION={REVISION}",
+            "--build-arg", f"IMAGE_SOURCES_SHA256={checksum}",
+        ])
+        self.assertFalse(Path(args[-1]).exists(), "temporary build context survived")
+        files = {path.relative_to(self.context).as_posix()
+                 for path in self.context.rglob("*") if path.is_file()}
+        self.assertEqual(files, {
+            "Dockerfile", "docker/Dockerfile", "docker/customize.sh", "docker/start",
+            "docker/fork-hold", "proxmox-lxc/host/common.sh",
+            "proxmox-lxc/template/baseline-packages.txt",
+            "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
+            "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
+            "worker/openspec-skills.sh", "worker/package-lock.json", "worker/package.json",
+            "worker/start",
+        })
+        dockerfile = (self.context / "Dockerfile").read_text()
+        self.assertIn("FROM ubuntu AS linux\n", dockerfile)
+        self.assertIn("FROM linux AS worker\n", dockerfile)
+        self.assertIn("libnss3", (self.context / "proxmox-lxc/template/baseline-packages.txt").read_text())
+        self.assertEqual((self.context / "worker/docker").read_bytes(),
+                         (ROOT / "engine/docker").read_bytes())
+
+    def test_build_requires_one_tag(self):
+        for args in [(), ("",), ("--help",), ("first", "second")]:
+            with self.subTest(args=args):
+                self.assertEqual(self.build(*args).returncode, 2)
+        self.assertFalse(self.calls.exists())
+
+    def test_controller_package_and_dependencies_are_locked(self):
+        lock = json.loads((ROOT / "controller/package-lock.json").read_text())["packages"]
+        manifest = json.loads((ROOT / "controller/package.json").read_text())
+        self.assertEqual(lock[""]["dependencies"], manifest["dependencies"])
+        self.assertEqual(lock["node_modules/bb-app"]["version"], manifest["dependencies"]["bb-app"])
+        for path, package in lock.items():
+            if path and not package.get("inBundle"):
+                self.assertTrue(package["integrity"].startswith("sha512-"), path)
+        self.assertIn("npm ci", (ROOT / "Dockerfile").read_text())
+
+    def test_openspec_and_transitive_packages_are_locked(self):
+        lock = json.loads((ROOT / "worker/package-lock.json").read_text())["packages"]
+        self.assertEqual(lock[""]["dependencies"], {"@fission-ai/openspec": "2.3.0"})
+        self.assertEqual(lock["node_modules/@fission-ai/openspec"]["version"], "2.3.0")
+        for path, package in lock.items():
+            if path:
+                self.assertTrue(package["integrity"].startswith("sha512-"), path)
+
+
+if __name__ == "__main__":
+    unittest.main()

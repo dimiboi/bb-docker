@@ -1,0 +1,314 @@
+"""Reconcile the deployment-owned settings on the BB 0.52 controller."""
+
+import json
+from pathlib import Path
+import re
+import select
+import subprocess
+import tempfile
+import time
+
+
+URL_KEY = "machineServerUrl"
+BB_VERSION = "0.52.0"
+PLUGIN = "browser-automation"
+ENV_KEY = "BB_CLAUDE_CODE_EXECUTABLE"
+BEGIN = "<!-- BEGIN bb-docker managed worker instructions -->"
+END = "<!-- END bb-docker managed worker instructions -->"
+MAX_OUTPUT = 4 * 1024 * 1024
+MAX_INSTRUCTIONS = 64 * 1024
+
+# Compose runs bb-server as node with its production data directory at ~/.bb.
+# Keep the owner document in the container. Return a fixed change indicator.
+AGENTS_SCRIPT = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+const [mode, begin, end, limitArg, dir] = process.argv.slice(1);
+const limit = Number(limitArg);
+const {O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK} = fs.constants;
+const decoder = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
+
+function read(fd) {
+  const buffer = Buffer.alloc(limit + 1);
+  let length = 0;
+  while (length < buffer.length) {
+    const count = fs.readSync(fd, buffer, length, buffer.length - length);
+    if (!count) return decoder.decode(buffer.subarray(0, length));
+    length += count;
+  }
+  throw Error("instructions exceed size limit");
+}
+
+function readAgents(file) {
+  let fd;
+  try {
+    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch (error) {
+    if (error.code === "ENOENT") return {text: "", stat: null};
+    throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd, {bigint: true});
+    if (!stat.isFile() || stat.nlink !== 1n || stat.uid !== BigInt(process.getuid())
+        || (stat.mode & 0o7000n)) throw Error("unsafe AGENTS.md");
+    return {text: read(fd), stat};
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+if (process.env.BB_DATA_DIR && process.env.BB_DATA_DIR !== dir)
+  throw Error("unexpected data directory");
+
+const dirfd = fs.openSync(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+const anchored = "/proc/self/fd/" + dirfd;
+const file = anchored + "/AGENTS.md";
+const current = readAgents(file);
+const block = begin + "\n" + read(0) + end + "\n";
+const lines = current.text.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+const markers = lines.flatMap((line, i) =>
+  line.includes(begin) || line.includes(end) ? [i] : []);
+let next;
+if (markers.length === 0) {
+  const separator = current.text && !current.text.endsWith("\n") ? "\n" : "";
+  next = current.text + separator + block;
+} else {
+  const [first, last] = markers;
+  if (markers.length !== 2 || lines[first].replace(/\r?\n$/, "") !== begin
+      || lines[last].replace(/\r?\n$/, "") !== end) {
+    throw Error("malformed AGENTS.md markers");
+  }
+  next = lines.slice(0, first).join("") + block + lines.slice(last + 1).join("");
+}
+if (Buffer.byteLength(next) > limit) throw Error("AGENTS.md exceeds size limit");
+const changed = next !== current.text;
+if (changed && mode === "apply") {
+  const scratch = fs.mkdtempSync(anchored + "/.bb-docker-agents-");
+  const temp = path.join(scratch, "AGENTS.md");
+  try {
+    const permissions = current.stat ? Number(current.stat.mode & 0o777n) : 0o600;
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, next);
+      fs.fchmodSync(fd, permissions);
+      if (current.stat && fs.fstatSync(fd, {bigint: true}).gid !== current.stat.gid)
+        fs.fchownSync(fd, -1, Number(current.stat.gid));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const latest = readAgents(file);
+    if (latest.text !== current.text || ["ino", "dev", "ctimeNs"].some(
+        key => latest.stat?.[key] !== current.stat?.[key]))
+      throw Error("AGENTS.md changed during deployment");
+    fs.renameSync(temp, file);
+    fs.fsyncSync(dirfd);
+  } finally {
+    fs.rmSync(temp, {force: true});
+    fs.rmdirSync(scratch);
+  }
+}
+fs.closeSync(dirfd);
+process.stdout.write(changed ? "changed" : "current");
+"""
+
+
+def _exec(label, *args, data=None, timeout=60, user=None, capture=True):
+    """Bound captured output and keep CLI diagnostics and live values private."""
+    argv = ["docker", "exec"]
+    if data is not None:
+        argv.append("-i")
+    if user:
+        argv.extend(("-u", user))
+    argv.extend(("bb", *args))
+    deadline = time.monotonic() + timeout
+    try:
+        # Docker forwards stdin from a file, so a child that fails before
+        # reading cannot block a pipe write.
+        with tempfile.TemporaryFile() as source:
+            if data is not None:
+                source.write(data)
+                source.seek(0)
+            with subprocess.Popen(
+                argv, stdin=source if data is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                try:
+                    output = bytearray()
+                    if capture:
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not select.select([process.stdout], [], [], remaining)[0]:
+                                raise RuntimeError(f"{label} timed out")
+                            chunk = process.stdout.read1(65536)
+                            if not chunk:
+                                break
+                            output.extend(chunk)
+                            if len(output) > MAX_OUTPUT:
+                                raise RuntimeError(f"{label} output exceeds limit")
+                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                    if code:
+                        raise RuntimeError(f"{label} failed (exit {code})")
+                    return bytes(output)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{label} timed out") from None
+    except OSError:
+        raise RuntimeError(f"{label} could not run") from None
+
+
+def _read(label, *args):
+    try:
+        result = json.loads(_exec(label, "bb", *args, "--json"))
+    except (ValueError, RecursionError):
+        raise RuntimeError(f"{label} returned invalid JSON") from None
+    if not isinstance(result, dict):
+        raise RuntimeError(f"{label} returned an unexpected response")
+    return result
+
+
+def _row(result, field, key, name):
+    rows = result.get(field)
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get(key), str) for row in rows
+    ):
+        raise RuntimeError(f"Unexpected BB {field} response")
+    matches = [row for row in rows if row[key] == name]
+    if len(matches) > 1:
+        raise RuntimeError(f"Duplicate managed entry in BB {field}")
+    return matches[0] if matches else None
+
+
+def _plugin_action(source):
+    row = _row(_read("BB plugin list", "plugin", "list"), "plugins", "id", PLUGIN)
+    if row is None:
+        return "install"
+    if row.get("source") != source:
+        raise RuntimeError("Browser Automation has an unmanaged source")
+    if type(row.get("enabled")) is not bool:
+        raise RuntimeError("Unexpected Browser Automation enabled state")
+    if row["enabled"] and row.get("status") != "running":
+        raise RuntimeError("Browser Automation is enabled but not running. Check BB plugin status.")
+    return None if row["enabled"] else "enable"
+
+
+def _env_missing(note):
+    env = _row(_read("BB machine env list", "machine", "env", "list"),
+               "variables", "name", ENV_KEY)
+    if env is None:
+        return True
+    if env.get("secret") is not True or "value" not in env or env["value"] is not None:
+        raise RuntimeError("Unexpected BB machine environment masking")
+    if env.get("note") != note:
+        raise RuntimeError(f"Existing {ENV_KEY} is masked and has no matching bb-docker note")
+    return False
+
+
+def _inspect_agents(body, *, apply=False):
+    mode = "apply" if apply else "check"
+    output = _exec("Controller AGENTS.md " + mode, "node", "-e", AGENTS_SCRIPT,
+                   mode, BEGIN, END, str(MAX_INSTRUCTIONS), "/home/node/.bb",
+                   data=body, user="node")
+    if output not in (b"changed", b"current"):
+        raise RuntimeError("Unexpected controller AGENTS.md response")
+    return output == b"changed"
+
+
+def _desired(src):
+    try:
+        with (src / "config/controller.json").open("rb") as stream:
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            raise ValueError
+        config = json.loads(raw)
+        # Explicit keys and inputs keep this reconciler scoped to the controller.
+        url = config["generalSettings"][URL_KEY]
+        launcher = config["machineEnvironment"][ENV_KEY]
+        if (config != {
+            "generalSettings": {URL_KEY: url},
+            "plugins": {PLUGIN: "builtin:" + PLUGIN},
+            "machineEnvironment": {ENV_KEY: launcher},
+        } or not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", url)
+                or not re.fullmatch(r"/usr/local/bin/[A-Za-z0-9_-]+", launcher)):
+            raise ValueError
+        with (src / "config/worker-agents.md").open("rb") as stream:
+            body = stream.read(MAX_INSTRUCTIONS + 1)
+        content = body.decode("utf-8")
+        if (len(body) > MAX_INSTRUCTIONS or not content.strip()
+                or BEGIN in content or END in content):
+            raise ValueError
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        raise RuntimeError("Invalid controller release configuration or worker instructions") from None
+    return config, body if body.endswith(b"\n") else body + b"\n"
+
+
+def _changes(config, body):
+    settings = _read("BB settings show", "settings", "show").get("generalSettings")
+    if not isinstance(settings, dict) or URL_KEY not in settings:
+        raise RuntimeError("Unexpected BB generalSettings response")
+    url = config["generalSettings"][URL_KEY]
+    if settings[URL_KEY] is not None and not isinstance(settings[URL_KEY], str):
+        raise RuntimeError("Unexpected BB machineServerUrl type")
+
+    source = config["plugins"][PLUGIN]
+    plugin = _plugin_action(source)
+    value = config["machineEnvironment"][ENV_KEY]
+    note = "Managed by bb-docker. Expected value: " + value
+
+    changes = {}
+    if settings[URL_KEY] != url:
+        changes[URL_KEY] = ("settings", "general", URL_KEY, url)
+    if plugin:
+        changes[PLUGIN] = ("plugin", plugin, source, "--yes") if plugin == "install" else (
+            "plugin", "enable", PLUGIN)
+    if _env_missing(note):
+        changes[ENV_KEY] = ("machine", "env", "set", ENV_KEY, "--note", note)
+    if _inspect_agents(body):
+        changes["AGENTS.md"] = ()
+    return changes
+
+
+def converge(src, *, apply=False, status=False):
+    """Return whether owned state differs or was changed. Status asserts convergence."""
+    # bb and bb-server ship in the same globally installed bb-app package.
+    if _exec("Check BB package version", "bb", "--version").strip() != BB_VERSION.encode():
+        raise RuntimeError(f"Managed deployment requires BB {BB_VERSION}. Check the controller image.")
+    if status:
+        print("BB controller", BB_VERSION)
+    config, body = _desired(Path(src))
+    changes = _changes(config, body)
+    pending = ", ".join(changes)
+    print(f"BB masks {ENV_KEY}. Controller verification checks the managed row and its note.")
+    if status and changes:
+        raise RuntimeError(f"Controller drift: {pending}")
+    if not changes:
+        return False
+    if not apply:
+        print(f"Controller changes needed: {pending}")
+        return True
+
+    for name, args in changes.items():
+        if name == "AGENTS.md":
+            _inspect_agents(body, apply=True)
+        else:
+            data = None
+            if name == ENV_KEY:
+                # Plugin installation may take time. Recheck before upserting.
+                if not _env_missing(args[-1]):
+                    continue
+                data = config["machineEnvironment"][ENV_KEY].encode()
+            _exec("Apply controller " + name, "bb", *args, data=data,
+                  timeout=180 if name == PLUGIN else 60, capture=False)
+            if name == PLUGIN and args[1] == "install":
+                action = _plugin_action(config["plugins"][PLUGIN])
+                if action == "enable":
+                    _exec("Enable Browser Automation", "bb", "plugin", "enable", PLUGIN,
+                          capture=False)
+    remaining = _changes(config, body)
+    if remaining:
+        raise RuntimeError(f"Controller verification failed: {', '.join(remaining)}")
+    print(f"Controller changed: {pending}")
+    return True

@@ -1,0 +1,18 @@
+#!/bin/bash
+# Register image-owned skills in the mounted home without replacing user files.
+set -euo pipefail
+
+runuser -u box -- bash -s <<'LINK_SKILLS'
+set -euo pipefail
+for root in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+    mkdir -p "$root"
+    for skill in /usr/local/share/openspec/skills/*; do
+        link="$root/${skill##*/}"
+        if [[ ! -e $link && ! -L $link ]]; then
+            ln -sT "$skill" "$link"
+        fi
+    done
+done
+LINK_SKILLS
+
+exec /usr/local/sbin/bb-box-start.upstream "$@"

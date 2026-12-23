@@ -4,9 +4,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from vm import run
+from vm import run, suites
 
 
 class VMTests(unittest.TestCase):
@@ -20,6 +20,48 @@ class VMTests(unittest.TestCase):
         self.vm.directory.mkdir()
         self.config = self.vm.directory / "lima.yaml"
         self.config.write_text((run.HERE / "debian.yaml").read_text())
+
+    def test_ci_suite_selection(self):
+        repo = self.vm.directory
+        paths = ["docs/agents.md", "README.md", "worker/check.sh", "security/loader/policy",
+                 "vm/run.py", "config/worker-agents.md", "engine/docker-compose.yaml",
+                 "controller/package-lock.json", "scripts/host.py", "Dockerfile",
+                 ".github/workflows/e2e.yaml"]
+        before = Path.cwd()
+        self.addCleanup(os.chdir, before)
+        os.chdir(repo)
+        subprocess.run(["git", "init", "-q"], check=True)
+        for name in paths:
+            Path(name).parent.mkdir(parents=True, exist_ok=True)
+            Path(name).touch()
+        subprocess.run(["git", "add", "--", *paths], check=True)
+        base = subprocess.check_output(["git", "write-tree"], text=True).strip()
+        self.assertIn("e2e-full", suites.suites(""))
+        for name in paths:
+            with self.subTest(path=name):
+                Path(name).write_text("changed")
+                expected = ["e2e"] if name in paths[:2] else ["e2e", "e2e-full"]
+                self.assertEqual(suites.suites(base), expected)
+                Path(name).write_text("")
+        Path("worker/check.sh").unlink()
+        self.assertIn("e2e-full", suites.suites(base))
+
+    def test_native_browser_uses_worker_and_closes_on_failed_snapshot(self):
+        calls = []
+
+        def bb(*args):
+            calls.append(args)
+            if args[1] == "open":
+                return dict(id="session", hostId="worker", backend="local")
+            if args[1] == "run":
+                return dict(exitCode=0, text="wrong page")
+
+        with self.assertRaisesRegex(SystemExit, "synthetic page"):
+            run.check_browser(bb, "worker", "owner")
+        self.assertEqual(calls[0], ("browser-automation", "open", "--backend", "local", "--headless",
+                                    "--machine", "worker", "--thread", "owner"))
+        self.assertIn("data:text/html", calls[1][4])
+        self.assertEqual(calls[-1], ("browser-automation", "close", "session", "--thread", "owner"))
 
     @patch("vm.run.subprocess.run")
     def test_isolated_target(self, execute):
@@ -95,3 +137,34 @@ class VMTests(unittest.TestCase):
             run.e2e("a" * 40)
         self.assertEqual(lima.call_args.args[:2], ("delete", "--force"))
         self.assertTrue(lima.call_args.args[2].startswith("bb-e2e-"))
+
+    @patch("vm.run.full_lifecycle")
+    @patch("vm.run.migrate_legacy_worker")
+    @patch("vm.run.lifecycle")
+    @patch("vm.run.VM", autospec=True)
+    def test_suites_use_distinct_provisioning_and_lifecycles(self, vm_factory, fast, migrate, full):
+        guest = vm_factory.return_value
+        guest.directory = run.HOME / "unused"
+        revision = "a" * 40
+        run.e2e(revision)
+        run.e2e(revision, full=True)
+        first, second = vm_factory.call_args_list
+        self.assertRegex(first.args[0], r"^bb-e2e-[0-9a-f]{8}$")
+        self.assertRegex(second.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
+        self.assertEqual(guest.script.call_args_list, [call("provision", "fast"), call("provision", "full")])
+        guest.test.assert_called_once_with(revision)
+        fast.assert_called_once_with(guest, revision)
+        migrate.assert_called_once_with(guest, revision)
+        full.assert_called_once_with(guest, revision)
+        self.assertEqual(guest.stop.call_args_list, [call(destroy=True), call(destroy=True)])
+
+    @patch("vm.run.git", return_value=b"echo committed worker checks")
+    @patch.object(run.VM, "worker", return_value="b" * 64)
+    @patch.object(run.VM, "ssh")
+    def test_worker_check_streams_committed_script_as_box(self, ssh, worker, git):
+        revision = "a" * 40
+        self.vm.worker_check(revision)
+        worker.assert_called_once_with()
+        git.assert_called_once_with("show", revision + ":worker/check.sh")
+        ssh.assert_called_once_with("docker exec -i -u box " + "b" * 64 + " bash -s",
+                                    b"echo committed worker checks")

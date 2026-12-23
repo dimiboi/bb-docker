@@ -89,7 +89,7 @@ Expect VFS and rootless mode. The engine's own health check uses a local Unix so
 
 Buildx records activity under the Docker configuration directory even when the daemon is remote. The [wrapper](../engine/docker) gives it temporary writable state in read-only sandboxes. Docker's streaming commands can also attempt a direct connection from Claude's isolated network. The wrapper opens a per-command loopback listener and tunnels encrypted traffic through Claude's HTTP CONNECT proxy. The server certificate includes both `bb-engine` and `127.0.0.1` for this reason.
 
-Install the wrapper only if the real CLI is `/usr/bin/docker`. Run the command from the manual project directory or the deployment root’s `current/` directory. The command refuses to overwrite another wrapper. Install the [Claude launcher](agents.md#bb-cli-and-child-threads) for Claude integration. Open a new session afterward.
+Managed workers already include both launchers. Skip this installation and continue with the test below. For legacy workers, install the wrapper only if the real CLI is `/usr/bin/docker`. Run the command from the manual project directory or the deployment root’s `current/` directory. The command refuses to overwrite another wrapper. Install the [Claude launcher](agents.md#bb-cli-and-child-threads) for Claude integration. Open a new session afterward.
 
 ```sh
 docker exec -i -u root "$worker" sh -ec '

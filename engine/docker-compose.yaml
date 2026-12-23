@@ -38,7 +38,6 @@ services:
     pull_policy: never
     build:
       context: ./engine
-      network: host
     depends_on:
       policy: {condition: service_healthy}
     init: true

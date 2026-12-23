@@ -25,7 +25,6 @@ services:
   setup:
     build:
       context: .
-      network: host
     <<: *base
     container_name: bb-setup
     command: ["start-bb"]
@@ -75,7 +74,6 @@ services:
     image: bb-local/security:v1
     build:
       context: ./security/loader
-      network: host
     container_name: bb-security
     restart: unless-stopped
     network_mode: none

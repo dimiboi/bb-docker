@@ -6,7 +6,7 @@
 
 On the operator computer, use Git, OpenSSH, Python 3.9 or newer and `just`. Copy [`.deploy.env.example`](../.deploy.env.example) to the ignored `.deploy.env` and keep it private. Set `DEPLOY_HOST` to an SSH alias or `user@hostname`. Set `DEPLOY_ROOT` to a canonical absolute host path without spaces or symlinks. The file uses plain `KEY=value` lines without shell expansion. Exported values take precedence. Configure SSH host verification and noninteractive authentication in advance.
 
-The host needs Python 3.9 or newer, access to the local Docker socket and the [Linux Compose prerequisites](installation.md#1-check-the-host). Git and `just` are needed only on the operator computer for SSH deployments. Prepare a persistent deployment root owned by the SSH user with mode 0700. Allow at least 2 GiB free there plus room for Docker builds and data. For a fresh install, prepare an empty `data/` writable by container UID 1000. Leave the engine disabled until the worker is ready.
+The host needs Python 3.9 or newer, Bash, curl, tar, gzip, sha256sum, access to the local Docker socket and the [Linux Compose prerequisites](installation.md#1-check-the-host). Git and `just` are needed only on the operator computer for SSH deployments. Prepare a persistent deployment root owned by the SSH user with mode 0700. Allow at least 2 GiB free there plus room for Docker builds and data. For a fresh install, prepare an empty `data/` writable by container UID 1000. Leave the engine disabled until the worker is ready.
 
 Store host overrides in mode-0600 files under `config/` in that root. [`bb.env`](../config/bb.env.example) is optional and accepts the worker label, app URL and resource settings. [`engine.env`](../config/engine.env.example) enables the [optional development engine](development-engine.md#enable-the-engine-with-ssh-deployment). Deployment supplies the absolute data and server TLS mount paths, the Docker socket group and the bridge subnet.
 
@@ -23,28 +23,55 @@ Once the host is prepared, make changes in your local checkout. Test and commit 
 | --- | --- |
 | `just test` | Runs offline checks. The test suite also needs Python 3.11 or newer, Git, Bash and Docker Compose. |
 | `just lint` | Runs ShellCheck locally. |
-| `just plan` | Checks the host and previews which services the clean, committed `HEAD` would apply. Uses temporary staging without building images, restarting services or changing release pointers. |
+| `just plan` | Previews the services and managed worker changes for the clean, committed `HEAD`. Uses temporary staging without building images, restarting services or changing release pointers. |
 | `just deploy` | Sends the clean, committed `HEAD` and applies affected services. |
-| `just status` | Shows current and previous revisions, checks running image IDs against the current release and tests service health. |
+| `just status` | Checks current and previous revisions, running images, managed settings, worker identity, sandbox configuration and service health. |
 | `just rollback` | Reapplies the previous successful release using retained images. |
-| `just openspec` | Installs the pinned [OpenSpec CLI and global skills](agents.md#openspec) in the worker from the clean, committed `HEAD`. Leaves services and release pointers alone. |
+| `just recover` | Restores the currently verified release after a failed deployment. |
+| `just migrate-worker` | Applies the release, backs up a compatible legacy home, verifies its volume and rebuilds the worker. |
 
-Plan and deploy send a Git archive of the commit. Keep credentials, private configuration, TLS keys and runtime state out of commits. An idle check blocks service changes when threads are active or queued, including hidden threads. Keep new work paused throughout the maintenance window and check status afterward.
+Plan, deploy and migrate-worker send a Git archive of the commit. Keep credentials, private configuration, TLS keys and runtime state out of commits. An idle check blocks service changes when threads are active or queued, including hidden threads. Deployment interruption can leave services partially updated while release pointers remain unchanged. For interrupted home moves follow [migration recovery](#worker-home-migration). For ordinary upgrades inspect `just status`, then use `just recover` to restore the current verified release. On a first install with no verified release, inspect the failure and retry the same commit once the cause is resolved. A successful setup can be resumed when the private `releases/setup.json` matches the commit and the completed setup container’s image. Preserve the setup container and data directory on failure. Keep new work paused throughout the maintenance window and check status afterward.
 
-Deployment manages the Compose services. The worker keeps its installed tools and preferences. Apply [agent configuration changes](agents.md) separately, including changes to the wrappers. An update to the worker or engine security policies, including firewall rules, needs a planned migration.
+## Worker management
+
+A fresh deployment manages the worker by default. Set `BB_MANAGE_WORKER=0` in the host’s private `config/bb.env` before first deploy to run controller-only. Existing installations keep their current worker unmanaged until you set `BB_MANAGE_WORKER=1`. Once a managed release succeeds, deployment refuses to abandon the worker.
+
+- [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, enables the built-in Browser Automation plugin and seeds the Claude launcher. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
+- BB masks the launcher value. Deployment verifies the managed row and note. A changed value with an unchanged note is invisible to status. An unmarked existing row blocks adoption. Review it privately and explicitly set the intended non-secret value and note through BB before retrying.
+- The deployer checks BB 0.52.0 and requires Browser Automation to be running. The controller maintains a marked [instructions block](../config/worker-agents.md) in `/home/node/.bb/AGENTS.md`. Personal text outside the block stays intact.
+- [BB Box settings](../config/box.json) select the image and sandbox. A conflicting configuration revision stops the deploy. Run `just plan` again. The other BB settings use read, compare and write, so avoid concurrent edits.
+
+If adopting a reviewed launcher row, use the following command on the host. This replaces its value. Update the declaration first if the intended path differs.
+
+```sh
+printf '%s' /usr/local/bin/claude-bb | docker exec -i bb bb machine env set BB_CLAUDE_CODE_EXECUTABLE \
+  --note 'Managed by bb-docker. Expected value: /usr/local/bin/claude-bb'
+```
+
+## Worker home migration
+
+**Check the plugin first.** Run `docker exec bb bb plugin source bb-box`. BB 0.52.0 cannot switch an installed Git plugin from `fef0235f` to [the required revision](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2) in place. Keep that installation unmanaged until there is a supported state-preserving upgrade. Uninstalling the plugin loses its settings, secrets and records.
+
+For a compatible installation, pause new work, make a [full backup](#what-to-back-up), enable worker management and run `just plan`. If the home is still in the container, ordinary deployment stops. Run `just migrate-worker` from the same clean commit. This command applies the release, including controller settings. Allow space for both an archive and the restored home.
+
+Migration stops the worker through BB Box, archives the original home under private `migrations/<box-id>/` and restores it to `bbbox-<box-id>-home`. It compares contents, ownership, permissions and links before writing a private receipt. It renames legacy OpenSpec launcher symlinks in the copy to `openspec.bbbox-legacy`. BB Box then rebuilds the worker and the deployer checks its image, mounted volume and original machine identity. Run `just status` and the [tool checks](agents.md#check-the-tools).
+
+**After interruption**, preserve the worker, volume, release images and private migration files. Retry `just migrate-worker` at the same commit. With a verified receipt it checks the stopped source and copy again, or verifies the replacement’s lineage and resumes startup. A partial copy without a receipt, changed source or mismatched identity requires manual review. Only if the original worker is still authoritative, independently preserve and verify any partial volume before freeing its name and moving old artifacts to private recovery storage. Never discard an active replacement’s home to retry the copy.
 
 ## Adopt an existing installation
 
 1. Make a consistent [backup](#what-to-back-up) and inspect the running Compose projects. Keep the existing `bb` and, if enabled, `bb-engine` project names, the `bb_default` bridge, worker and engine volume.
 2. Select the private deployment root so that its `data/` is the exact path already bound to `/home/node`. For an existing engine, its `engine/server/` must likewise be the live TLS mount and `engine/issuer/` must contain the existing CA key. If those paths or root ownership requirements cannot be met, schedule a separate migration before adoption.
 3. Match the live app URL and resource limits in the host env files. For an existing engine, create `config/engine.env` and carry over its effective extra blocked IPv4 ranges. Include an explicit `EXTRA_BLOCKED_CIDRS=` if there are none. Preserve required sign-in and the existing worker identity. If auto-detection is ambiguous, set `BB_BOX_ID` in `config/bb.env` to the intended worker’s Docker label.
-4. With the existing stack healthy, run `just plan`. Resolve differences in mounts, profiles, firewall rules or settings before deploying. The first managed deployment can rebuild and recreate services so they use the release tree. Keep the original deployment copy until you have verified the adopted installation. The existing installation becomes the starting state, with no previous managed release on first adoption.
+4. With the existing stack healthy, run `just plan`. Resolve differences in mounts, profiles, firewall rules or settings before deploying. The first SSH deployment can rebuild and recreate services so they use the release tree. Keep the original deployment copy until you have verified the adopted installation. The existing installation becomes the starting state, with no previous release on first adoption. Review [worker management](#worker-management) and [migration](#worker-home-migration) before opting in.
 
 ## Update and roll back
 
-Successful verification advances `current` to `releases/<commit>` and records the prior successful revision in `previous` when the revision changes. Keep the release directories, metadata and retained images available. Avoid pruning these images while you rely on rollback. Health checks cover the policy loaders, required sign-in and controller reachability, including from the existing worker. With the engine enabled, checks also exercise the worker’s `dev-engine` context.
+The deployer replaces the verified manifest, then the `current` link, then the `previous` link. Each replacement is atomic on its own. The manifest selected by `current` records the authoritative rollback target. If an interruption leaves the `previous` link out of sync, `just status` reports drift and exits unsuccessfully. `just plan` reports the mismatch without writing. Run `just recover` to verify the selected release and synchronize the link. Older manifests without a predecessor field still use the link for rollback. Keep the release directories, metadata and retained images available. Avoid pruning these images while you rely on rollback. Health checks cover the policy loaders, required sign-in and controller reachability, including from the existing worker. With the engine enabled, checks also exercise the worker’s `dev-engine` context.
 
-Rollback uses the current host settings and persistent state. It cannot rewind database changes, settings, worker disks, TLS or application volumes. Check data compatibility before rolling back software. Policy changes and changes to engine topology across releases require an explicit migration. A failure during apply or verification leaves the release pointers unchanged even if services have already changed. Check live state privately and recover it before retrying. Use `just rollback` only when the previous successful release is the intended target.
+If the controller is stopped, recovery restores its verified image and required loader before checking sign-in and queued work. A stopped managed worker must still have its own mounted home and matching BB machine enrollment. Recovery starts it through BB Box. Unknown ownership, a missing home or an incomplete migration requires investigation.
+
+Rollback uses current host overrides and reconciles the target release’s managed settings. It cannot rewind database changes, worker homes, TLS or application volumes. Rollback across the first managed worker release is blocked. Use `just recover` to reapply that release after a later failure. Undoing adoption requires a separate restore from backup. Check data compatibility before rolling back software. AppArmor, engine policy and engine topology changes require an explicit migration. A failure during apply or verification leaves the release pointers unchanged even if services have already changed. Check live state privately and recover it before retrying. Use `just rollback` only when the previous successful release is the intended target.
 
 ## Host maintenance
 
@@ -57,7 +84,7 @@ Size the worker for the commands that run together. An editor, a compiler and tw
 | Component | Memory limit | CPU limit | Where to change it |
 | --- | ---: | ---: | --- |
 | Controller and setup, each | 1280 MiB | 1.5 | [BB_MEMORY](../config/bb.env.example) |
-| Persistent worker | 2 GiB | 2 | [BB Box preset](box.example.json) |
+| Persistent worker | 2 GiB | 2 | [BB Box preset](../config/box.json) |
 | Each policy loader | 64 MiB | Host default | Its Compose project |
 | Development engine and all test containers | 1 GiB | 1.5 | [Engine Compose](../engine/docker-compose.yaml) |
 
@@ -65,7 +92,7 @@ These example limits cap consumption. Actual idle use varies. The worker preset 
 
 Set `BB_MEMORY` in the host’s `config/bb.env` for SSH deployments or in `.env` for manual Compose. Leave `BB_MEMORY_SWAP` unset to keep the combined memory and swap limit equal to `BB_MEMORY`, which disables swap for the controller and setup. Explicit overrides take precedence over the defaults.
 
-Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 5500 MiB reserve. Adjust that reserve to leave room for the host and other services. The concurrency plugin separately limits active turns. Start with one active turn and measure memory pressure during a representative build before increasing concurrency.
+Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 5500 MiB reserve. Set `BB_WORKER_RESERVE_MIB` in `config/bb.env` to leave room for the host and other services. The concurrency plugin separately limits active turns. Start with one active turn and measure memory pressure during a representative build before increasing concurrency.
 
 ## Check the layers in order
 
@@ -109,19 +136,23 @@ Server and worker images have different build paths. A working build with host n
 
 A worker created from an existing image or snapshot can keep running after an image refresh fails. Inspect `docker exec bb bb box images list` and the specific build failure before rebuilding. Plugin installation exhausted the previous 768 MiB controller limit. If this happens again, schedule installation during a quiet period and review the [controller memory budget](#capacity-planning).
 
-For a manual fallback, check out the [pinned fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8) separately on the Docker host. Review `setup/docker/build.sh` before running it. It may prune old build cache when disk space is low. From that checkout, `bash setup/docker/build.sh linux` builds the Linux target and leaves the BB app download to enrollment. If using `--bb-url` to include the app during the build, the URL must be reachable by both the script and the build container. Host loopback normally points at a different machine inside the build. Verify the resulting tag and run Doctor.
+For managed workers, [the build script](../worker/build.sh) verifies the fork archive and builds the [worker image](../worker/Dockerfile). Deployment saves a private `releases/worker-<input-digest>.id` after the build so a retry uses the same image. This file alone does not mark the release successful. Keep the corresponding `bb-deploy/worker` tags and images for recovery. A missing or retagged image blocks deployment until you recover the recorded image. The upstream ARM64 baseline uses live APT repositories, so two builds from the same source can differ. The provider CLIs in the home update independently. [Check their versions](agents.md#check-the-tools) after rebuilding.
+
+For a legacy installation still using the [older fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8), check out that revision separately on the Docker host. Review `setup/docker/build.sh` before running it. It may prune old build cache when disk space is low. From that checkout, `bash setup/docker/build.sh linux` builds the Linux target and leaves the BB app download to enrollment. If using `--bb-url` to include the app during the build, the URL must be reachable by both the script and the build container. Host loopback normally points at a different machine inside the build. Verify the resulting tag and run Doctor.
 
 ## What to back up
 
 | State | Where it lives | Recovery implications |
 | --- | --- | --- |
 | BB account, settings, threads, plugins and Harness state | `data/` mounted at `/home/node` | Use a consistent snapshot or stop writes before copying. Harness uses SQLite with associated WAL files. |
-| Repositories, tools and provider sessions | Worker writable layer and BB Box snapshots | Recreating a machine can discard its disk. Push or back up important work separately. Snapshots can contain active credentials. |
-| Application images and named volumes | `bb-engine_data` on the host | Independent of the worker snapshot. Back up application data consistently. VFS can use considerable disk. |
+| Repositories, tools and provider sessions | Managed volume `bbbox-<box-id>-home` mounted at `/home/box`, or a legacy writable layer | Back up the entire home, including hidden files and machine credentials. Preserve private migration archives and receipts separately. |
+| Application images and named volumes | `bb-engine_data` on the host | Independent of the worker home. Back up application data consistently. VFS can use considerable disk. |
 | Development TLS identity | `engine/issuer/`, `engine/server/` and the worker's `~/.docker` | Protect the CA offline. The issuer key must never be mounted into the engine. |
 | Deployment settings | Host `config/` for SSH deployments, or `.env` and optional `engine/.env` for manual Compose | Keep private copies of the settings and any local Compose or policy edits. |
 
-The box name and the BB machine display name can diverge after a rename. Check `bb box machines` before using a name in snapshot commands. To preview a snapshot's impact without taking it, run `docker exec bb bb box snapshot take dev-box --machine --check`. Remove `--check` only when ready for a pause. A restore replaces the worker disk. Preserve newer changes first and make sure no active thread depends on the worker.
+**Managed workers cannot use BB Box snapshots.** Follow the pinned [home volume backup and restore procedure](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/docs/guide/home-volume.md#back-up-and-restore-a-home-volume). Run BB commands through `docker exec bb bb` and Docker commands on the host. Confirm the mounted volume and its labels, stop the box, archive it read-only and test extraction into an empty scratch volume. Compare contents, modes and numeric owners before relying on the backup. Keep the archive private. For restore, preserve any newer data first, restore into the empty, correctly labelled volume while the box is stopped, then start it and verify enrollment, files and engine access.
+
+**Legacy writable-layer workers only.** The box name and the BB machine display name can diverge after a rename. Check `bb box machines` before using a name in snapshot commands. To preview a snapshot's impact without taking it, run `docker exec bb bb box snapshot take dev-box --machine --check`. Remove `--check` only when ready for a pause. A restore replaces the worker disk. Preserve newer changes first and make sure no active thread depends on the worker.
 
 ## Start order and upgrades
 
@@ -129,8 +160,8 @@ Docker restart policies can start a container before its required AppArmor profi
 
 After a host update, check securityfs, AppArmor support, loader health, applied profiles, network membership and a real sandbox command. No host startup script is installed. A kernel or Docker update can change which sandbox operations are permitted.
 
-- **BB server.** Update the Dockerfile pin and shared Compose image tag together. Build `setup`, preserve the previous image and matching data backup, and schedule an idle period for controller replacement. This does not upgrade the existing worker.
-- **BB Box and agents.** Check compatibility before updating a fork or replacing a plugin source. A new image affects newly created boxes. Preserve the current disk before migration. On a replacement machine, reinstall the agent settings, wrappers and client context, then verify every provider.
+- **BB server.** Update the Dockerfile pin, `controller/package.json`, the shared Compose image tag and the version check in `scripts/controller.py` together. Regenerate the lockfile with `npm --prefix controller install --package-lock-only --ignore-scripts` and review dependency and integrity changes. Build `setup`, preserve the previous image and matching data backup, and schedule an idle period for controller replacement. This does not upgrade the existing worker.
+- **BB Box and agents.** Check compatibility before updating a fork or replacing a plugin source. Managed deployment rebuilds the worker when the image ID or effective seccomp policy changes. Back up the home first. Check each provider and the client context after the rebuild.
 - **Policies.** Version the profile names across the loader, consumers and recovery script. Recheck BB Box settings. Docker applies container security options at creation. Use a disk-preserving migration for the worker. Regenerate engine policies after reviewing the inputs.
 - **Network.** Inspect every `bb_default` endpoint before removing the network. The worker is managed outside Compose. Coordinate its lifecycle with BB Box and preserve the engine volume. Restore the parent network first, confirm its subnet and firewall, then bring back the worker and engine. Never use `down -v` for an ordinary restart.
 - **TLS.** Client certificates last 365 days and the server certificate 730 days. Check `openssl x509 -in engine/server/server.pem -noout -dates`. For ordinary client renewal, switch away from the old context while idle, remove only that context, then repeat client provisioning. Reissuing a certificate does not revoke the previous one. For a lost key, rotate the CA and both endpoints, recreate the daemon with its data volume retained, and verify the replacement client.

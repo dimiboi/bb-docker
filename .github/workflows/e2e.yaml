@@ -14,17 +14,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deployment:
-    name: Debian 12 / amd64
+  changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+          fetch-depth: 0
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 vm/suites.py >> "$GITHUB_OUTPUT"
+
+  deployment:
+    needs: changes
+    name: Debian 12 / amd64 / ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.suite == 'e2e-full' && 75 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.changes.outputs.suites) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          just-version: '1.46.0'
+          persist-credentials: false
       - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
         with:
           version: v2.3.1
@@ -35,4 +51,4 @@ jobs:
           test -w /dev/kvm
           limactl validate vm/debian.yaml
       - name: Test installation, upgrade, rollback and cold boot
-        run: just e2e
+        run: python3 -m vm.run "${{ matrix.suite }}"

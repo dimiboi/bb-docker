@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "backends": [
+    {
+      "id": "docker",
+      "type": "docker",
+      "enabled": true,
+      "fields": {
+        "privileged": false,
+        "boxes": 1,
+        "home-volume": true,
+        "network": "bb_default",
+        "desktop-image": "",
+        "wayland-desktop-image": "",
+        "reserve-memory-mib": 5500,
+        "sandbox-apparmor-profile": "bb-box-nested-v1",
+        "sandbox-seccomp-profile": "/etc/bb-box/browser-seccomp.json"
+      }
+    }
+  ],
+  "kinds": {
+    "linux": {
+      "default": "small",
+      "presets": {
+        "small": {
+          "cores": 2,
+          "memoryMiB": 2048
+        }
+      }
+    }
+  },
+  "general": {}
+}

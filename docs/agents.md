@@ -4,22 +4,48 @@
 
 The worker is a persistent Ubuntu machine. BB runs its provider integrations there. A provider can be installed on the server while its executable or login is missing on the worker.
 
-Use `worker` from the [installation guide](installation.md#6-create-the-persistent-machine). Commands prefixed with `docker exec` run from the host. A terminal opened in the worker runs as `box`. The examples assume `/home/box` and the reference Linux image. Verify paths on another image.
+Use `worker` from the [installation guide](installation.md#identify-the-worker). Commands prefixed with `docker exec` run from the host. A terminal opened in the worker runs as `box`. The examples assume `/home/box` and the reference Linux image. Verify paths on another image.
 
 ## Check the tools
+
+On managed deployments, `just status` reports the controller, BB Box revision, worker image ID and provider CLI versions. A missing command or unrecognized version appears as `unavailable`. Check the executable and sign-in on the worker before relying on that provider.
 
 ```sh
 docker exec -u box "$worker" sh -ec '
   export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
-  for tool in bb codex claude pi openspec gh git node bwrap socat; do
+  for tool in bb codex claude pi gh git node bwrap socat; do
     command -v "$tool" || echo "Missing $tool"
   done
 '
 ```
 
-Install missing tools in the worker or a custom worker image. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/fef0235f6df74d3e02692e782f7dd0ceefee56d8/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Node 24, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
+For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/35585411761f25219d5031abb72f880705bbaea2/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Node 24, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
 
 Sign in interactively as `box` using each provider you intend to use. Examples include `codex login --device-auth` when enabled for the account, `claude` followed by `/login`, and `pi` followed by `/login`. For GitHub use `gh auth login` and choose the narrowest account permissions that support the job. Keep secrets out of images, Compose, prompts and shell history.
+
+## OpenSpec and Chrome
+
+The managed image provides OpenSpec 2.3.0 at `/usr/local/bin/openspec`. The build generates ten skills under `/usr/local/share/openspec/skills`. Startup links missing entries into `~/.agents/skills` and `~/.claude/skills` as `box`. Existing personal files take precedence. Check for stale copies after migrating. From the deployed `current/` directory, run `docker exec -i -u box "$worker" bash -s < worker/check.sh` to check the actual binaries, skills, policies and sandboxed browser.
+
+### Browser Automation on the NAS
+
+The managed controller enables Browser Automation and publishes the [routing instructions](../config/worker-agents.md). For trusted pages, use the stock local headless backend on the enrolled `dev-box` worker. No desktop is required. From a thread on the NAS controller, open a session, use its returned ID and close it when finished.
+
+```sh
+bb browser-automation open --backend local --headless --machine dev-box --json
+bb browser-automation run <session-id> --script 'const p = await browser.getPage("main"); await p.goto("data:text/html,<h1>Browser ready</h1>"); await p.snapshot()' --json
+bb browser-automation close <session-id> --json
+```
+
+Replace the ID placeholders before running the commands. Outside a thread, pass the same `--thread <thread-id>` to each command. The plugin starts local Chrome with `--no-sandbox`. Never add the flag yourself. Use a verified sandboxed browser for untrusted pages. The [standalone Chromium check](security.md#worker) verifies a different launch path.
+
+**NAS firewall prerequisites.** Check the actual worker subnet with `docker network inspect bb_default`. The worker needs the internal controller route to `bb.local:38886`, DNS to its configured resolver (UDP and TCP 53), and outbound HTTPS (TCP 443) for the first runtime install. That install needs the npm registry and signature verification services, GitHub releases and their asset redirects (including `registry.npmjs.org`, `github.com` and `release-assets.githubusercontent.com`). Allow the destinations and ports needed by the intended sites. BuildKit can use a different bridge. On UGOS, check forwarded traffic from the relevant Docker subnets and the order of rules before a final drop. A successful request from the NAS host alone does not test that path. Keep the controller published on loopback and leave inbound browser debugging and Docker ports closed. These prerequisites concern the outer worker and builder, separate from the development engine’s egress policy.
+
+### Optional Mac desktop
+
+1. [Pair BB Desktop](installation.md#4-connect-a-client) with the NAS controller and select that server. Check `bb machine list --json` on that server for a connected Mac. Client pairing alone does not establish a machine enrollment.
+2. If the Mac is missing, use **Settings → Machines → Add machine → Manual machine setup** on the NAS server. Choose a route reachable from the Mac, such as BB Connect when available. Run the generated private enrollment command on the Mac and keep its token out of logs. The default direct machine URL `http://bb.local:38886` is Docker-only. If the enrollment offers only that address, arrange a reachable private route before proceeding. Any change to the shared direct URL belongs in [controller configuration](../config/controller.json) and must preserve worker connectivity.
+3. Keep BB Desktop open and the Mac awake. Use the connected Mac’s machine ID with `bb browser instances --host <mac-id> --json`. For a listed window, run `bb browser-automation open --backend desktop --machine <mac-id> --desktop <instance-id> --json`. This opens a new tab in the desktop profile and may use signed-in cookies. Confirm the profile and sandbox before use. If there is no matching instance, desktop control is unavailable. Do not switch an explicitly requested session to a different host or mode.
 
 ## Codex
 
@@ -29,7 +55,7 @@ Review [requirements.toml](../security/codex-policy/requirements.toml). It denie
 
 The experimental Codex credential broker stayed disabled. It masked synthetic environment tokens in controlled tests, but automatic file masking failed and BB's per-turn workspace policy overrode the profile that added the authorization header. A forced shell snapshot failure and a live BB test each exposed a synthetic token.
 
-On a new worker, install the managed file as root. The command refuses to overwrite an existing policy. Merge existing requirements manually.
+SSH deployment bakes the policy into the worker. **Legacy workers only** can install the file as root. The command refuses to overwrite an existing policy. Merge existing requirements manually.
 
 ```sh
 docker exec -i -u root "$worker" sh -ec '
@@ -47,7 +73,7 @@ The example [reuses the worker's procfs](security.md#worker). Its shell read res
 
 In Auto tests, network filtering stayed active. Web search, documentation fetches, package registry queries and authenticated GitHub API calls worked with the GitHub token masked. Auto evaluated requests for additional destinations per command. Results can change with the command, provider version and policy.
 
-Merge the example into existing settings to preserve other preferences. For a fresh installation these commands stop at existing files.
+The managed worker combines both files under `/etc/claude-code`. **Legacy workers only** can merge the example into existing settings to preserve other preferences. For a fresh installation these commands stop at existing files.
 
 ```sh
 docker exec -i -u box "$worker" sh -ec '
@@ -68,7 +94,9 @@ BB provides a session relay on the worker's loopback interface. Claude's separat
 
 When a loopback relay URL, session token and inline settings are present, the [launcher](../security/bb-cli/claude-bb) allows that session's relay port through the filtering proxy. Its `bb` shell function enables Node proxy support and clears loopback proxy exclusions for that call only. Live tests confirmed CLI access and child-thread creation with sandboxing still enabled. The relay grants session capabilities including delegation.
 
-It expects Python 3, Node with environment proxy support, Claude at `~/.local/bin/claude` and BB's inline settings format. Check these before installing. The example sets a server-wide machine environment override. With multiple workers, install the launcher on each relevant worker first or scope the override to a project.
+It expects Python 3, Node with environment proxy support, Claude at `~/.local/bin/claude` and BB's inline settings format. Check these before installing. The managed configuration sets this server-wide machine environment override. BB masks machine environment values in CLI output, but does not make them secret from the worker process. With multiple workers, install the launcher on each relevant worker first or scope the override to a project.
+
+The managed image already contains this launcher. The commands below apply only to legacy workers.
 
 ```sh
 docker exec -u box "$worker" test -x /home/box/.local/bin/claude
@@ -80,12 +108,6 @@ printf '%s\n' /usr/local/bin/claude-bb | docker exec -i bb bb machine env set BB
 ```
 
 If the [development wrapper](development-engine.md) exists at `/usr/local/bin/docker`, the launcher also permits the engine endpoint and Docker Hub token service.
-
-## OpenSpec
-
-`just openspec` installs the pinned [OpenSpec](https://github.com/Fission-AI/OpenSpec) CLI in the worker as `box` and writes its global skills to `~/.agents/skills`, which Codex and Pi read, and `~/.claude/skills` for Claude Code. It uses the SSH target from `.deploy.env`, sends the committed [installer](../scripts/openspec.sh) and changes nothing else. The installer selects ten workflows, including new, continue and verify, and disables telemetry because sandboxed commands cannot reach it.
-
-Run it again after replacing the worker or changing the pinned version. Skills appear in sessions started afterwards. To check, run `openspec --version` in a fresh thread and ask the agent to list its OpenSpec skills.
 
 ## Pi and cloud models
 
@@ -126,4 +148,4 @@ After setup or upgrades, select the self-hosted server and start fresh Codex and
 
 Use synthetic credentials in an isolated test worker to check masking. Never print real login files, environment dumps or request headers.
 
-The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. It skips fresh procfs, provider policies, token masking and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.
+The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. On ARM64, the standalone sandboxed Chromium worker check passed. Use an attached sandboxed browser for untrusted pages. The fast VM suite skips fresh procfs, provider policies, token masking and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.

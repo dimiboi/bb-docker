@@ -4,6 +4,32 @@ set -euo pipefail
 cd /srv/bb
 worker=$(docker ps -q --no-trunc --filter label=bbbox.box)
 [[ $worker =~ ^[0-9a-f]{64}$ ]]
+case ${1:-check} in
+    seed)
+        echo test >data/test-marker
+        docker exec -u box "$worker" sh -ec '
+            umask 077
+            mkdir -p "$HOME/vm-checkout"
+            echo synthetic >"$HOME/vm-checkout/test-marker"
+        '
+        docker exec -u box "$worker" docker --context dev-engine run --rm \
+            -v test-state:/state busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d sh -ec 'echo test >/state/test-marker'
+        exit
+        ;;
+    persist)
+        test "$(cat data/test-marker)" = test
+        docker exec -u box "$worker" sh -ec '
+            file="$HOME/vm-checkout/test-marker"
+            test "$(cat "$file")" = synthetic
+            test "$(stat -c "%u:%g:%a" "$file")" = "$(id -u):$(id -g):600"
+        '
+        test "$(docker exec -u box "$worker" docker --context dev-engine run --rm \
+            -v test-state:/state busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d cat /state/test-marker)" = test
+        exit
+        ;;
+    check) ;;
+    *) exit 2 ;;
+esac
 connected=false
 for _ in {1..60}; do
     if docker exec bb bb machine list --json | python3 -c '
@@ -49,7 +75,7 @@ curl -fsS --max-time 5 "http://$1:38886/health" >/dev/null
 export COMPOSE_PROJECT_NAME=bbcheck
 trap 'docker compose down --rmi local; cd /; rm -rf "$work"' EXIT
 cat > Dockerfile <<'EOF'
-FROM busybox:1.37.0-musl
+FROM busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
 RUN mkdir /www && echo ready >/www/index.html
 CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
 EOF
@@ -63,7 +89,7 @@ services:
       timeout: 3s
       retries: 10
   probe:
-    image: busybox:1.37.0-musl
+    image: busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
 EOF
 docker compose up -d --build --wait app
 test "$(docker compose run --rm -T --no-deps probe wget -qO- http://app:8080 </dev/null)" = ready

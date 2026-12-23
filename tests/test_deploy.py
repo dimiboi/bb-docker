@@ -46,6 +46,8 @@ def fake_command(executable, args):
     state_file = work / "docker.json"
     state = json.loads(state_file.read_text())
     containers, tags = state["containers"], state["tags"]
+    if args[0] == "exec" and args[1] in containers:
+        assert containers[args[1]]["State"]["Running"]
     if args[:2] == ["compose", "version"]:
         return
     if args[0] == "compose":
@@ -64,10 +66,16 @@ def fake_command(executable, args):
             if options == ["--format", "json"]:
                 model = {s: {"image": tag} for s, tag in TAGS.items()}
                 for service in ("bb", "setup"):
-                    model[service]["volumes"] = [{"target": "/home/node", "source": data}]
+                    model[service]["volumes"] = [{"target": "/home/node", "source": data, "type": "bind"}]
                 model["setup"]["build"] = {"context": str(Path.cwd())}
-                model["bb-security"]["pids_limit"] = 16
-                model["bb"]["environment"] = environment
+                model["bb-security"].update(
+                    pids_limit=16, network_mode="none", read_only=True, cap_drop=["ALL"],
+                    cap_add=["MAC_ADMIN"], security_opt=["no-new-privileges:true"],
+                    volumes=[dict(target="/aa/.load", source="/sys/kernel/security/apparmor/.load",
+                                  type="bind")])
+                model["bb"].update(environment=environment, cap_drop=["ALL"],
+                                   security_opt=["no-new-privileges:true"],
+                                   ports=[dict(target=38886, published="38886", host_ip="127.0.0.1")])
                 print(json.dumps({"services": model}))
             else:
                 assert options == ["-q"], args
@@ -87,17 +95,29 @@ def fake_command(executable, args):
                 state["network"] = "fixture-network"
             containers[SERVICES[service]] = {
                 "Id": str(len(state["actions"])), "Image": tags[TAGS[service]],
-                "HostConfig": {"PidsLimit": state.get("applied_pids", 16)},
+                "HostConfig": {"PidsLimit": state.get("applied_pids", 16), "NetworkMode": "bb_default",
+                               "MaskedPaths": ["/proc/kcore"], "ReadonlyPaths": ["/proc/sys"],
+                               "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges=true"],
+                               "PortBindings": {"38886/tcp": [dict(HostIp="127.0.0.1", HostPort="38886")]}},
                 "Config": {"Labels": {"com.docker.compose.project": "bb",
                                       "com.docker.compose.service": service},
                            "Env": [f"{k}={v}" for k, v in environment.items()]},
                 "State": {"Status": "exited" if service == "setup" else "running",
                           "Running": service != "setup", "ExitCode": 0},
-                "Mounts": [{"Destination": "/home/node", "Source": data}],
+                "Mounts": [{"Destination": "/home/node", "Source": data, "Type": "bind", "RW": True}],
                 "NetworkSettings": {"Networks": {"bb_default": {}}},
                 "policy": policy.read_text(), "seccomp": seccomp.read_text(),
                 "recovery": state.get("bad_mount") or Path("security/recover.sh").read_text(),
             }
+            if service == "bb-security":
+                loader = containers[service]
+                loader["HostConfig"].update(NetworkMode="none", ReadonlyRootfs=True,
+                                            CapAdd=["CAP_MAC_ADMIN"], PortBindings={})
+                loader["NetworkSettings"]["Networks"] = {"none": {}}
+                loader["Mounts"] = [dict(Destination="/aa/.load", Type="bind", RW=True,
+                                         Source="/sys/kernel/security/apparmor/.load")]
+    elif args[:2] == ["image", "inspect"]:
+        print(tags[args[-1]])
     elif args[:2] == ["image", "tag"]:
         _, _, image, tag = args
         assert image in tags.values() or any(c.get("Image") == image for c in containers.values())
@@ -128,8 +148,6 @@ def fake_command(executable, args):
         assert containers["bb-security"]["State"]["Running"]
     elif args[:3] == ["exec", "bb", "curl"]:
         assert containers["bb"]["State"]["Running"]
-    elif args == ["exec", "-i", "-u", "box", WORKER, "bash", "-s"]:
-        state["installed"] = sys.stdin.read()
     elif args[:5] == ["exec", "-u", "box", WORKER, "curl"]:
         assert containers[WORKER]["State"]["Running"]
     else:
@@ -151,7 +169,7 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("deploy.py", "host.py", "openspec.sh"):
+        for name in ("deploy.py", "host.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         for name in ("git", "ssh", "docker"):
             stub = self.work / name
@@ -243,16 +261,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result["network"], before["network"])
         self.assertEqual((self.host / "data/bootstrap").read_text(), "existing state")
 
-    def test_openspec_streams_committed_installer_to_worker_only(self):
-        self.revision(FIRST)
-        self.run_action("openspec", "No BB Box worker")
-        self.add_worker()
-        before = self.state()
-        self.run_action("openspec")
-        after = self.state()
-        self.assertEqual(after.pop("installed"), (REPO / "scripts/openspec.sh").read_text())
-        self.assertEqual(after, before)
-
     def test_failed_apply_keeps_successful_pointers_and_allows_retry(self):
         for sha in (FIRST, SECOND):
             self.revision(sha)
@@ -273,6 +281,12 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("Health checks passed", status)
         result["fail_up"] = None
         self.set_state(result)
+        self.run_action("recover")
+        self.assertEqual(self.pointer("current"), SECOND)
+        self.assertEqual(self.pointer("previous"), FIRST)
+        self.assertEqual(self.state()["containers"]["bb-security"]["Image"],
+                         state["containers"]["bb-security"]["Image"])
+        self.run_action("status")
         self.run_action("deploy")
         self.assertEqual(self.pointer("current"), THIRD)
         self.assertEqual(self.pointer("previous"), SECOND)
@@ -306,6 +320,7 @@ class DeploymentTests(unittest.TestCase):
         state["containers"]["bb-security"]["HostConfig"]["PidsLimit"] = 32
         state["applied_pids"] = 32
         self.set_state(state)
+        self.run_action("status", error="Service drift: bb-security")
         self.run_action("rollback", error="bb-security pids_limit differs after apply")
         self.assertEqual(self.pointer("current"), SECOND)
         state = self.state()
@@ -315,6 +330,100 @@ class DeploymentTests(unittest.TestCase):
         loader = self.state()["containers"]["bb-security"]
         self.assertEqual(loader["HostConfig"]["PidsLimit"], 16)
         self.assertEqual(loader["Image"], state["containers"]["bb-security"]["Image"])
+
+    def test_stopped_replacement_is_restored_before_cli_checks(self):
+        for rev in FIRST, SECOND:
+            self.revision(rev)
+            self.run_action("deploy")
+        for action, expected in (("recover", SECOND), ("rollback", FIRST)):
+            state = self.state()
+            state["containers"]["bb"]["State"].update(Running=False, Status="created")
+            self.set_state(state)
+            self.run_action("deploy", error="bb stopped")
+            self.run_action(action)
+            self.assertEqual(self.pointer("current"), expected)
+            self.run_action("status")
+
+    def test_loader_extra_mount_and_capability(self):
+        self.revision(FIRST)
+        self.run_action("deploy")
+        baseline = self.state()
+        for field in ("cap_add", "mount destinations"):
+            state = self.state()
+            loader = state["containers"]["bb-security"]
+            if field == "cap_add":
+                loader["HostConfig"]["CapAdd"].append("CAP_SYS_ADMIN")
+            else:
+                loader["Mounts"].append(dict(Destination="/host", Type="bind", Source="/", RW=True))
+            self.set_state(state)
+            self.run_action("status", error="Service drift: bb-security")
+            plan = self.run_action("plan")
+            self.assertIn("Apply: bb-security", plan)
+            self.assertIn("bb-security drift: " + field, plan)
+            self.assertEqual(self.state(), state)
+            self.set_state(baseline)
+
+    def test_controller_drift_repaired_including_missing_worker_id(self):
+        self.revision(FIRST)
+        self.run_action("deploy")
+        self.add_worker()
+        self.run_action("deploy")
+        for field in ("PortBindings", "CapDrop", "SecurityOpt", "BB_BOX_ID"):
+            with self.subTest(field=field):
+                state = self.state()
+                item = state["containers"]["bb"]
+                if field == "BB_BOX_ID":
+                    item["Config"]["Env"].remove("BB_BOX_ID=fixture")
+                elif field == "PortBindings":
+                    item["HostConfig"][field]["38886/tcp"][0]["HostIp"] = "0.0.0.0"
+                else:
+                    item["HostConfig"][field] = []
+                self.set_state(state)
+                self.run_action("status", error="Service drift: bb")
+                self.assertIn("Apply: bb", self.run_action("plan"))
+                self.assertEqual(state, self.state())
+                self.run_action("deploy")
+                self.assertNotEqual(item["Id"], self.state()["containers"]["bb"]["Id"])
+        self.run_action("status")
+
+    def test_resume_successful_setup_only_for_same_release(self):
+        self.revision(FIRST)
+        self.set_state(dict(self.state(), fail_up="bb"))
+        self.run_action("deploy", error="failed (1)")
+        setup = self.state()["containers"]["bb-setup"]
+        self.set_state(dict(self.state(), fail_up=None))
+        self.revision(SECOND)
+        self.run_action("deploy", error="Setup does not match")
+        self.revision(FIRST)
+        self.assertIn("Resume after successful setup", self.run_action("plan"))
+        self.run_action("deploy")
+        self.assertEqual(self.state()["containers"]["bb-setup"], setup)
+        self.assertFalse((self.host / "releases/setup.json").exists())
+        self.run_action("status")
+
+    def test_interrupted_publication_uses_recorded_predecessor(self):
+        for sha in (FIRST, SECOND):
+            self.revision(sha)
+            self.run_action("deploy")
+        self.revision(THIRD)
+        path = self.work / "scripts/host.py"
+        driver = path.read_text()
+        path.write_text(driver.replace("link.replace(root / name)",
+                                       "link.replace(root / name)\n            raise SystemExit('interrupted')"))
+        self.run_action("deploy", error="interrupted")
+        path.write_text(driver)
+        self.assertEqual(self.pointer("current"), THIRD)
+        self.assertEqual(self.pointer("previous"), FIRST)
+        status = self.run_action("status", error="reconcile the previous link")
+        self.assertIn(f"previous {SECOND}", status)
+        self.assertIn("Release drift", self.run_action("plan"))
+        self.assertEqual(self.pointer("previous"), FIRST)
+        self.run_action("recover")
+        self.assertEqual(self.pointer("previous"), SECOND)
+        self.run_action("status")
+        self.run_action("rollback")
+        self.assertEqual(self.pointer("current"), SECOND)
+        self.assertEqual(self.pointer("previous"), THIRD)
 
     def test_refuses_active_second_page_and_private_archive(self):
         self.revision(FIRST)

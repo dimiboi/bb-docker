@@ -4,9 +4,9 @@ Use a Debian 12 VM to try a release before deploying it to your Docker host. Lim
 
 ## GitHub Actions
 
-[Deployment E2E](../.github/workflows/e2e.yaml) runs `just e2e` on pull requests and pushes to `main`. Once the workflow is on the default branch, open **Actions → Deployment E2E → Run workflow** to test a branch manually. The separate **Validate** workflow still runs the fast checks and image builds.
+[Deployment E2E](../.github/workflows/e2e.yaml) runs `just e2e` on every pull request and push to `main`. The [suite selector](../vm/suites.py) adds `just e2e-full` for worker, controller, engine, security, configuration, deployment, VM and workflow inputs. A documentation-only diff skips the full job. Manual dispatch and missing comparison bases run both suites. The separate **Validate** workflow still runs the fast checks and image builds.
 
-The job uses [Lima on an Ubuntu 24.04 runner](https://lima-vm.io/docs/examples/gha/) with QEMU and KVM. The VM gets two CPUs and 5 GiB of RAM. The test reduces BB Box’s memory reserve to 2048 MiB inside this guest so the 2 GiB worker fits. Production settings stay unchanged. The job has a 30-minute timeout and a newer run for the same event and ref cancels the previous one.
+The job uses [Lima on an Ubuntu 24.04 runner](https://lima-vm.io/docs/examples/gha/) with QEMU and KVM. The VM gets two CPUs and 5 GiB of RAM. The test reduces BB Box’s memory reserve to 2048 MiB inside this guest so the 2 GiB worker fits. Production settings stay unchanged. The fast job has a 30-minute timeout and the full job has 75 minutes. A newer run for the same event and ref cancels the previous one.
 
 No deployment secrets or self-hosted runner are needed. The workflow uses a read-only repository token for setup, disables Git credential persistence and sends only the checked-out release and test scripts to the guest. The cold boot restarts the guest. It leaves the runner and your deployment host alone.
 
@@ -14,18 +14,29 @@ No deployment secrets or self-hosted runner are needed. The workflow uses a read
 
 Install [Lima](https://lima-vm.io/), [just](https://just.systems/), Git, OpenSSH and Python 3.11 or newer. On an Apple Silicon Mac with Homebrew, `brew install lima just` supplies the first two. Linux hosts also need QEMU and access to KVM. The tested Lima version is 2.3.1. Allow four CPUs, 8 GiB of RAM and space for a 60 GiB sparse disk. Downloads from Debian, Docker, GitHub and npm require internet access. Docker Desktop is unnecessary for the VM.
 
-From the repository root, run `just e2e`. The test creates a uniquely named guest, prints the commit under test and deletes the guest on success or failure. It can take several minutes. Use the persistent guest below to inspect a failure.
+From the repository root, run `just e2e` for the fast suite. Run `just e2e-full` for the full worker image upgrade and recovery suite. The test creates a uniquely named guest, prints the commit under test and deletes the guest on success or failure. It can take several minutes. Use the persistent guest below to inspect a failure.
 
-**Which code runs?** The local test driver and guest setup scripts come from your checkout. The deployment uses the same Git archive and remote Python program as `just deploy`, taken from the commit at `HEAD` when the test starts. Local edits to the deployment files do not enter that archive. Commit them first. The upgrade and intentional failure use two temporary commits in a throwaway local clone. They leave your branch untouched.
+**Which code runs?** The local test driver and guest setup scripts come from your checkout. The deployment uses the same Git archive and remote Python program as `just deploy`, taken from the commit at `HEAD` when the test starts. Local edits to the deployment files do not enter that archive. Commit them first. The upgrade, failure and migration fixtures use temporary commits in a throwaway local clone. They leave your branch untouched.
 
 ## What the test proves
 
-- The guest installs Docker Engine 29.6.2, Compose 5.1.3 and Buildx 0.33.0. Buildx is pinned because a newer release rejected the Compose builds that request host networking.
+- The guest installs Docker Engine 29.6.2, Compose 5.1.3 and Buildx 0.33.0. All image builds use Docker’s default build network.
 - A fresh plan and deployment start BB and the AppArmor loader. BB requires sign-in. An empty client home receives HTTP 401.
-- The [pinned BB Box plugin](installation.md) creates a persistent worker using the example configuration with a smaller test image. The worker connects directly to `http://bb.local:38886` on the guest’s Docker network. Its AppArmor profile is enforced, seccomp is active and the guest Docker socket is absent. A Bubblewrap command can read a control file while a synthetic credential directory is hidden.
+- The [pinned BB Box plugin](installation.md) creates a worker. The worker connects directly to `http://bb.local:38886` on the guest’s Docker network. Its AppArmor profile is enforced, seccomp is active and the guest Docker socket is absent. A standalone Bubblewrap command can read a control file while a synthetic credential directory is hidden.
 - The guest generates a private CA and client certificate. The worker reaches the rootless [development engine](development-engine.md) with its Docker context. A request without a client certificate fails. Compose builds and serves a BusyBox HTTP app. A second container reads the expected page over Compose DNS. The app cannot reach the controller address that the worker can reach.
-- Repeating the deployment preserves running container IDs. A change to the recovery script triggers controller replacement. A deliberate image build failure leaves the successful release selected. Explicit rollback restores the original release.
+- Each suite schedules a BB thread seven days in the future, checks that queued work blocks the upgrade without changing containers or the current release, then deletes the test thread and retries the upgrade. No model request is needed.
+- Repeating the deployment preserves running container IDs. A deliberate image build failure leaves the successful release selected. Explicit rollback restores the original release.
 - The VM shuts down and boots again. The test checks the same containers return, the worker reconnects, and markers in the controller home and a development volume survive. It repeats the worker and application probes.
+
+### Fast suite
+
+`just e2e` starts with unmanaged worker settings. A reduced Debian image uses BB Box’s startup scripts and a writable-layer home. The suite changes the controller recovery script to trigger replacement, stops the controller and exercises recovery, rollback and cold boot. It then opts into management and checks that ordinary deploy refuses the legacy home. A test release interrupts migration after the verified copy and again after the replacement connects. Ordinary deploy cannot bypass the pending migration. Retrying migration must preserve the receipt, machine identity, files and engine access. A repeat deployment must leave all containers in place. The suite then stops the migrated machine and verifies that `recover` restarts it with the same identity and data. This exercises the compatible plugin revision throughout. It cannot prove a transition from the older Git pin.
+
+### Full suite
+
+`just e2e-full` starts with managed deployment on an empty host. It builds the Ubuntu [worker image](../worker/Dockerfile), enrolls the machine and checks that a second deploy leaves containers untouched. A changed image must replace the worker and keep the same box, machine and home. The suite injects controller drift and a failed worker build, checks `recover` and `rollback` independently, and cold-boots the restored release.
+
+[Worker checks](../worker/check.sh) inspect the provider CLIs, launcher, Docker plugins, OpenSpec and skills, installed policies and sandbox behavior. They check that Codex sandbox commands and Claude Code’s Bash tool can read a control file while access to a synthetic credential is denied. Claude Code receives a deterministic tool request from a loopback server. Both CLIs use a temporary home without provider credentials. The checks also run JavaScript in standalone headless Chrome and check its renderer sandbox. The Browser Automation plugin’s own launcher can pass `--no-sandbox`. The full VM also opens a native headless Browser Automation session on the worker, checks the snapshot of a synthetic data URL, then closes the session. It does not require a desktop or visit an external page.
 
 ## Inspect a persistent guest
 
@@ -38,7 +49,7 @@ From the repository root, run `just e2e`. The test creates a uniquely named gues
 | `just vm-down` | Stop the guest and retain its disk. |
 | `just vm-destroy` | Permanently delete `bb-test` and its data. |
 
-For a short feedback loop, run `just vm-up` once and repeat `just vm-test` after each commit. Reserve `just e2e` for clean installation, upgrade, failure, rollback and cold boot. Use `just test` for offline checks.
+For a short feedback loop, run `just vm-up` once and repeat `just vm-test` after each commit. Reserve `just e2e-full` for worker image replacement, failure recovery, rollback and cold boot. `just e2e` covers deployment decisions and basic lifecycle checks without the full worker image rebuild suite. Use `just test` for offline checks.
 
 ## Isolation and limits
 
@@ -46,4 +57,4 @@ VM commands ignore `.deploy.env`, `DEPLOY_HOST`, `DEPLOY_ROOT` and the usual Lim
 
 The guest has outbound networking and may reach other machines on your network. Run only trusted commits and plugins. The controller controls Docker **inside the guest**. Its test memory limit is 2 GiB to allow plugin installation. A forced interruption can leave a disposable VM behind. Inspect `LIMA_HOME="$HOME/.bb-docker-lima" limactl list` and confirm the exact instance before removing it.
 
-The test worker uses Debian, the controller’s BB version and the fork’s startup scripts. It skips the full Ubuntu developer image and agent toolchains. The test covers a sandbox primitive with synthetic files. It does not verify provider policies, model inference, BB Connect or upgrades of your host OS.
+The persistent guest uses the fast worker fixture. Neither suite verifies authenticated provider turns, model inference, BB Connect or upgrades of your host OS.
