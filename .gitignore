@@ -14,6 +14,7 @@
 !/justfile
 !/scripts/deploy.py
 !/scripts/host.py
+!/scripts/openspec.sh
 !/tests/test_client.py
 !/tests/test_config.py
 !/tests/test_deploy.py

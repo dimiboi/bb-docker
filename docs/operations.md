@@ -27,6 +27,7 @@ Once the host is prepared, make changes in your local checkout. Test and commit 
 | `just deploy` | Sends the clean, committed `HEAD` and applies affected services. |
 | `just status` | Shows current and previous revisions, checks running image IDs against the current release and tests service health. |
 | `just rollback` | Reapplies the previous successful release using retained images. |
+| `just openspec` | Installs the pinned [OpenSpec CLI and global skills](agents.md#openspec) in the worker from the clean, committed `HEAD`. Leaves services and release pointers alone. |
 
 Plan and deploy send a Git archive of the commit. Keep credentials, private configuration, TLS keys and runtime state out of commits. An idle check blocks service changes when threads are active or queued, including hidden threads. Keep new work paused throughout the maintenance window and check status afterward.
 

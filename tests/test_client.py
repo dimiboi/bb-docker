@@ -88,8 +88,8 @@ class ClientTests(unittest.TestCase):
             ast.parse((ROOT / file).read_text(), filename=file)
         for file in ("entrypoint.sh", "security/recover.sh", "security/loader/entrypoint.sh",
                      "engine/engine/start", "engine/engine/runc", "engine/loader/entrypoint.sh",
-                     "engine/certs.sh"):
-            subprocess.run(["bash" if file == "engine/certs.sh" else "sh", "-n", file],
+                     "engine/certs.sh", "scripts/openspec.sh"):
+            subprocess.run(["bash" if file in ("engine/certs.sh", "scripts/openspec.sh") else "sh", "-n", file],
                            cwd=ROOT, check=True)
         for file in ("docs/box.example.json", "security/seccomp.json",
                      "security/claude-policy/candidate.json", "security/claude-policy/managed-settings.json"):

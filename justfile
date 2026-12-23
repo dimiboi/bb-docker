@@ -7,7 +7,7 @@ test:
 
 # Check shell scripts with ShellCheck.
 lint:
-    shellcheck -S warning vm/*.sh entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
+    shellcheck -S warning vm/*.sh scripts/openspec.sh entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
 
 # Preview the committed revision on the configured host.
 plan:
@@ -24,6 +24,10 @@ status:
 # Reapply the previous release. Persistent data is not reverted.
 rollback:
     python3 scripts/deploy.py rollback
+
+# Install the pinned OpenSpec CLI and global skills in the worker.
+openspec:
+    python3 scripts/deploy.py openspec
 
 # Start or resume the private Debian test guest.
 vm-up:

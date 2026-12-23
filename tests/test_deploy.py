@@ -28,7 +28,7 @@ def fake_command(executable, args):
         if args[0] == "rev-parse":
             print((work / "revision").read_text())
         elif args[0] == "show":
-            sys.stdout.write((work / "scripts/host.py").read_text())
+            sys.stdout.write((work / args[1].split(":", 1)[1]).read_text())
         elif args[0] == "archive":
             sys.stdout.buffer.write((work / "release.tar").read_bytes())
         else:
@@ -128,6 +128,8 @@ def fake_command(executable, args):
         assert containers["bb-security"]["State"]["Running"]
     elif args[:3] == ["exec", "bb", "curl"]:
         assert containers["bb"]["State"]["Running"]
+    elif args == ["exec", "-i", "-u", "box", WORKER, "bash", "-s"]:
+        state["installed"] = sys.stdin.read()
     elif args[:5] == ["exec", "-u", "box", WORKER, "curl"]:
         assert containers[WORKER]["State"]["Running"]
     else:
@@ -149,7 +151,7 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("deploy.py", "host.py"):
+        for name in ("deploy.py", "host.py", "openspec.sh"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         for name in ("git", "ssh", "docker"):
             stub = self.work / name
@@ -240,6 +242,16 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(result["containers"]["bb"]["Image"], before["containers"]["bb"]["Image"])
         self.assertEqual(result["network"], before["network"])
         self.assertEqual((self.host / "data/bootstrap").read_text(), "existing state")
+
+    def test_openspec_streams_committed_installer_to_worker_only(self):
+        self.revision(FIRST)
+        self.run_action("openspec", "No BB Box worker")
+        self.add_worker()
+        before = self.state()
+        self.run_action("openspec")
+        after = self.state()
+        self.assertEqual(after.pop("installed"), (REPO / "scripts/openspec.sh").read_text())
+        self.assertEqual(after, before)
 
     def test_failed_apply_keeps_successful_pointers_and_allows_retry(self):
         for sha in (FIRST, SECOND):

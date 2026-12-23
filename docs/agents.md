@@ -11,7 +11,7 @@ Use `worker` from the [installation guide](installation.md#6-create-the-persiste
 ```sh
 docker exec -u box "$worker" sh -ec '
   export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
-  for tool in bb codex claude pi gh git node bwrap socat; do
+  for tool in bb codex claude pi openspec gh git node bwrap socat; do
     command -v "$tool" || echo "Missing $tool"
   done
 '
@@ -74,6 +74,12 @@ printf '%s\n' /usr/local/bin/claude-bb | docker exec -i bb bb machine env set BB
 ```
 
 Open a new Claude session. Check `bb status` inside an actual thread. The standalone worker shell does not receive the same session variables. If the [development wrapper](development-engine.md) exists at `/usr/local/bin/docker`, the launcher also permits the engine endpoint and Docker Hub token service.
+
+## OpenSpec
+
+`just openspec` installs the pinned [OpenSpec](https://github.com/Fission-AI/OpenSpec) CLI in the worker as `box` and writes its global skills to `~/.agents/skills`, which Codex and Pi read, and `~/.claude/skills` for Claude Code. It uses the SSH target from `.deploy.env`, sends the committed [installer](../scripts/openspec.sh) and changes nothing else. The installer selects ten workflows, including new, continue and verify, and disables telemetry because sandboxed commands cannot reach it.
+
+Run it again after replacing the worker or changing the pinned version. Skills appear in sessions started afterwards. To check, run `openspec --version` in a fresh thread and ask the agent to list its OpenSpec skills.
 
 ## Pi and cloud models
 

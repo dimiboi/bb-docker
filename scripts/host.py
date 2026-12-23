@@ -542,10 +542,19 @@ def deploy(root, action, sha, tmp):
     print("Verified", sha)
 
 
+def install_openspec(root):
+    environment(root)
+    worker, _ = worker_id()
+    require(worker, "No BB Box worker")
+    # Stdin is the committed installer. Its npm and OpenSpec output carries no secrets.
+    result = subprocess.run(["docker", "exec", "-i", "-u", "box", worker, "bash", "-s"], timeout=600)
+    require(not result.returncode, f"OpenSpec install failed ({result.returncode})")
+
+
 def main(action, path, sha):
     os.umask(0o077)
     root = Path(path)
-    require(action in ("plan", "deploy", "rollback", "status") and re.fullmatch(SHA, sha),
+    require(action in ("plan", "deploy", "rollback", "status", "openspec") and re.fullmatch(SHA, sha),
             "Invalid action or revision")
     require(root.is_absolute() and root != Path("/") and root.resolve(strict=True) == root
             and root.is_dir() and root.stat().st_uid == os.geteuid()
@@ -556,6 +565,8 @@ def main(action, path, sha):
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if action == "openspec":
+            return install_openspec(root)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             deploy(root, action, sha, Path(tmp))
     finally:
