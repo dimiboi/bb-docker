@@ -19,7 +19,13 @@ docker exec -u box "$worker" sh -ec '
 '
 ```
 
-For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/35585411761f25219d5031abb72f880705bbaea2/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Node 24, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
+For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/35585411761f25219d5031abb72f880705bbaea2/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
+
+### Node runtimes and fnm
+
+The worker keeps BB's host daemon and CLI on the image's bundled Node 24.21.0 at `/usr/local/bin/node`. `/usr/local/bin/fnm` is an image-owned wrapper that exports `FNM_DIR=/opt/fnm` and runs the pinned fnm 1.39.0 binary. The root-owned, read-only `/opt/fnm` installation contains pinned Node.js v26.15.1 with the default alias. Agents resolve Node 26 through the managed `$HOME/.local/bin/{node,npm,npx}` symlinks first on the agent PATH; `/etc/profile.d/fnm.sh` also helps login shells. This does not change the Node 24 runtime used by the BB daemon or CLI.
+
+Node 26 uses an image-owned npmrc that keeps the global prefix at `/home/box/.npm-global`, so existing `pi` and OpenSpec installations remain visible. Agents cannot install or change Node versions in `/opt/fnm`; rebuild the image for runtime upgrades. An unmanaged user copy under `/home/box/.local/share/fnm` or a user-owned file in `/home/box/.local/bin` is preserved and reported by the worker check without overwriting it. No runtime installation or network access is needed at container start.
 
 Sign in interactively as `box` using each provider you intend to use. Examples include `codex login --device-auth` when enabled for the account, `claude` followed by `/login`, and `pi` followed by `/login`. For GitHub use `gh auth login` and choose the narrowest account permissions that support the job. Keep secrets out of images, Compose, prompts and shell history.
 

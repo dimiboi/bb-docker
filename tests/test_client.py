@@ -25,8 +25,11 @@ class ClientTests(unittest.TestCase):
             (root / "scripts").mkdir()
             shutil.copy(ROOT / "scripts/deploy.py", root / "scripts")
             shutil.copy(ROOT / ".gitignore", root)
-            program = "print('host script')\n"
-            (root / "scripts/host.py").write_text(program)
+            archive = "ARCHIVE = True\n"
+            (root / "scripts/archive.py").write_text(archive)
+            host_program = "print('host script')\n"
+            program = archive + "\n" + host_program
+            (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")
             ssh = root / "ssh"
             ssh.write_text('#!/bin/sh\nfor arg do :; done\nprintf "%s" "$arg" > command\ncat > input\n')
@@ -51,8 +54,25 @@ class ClientTests(unittest.TestCase):
                              ["python3", "-c", program, "plan", "/srv/bb", run("git", "rev-parse", "HEAD")])
             with tarfile.open(fileobj=io.BytesIO((root / "input").read_bytes())) as release:
                 self.assertNotIn(".deploy.env", release.getnames())
-                self.assertEqual(release.extractfile("scripts/host.py").read().decode(), program)
+                self.assertEqual(release.extractfile("scripts/host.py").read().decode(), host_program)
+            revision = run("git", "rev-parse", "HEAD")
             (root / "command").unlink()
+            (root / "input").unlink()
+            run(*client, "backup", "My Reason")
+            self.assertEqual(shlex.split((root / "command").read_text()),
+                             ["python3", "-c", program, "backup", "/srv/bb", revision, "my-reason"])
+            self.assertEqual((root / "input").read_bytes(), b"")
+            (root / "command").unlink()
+            (root / "input").unlink()
+            backup_id = "20261223T142500Z-manual"
+            run(*client, "restore", backup_id)
+            self.assertEqual(shlex.split((root / "command").read_text()),
+                             ["python3", "-c", program, "restore", "/srv/bb", revision, backup_id])
+            self.assertEqual((root / "input").read_bytes(), b"")
+            (root / "command").unlink()
+            run(*client, "restore", "../escape", success=False)
+            self.assertFalse((root / "command").exists())
+            (root / "command").unlink(missing_ok=True)
             (root / "README.md").write_text("uncommitted")
             run(*client, "deploy", success=False)
             run("git", "add", "-f", ".deploy.env", "README.md")
@@ -88,8 +108,9 @@ class ClientTests(unittest.TestCase):
             ast.parse((ROOT / file).read_text(), filename=file)
         for file in ("entrypoint.sh", "security/recover.sh", "security/loader/entrypoint.sh",
                      "engine/engine/start", "engine/engine/runc", "engine/loader/entrypoint.sh",
-                     "engine/certs.sh", "worker/build.sh"):
-            subprocess.run(["bash" if file in ("engine/certs.sh", "worker/build.sh") else "sh", "-n", file],
+                     "engine/certs.sh", "worker/build.sh", "worker/fnm-node.sh"):
+            subprocess.run(["bash" if file in ("engine/certs.sh", "worker/build.sh",
+                                               "worker/fnm-node.sh") else "sh", "-n", file],
                            cwd=ROOT, check=True)
         for file in ("docs/box.example.json", "security/seccomp.json",
                      "security/claude-policy/candidate.json", "security/claude-policy/managed-settings.json"):

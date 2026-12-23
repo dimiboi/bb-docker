@@ -8,6 +8,14 @@ import shlex
 import subprocess
 
 
+BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
+
+
+def backup_reason(value):
+    text = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:48].strip("-")
+    return text or "manual"
+
+
 def target(path):
     settings = {}
     if path.exists():
@@ -41,24 +49,37 @@ def release(revision):
     return git("archive", "--format=tar", revision)
 
 
-def payload(action, root, revision):
+def payload(action, root, revision, *extra):
     # Use the same commit for the remote program and the input tar stream.
-    program = git("show", revision + ":scripts/host.py").decode()
-    command = shlex.join(["python3", "-c", program, action, root, revision])
+    program = (git("show", revision + ":scripts/archive.py").decode()
+               + "\n" + git("show", revision + ":scripts/host.py").decode())
+    command = shlex.join(["python3", "-c", program, action, root, revision, *extra])
     return command, release(revision) if action in ("plan", "deploy", "migrate-worker") else b""
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover", "migrate-worker"))
-    action = parser.parse_args().action
+    parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover",
+                                           "migrate-worker", "backup", "restore"))
+    parser.add_argument("argument", nargs="?")
+    arguments = parser.parse_args()
+    action = arguments.action
+    extra = ()
+    if action == "restore":
+        if not arguments.argument or not BACKUP_ID.fullmatch(arguments.argument):
+            raise SystemExit("restore requires one exact backup ID")
+        extra = (arguments.argument,)
+    elif action == "backup":
+        extra = (backup_reason(arguments.argument or "manual"),)
+    elif arguments.argument is not None:
+        raise SystemExit(f"{action} does not take an argument")
     os.chdir(Path(__file__).resolve().parents[1])
     host, root = target(Path(".deploy.env"))
     if action in ("plan", "deploy", "migrate-worker") and git("status", "--porcelain", "--untracked-files=all"):
         raise SystemExit("Commit or set aside local changes first. Only committed files are deployed.")
 
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()
-    command, archive = payload(action, root, revision)
+    command, archive = payload(action, root, revision, *extra)
     print(f"{action} on {host} in {root} (client revision {revision[:12]})", flush=True)
     return subprocess.run(
         ["ssh", "-T", "-a", "-o", "BatchMode=yes", host, command], input=archive

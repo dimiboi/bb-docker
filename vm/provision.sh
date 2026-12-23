@@ -33,13 +33,14 @@ docker info --format '{{.ServerVersion}} {{.CgroupVersion}} {{.Driver}} {{json .
 docker compose version
 if ! test -f /srv/bb/config/bb.env; then
     umask 077
-    printf '%s\n' 'BB_APP_URL=http://bb.local:38886' 'BB_MEMORY=2g' > /srv/bb/config/bb.env
+    printf '%s\n' 'BB_APP_URL=http://bb.local:38886' 'BB_MEMORY=1536m' > /srv/bb/config/bb.env
 fi
 sed -i -E '/^[[:space:]]*BB_MANAGE_WORKER[[:space:]]*=/d' /srv/bb/config/bb.env
+sed -i -E 's/^[[:space:]]*BB_MEMORY[[:space:]]*=.*/BB_MEMORY=1536m/' /srv/bb/config/bb.env
 printf 'BB_MANAGE_WORKER=%s\n' "$manage_worker" >> /srv/bb/config/bb.env
 if [[ $manage_worker == 1 ]]; then
     sed -i -E '/^[[:space:]]*BB_WORKER_RESERVE_MIB[[:space:]]*=/d' /srv/bb/config/bb.env
-    printf '%s\n' 'BB_WORKER_RESERVE_MIB=2048' >> /srv/bb/config/bb.env
+    printf '%s\n' 'BB_WORKER_RESERVE_MIB=1024' >> /srv/bb/config/bb.env
 fi
 chown bbtest:bbtest /srv/bb/config/bb.env
 chmod 0600 /srv/bb/config/bb.env

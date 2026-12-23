@@ -52,7 +52,7 @@ class VM:
             self.lima("start", "-y", self.name)
         else:
             # Fit the smaller standard private-repository runner, including QEMU.
-            limits = ("--cpus=2", "--memory=5") if os.getenv("GITHUB_ACTIONS") == "true" else ()
+            limits = ("--cpus=2", "--memory=6") if os.getenv("GITHUB_ACTIONS") == "true" else ()
             self.lima("start", "-y", "--name=" + self.name, *limits, str(HERE / "debian.yaml"))
 
     def stop(self, destroy=False):
@@ -81,9 +81,9 @@ class VM:
         self.ssh(command + " -s -- " + shlex.join(args),
                  (HERE / (name + ".sh")).read_bytes())
 
-    def deploy(self, revision, action="deploy", **opts):
+    def deploy(self, revision, action="deploy", *extra, **opts):
         print(f"{action} {revision[:12]} on {self.name}", flush=True)
-        return self.ssh(*payload(action, ROOT, revision), **opts)
+        return self.ssh(*payload(action, ROOT, revision, *extra), **opts)
 
     def ids(self, *, booting=False):
         rows = self.ssh("docker ps --no-trunc --format '{{.Names}} {{.ID}}'", capture=True,
@@ -273,7 +273,7 @@ def migrate_legacy_worker(vm, revision):
     receipt_path = f"{ROOT}/migrations/{legacy.box}/receipt.json"
     vm.ssh("set -eu; cd /srv/bb; "
            "sed -i 's/^BB_MANAGE_WORKER=0$/BB_MANAGE_WORKER=1/' config/bb.env; "
-           "printf '%s\\n' BB_WORKER_RESERVE_MIB=2048 >> config/bb.env")
+           "printf '%s\\n' BB_WORKER_RESERVE_MIB=1024 >> config/bb.env")
     with fixture_checkout(revision) as fixture:
         fixture("worker/build.sh", """#!/bin/bash
 set -euo pipefail
@@ -349,6 +349,39 @@ def converge(src, tag, image_id, worker, box_id, machine_id, **kwargs):
     print("Legacy worker migration resumed through both interruptions", flush=True)
 
 
+def backup_restore(vm, revision):
+    before = managed_worker(vm)
+    result = vm.deploy(revision, "backup", "vm-check", capture=True)
+    match = re.search(rb"Backup ([0-9]{8}T[0-9]{6}Z-[A-Za-z0-9-]+)", result.stdout)
+    require(match is not None, "Manual backup did not print an ID")
+    backup_id = match.group(1).decode()
+    backups = vm.ssh("ls -1 /srv/bb/backups", capture=True).stdout.decode().splitlines()
+    require(backup_id in backups, "Manual backup directory is missing")
+    vm.script("check", "persist")
+    with fixture_checkout(revision) as fixture:
+        changed = fixture("security/recover.sh", "# VM backup and restore fixture")
+        vm.deploy(changed)
+        current_release(vm, changed)
+        vm.script("check", "persist")
+    result = vm.deploy(revision, "restore", backup_id, capture=True)
+    require(b"Restored " + backup_id.encode() in result.stdout,
+            "Restore did not confirm the backup ID")
+    current_release(vm, revision)
+    vm.deploy(revision)
+    vm.deploy(revision, "status")
+    restored = managed_worker(vm)
+    require((restored.box, restored.machine) == (before.box, before.machine),
+            "Full restore changed the worker machine identity")
+    vm.script("check", "persist")
+    backups = vm.ssh("ls -1 /srv/bb/backups", capture=True).stdout.decode().splitlines()
+    snapshots = [name for name in backups if "-pre-restore-" + backup_id in name]
+    require(len(snapshots) == 1, "Restore did not preserve one pre-restore snapshot")
+    quoted = shlex.quote("/srv/bb/backups/" + snapshots[0])
+    vm.ssh(f"test -f {quoted}/manifest.json && test -f {quoted}/SHA256SUMS "
+           f"&& test -f {quoted}/RESTORE.md")
+    print("Backup, restore and pre-restore preservation passed", flush=True)
+
+
 def full_lifecycle(vm, revision):
     vm.deploy(revision, "plan")
     require(not vm.ids(), "Fresh plan started containers")
@@ -364,6 +397,7 @@ def full_lifecycle(vm, revision):
     require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
+    backup_restore(vm, revision)
     vm.script("check", "seed")
 
     before = vm.ids()

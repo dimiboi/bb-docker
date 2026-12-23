@@ -11,9 +11,9 @@
         "network": "bb_default",
         "desktop-image": "",
         "wayland-desktop-image": "",
-        "reserve-memory-mib": 5500,
+        "reserve-memory-mib": 4608,
         "sandbox-apparmor-profile": "bb-box-nested-v1",
-        "sandbox-seccomp-profile": "/etc/bb-box/seccomp.json"
+        "sandbox-seccomp-profile": "/etc/bb-box/browser-seccomp.json"
       }
     }
   ],
@@ -23,7 +23,7 @@
       "presets": {
         "small": {
           "cores": 2,
-          "memoryMiB": 2048
+          "memoryMiB": 3072
         }
       }
     }

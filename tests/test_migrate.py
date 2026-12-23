@@ -4,8 +4,10 @@ import copy
 import io
 import json
 from pathlib import Path
+import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -14,6 +16,7 @@ from unittest.mock import patch
 from scripts import migrate
 
 
+ROOT = Path(__file__).resolve().parents[1]
 WORKER = "1" * 64
 REPLACEMENT = "4" * 64
 IMAGE = "sha256:" + "2" * 64
@@ -89,6 +92,7 @@ class MigrationTests(unittest.TestCase):
         self.readback = home_archive(restored=True)
         self.actions = []
         self.moves = None
+        self.real_run = subprocess.run
         invoke = patch("scripts.migrate.subprocess.run", side_effect=self.docker)
         invoke.start()
         self.addCleanup(invoke.stop)
@@ -404,6 +408,24 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, message):
                     self.prepare()
                 self.assertIsNone(self.volume)
+
+    def test_archive_fallback_loads_when_repository_package_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as isolated:
+            directory = Path(isolated)
+            shutil.copyfile(ROOT / "scripts/migrate.py", directory / "migrate.py")
+            shutil.copyfile(ROOT / "scripts/archive.py", directory / "archive.py")
+            code = (
+                "import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('migrate_fallback', sys.argv[1])\n"
+                "module = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(module)\n"
+                "print(module.HOME, module._archive.__name__)\n"
+            )
+            result = self.real_run(
+                [sys.executable, "-I", "-c", code, str(directory / "migrate.py")],
+                cwd=isolated, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "/home/box bb_docker_archive")
 
     def test_symlinked_migration_directory_is_refused(self):
         (self.root / "migrations").symlink_to(self.root, target_is_directory=True)

@@ -16,12 +16,14 @@
 !/justfile
 !/scripts/deploy.py
 !/scripts/host.py
+!/scripts/archive.py
 !/config/box.json
 !/config/controller.json
 !/config/worker-agents.md
 !/scripts/box.py
 !/scripts/controller.py
 !/scripts/migrate.py
+!/tests/test_backup.py
 !/tests/test_box.py
 !/tests/test_controller.py
 !/tests/test_image.py
@@ -31,6 +33,7 @@
 !/worker/check.sh
 !/worker/chrome-packages.txt
 !/worker/chrome.sh
+!/worker/fnm-node.sh
 !/worker/openspec-skills.sh
 !/worker/package-lock.json
 !/worker/package.json

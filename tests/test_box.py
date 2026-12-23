@@ -58,6 +58,12 @@ class Fixture:
         self.host_config = {"Privileged": False}
         self.extra_mounts = []
         self.apparmor = "bb-box-nested-v1"
+        preset = desired["kinds"]["linux"]["presets"]["small"]
+        self.cores = preset["cores"]
+        self.memory_gib = preset["memoryMiB"] // 1024
+        self.resize_restart = False
+        self.rebuild_resets_size = None
+        self.create_wrong_size = False
 
     def run(self, args, **kwargs):
         raw = self.dispatch(args, kwargs.get("input"))
@@ -146,7 +152,22 @@ class Fixture:
                    "--size", "small", "--name", NAME):
             self.actions.append("create")
             self.container, self.machine, self.image = NEW, MACHINE, IMAGE
+            preset = self.config["kinds"]["linux"]["presets"][
+                self.config["kinds"]["linux"]["default"]]
+            self.cores = preset["cores"]
+            self.memory_gib = preset["memoryMiB"] // 1024
+            if self.create_wrong_size:
+                self.memory_gib -= 1
             return self.record()
+        if cli[:4] == ("box", "machines", "resize", BOX_ID):
+            self.actions.append("resize")
+            assert "--restart" not in cli and "--force" not in cli
+            assert "--cores" in cli and "--memory-gib" in cli
+            self.cores = int(cli[cli.index("--cores") + 1])
+            self.memory_gib = int(cli[cli.index("--memory-gib") + 1])
+            if self.resize_restart:
+                return {"ok": True, "restartRequired": True}
+            return {"ok": True}
         if cli == ("box", "machines", "rebuild", BOX_ID):
             self.actions.append("rebuild")
             if self.fail_rebuild:
@@ -158,6 +179,8 @@ class Fixture:
             self.mounted = True
             self.options = self.replacement_options
             self.reconnect_after = 1
+            if self.rebuild_resets_size is not None:
+                self.memory_gib = self.rebuild_resets_size
             if self.change_machine:
                 self.machine = "host_replacement"
             return {"ok": True, "home": True, "box": {"id": BOX_ID, "name": NAME},
@@ -172,6 +195,7 @@ class Fixture:
     def record(self):
         return {"id": BOX_ID, "name": NAME, "kind": "linux", "provider": "Docker",
                 "state": "ready" if self.running else "stopped",
+                "sizeNow": {"cores": self.cores, "memoryGiB": self.memory_gib},
                 "enrol": {"hostId": self.machine, "state": "enrolled"}}
 
 
@@ -215,13 +239,13 @@ class BoxTest(unittest.TestCase):
         fake.plugin = "missing"
         fake.config = {"schema": 1, "revision": 0, "backends": [], "kinds": {}, "general": {}}
         fake.container = fake.machine = None
-        self.assertEqual(self.converge(apply=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(apply=True, reserve=4608), (NEW, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["install", "config", "reload", "create"])
-        self.assertEqual(fake.config["backends"][0]["fields"]["reserve-memory-mib"], 2048)
+        self.assertEqual(fake.config["backends"][0]["fields"]["reserve-memory-mib"], 4608)
         self.assertEqual(fake.config["backends"][0]["fields"]["linux-image"], TAG)
-        self.assertEqual(self.converge(apply=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(apply=True, reserve=4608), (NEW, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["install", "config", "reload", "create"])
-        self.assertEqual(self.converge(status=True, reserve=2048), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(status=True, reserve=4608), (NEW, BOX_ID, MACHINE))
 
     def test_plan_and_status_are_read_only(self):
         fake = self.fixture
@@ -333,7 +357,7 @@ class BoxTest(unittest.TestCase):
     def test_config_conflict_stops_before_rebuild(self):
         fake = self.fixture
         fake.config_race = True
-        self.assert_blocked("revision-guarded", apply=True, reserve=2048)
+        self.assert_blocked("revision-guarded", apply=True, reserve=4096)
         self.assertEqual(fake.actions, ["config"])
         self.assertEqual(fake.container, OLD)
 
@@ -358,7 +382,7 @@ class BoxTest(unittest.TestCase):
         fake = self.fixture
         fake.container = fake.machine = None
         fake.orphan = True
-        self.assert_blocked("record already uses", apply=True, reserve=2048)
+        self.assert_blocked("record already uses", apply=True, reserve=4608)
         self.assertEqual(fake.actions, [])
 
     def test_ordinary_rebuild_refuses_unmounted_home_even_with_volume(self):
@@ -399,6 +423,65 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.converge(recovering=True, apply=True), (NEW, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["start"])
 
+    def test_size_drift_plan_status_and_idempotent_resize(self):
+        fake = self.fixture
+        fake.image = IMAGE
+        fake.memory_gib = 2
+        self.assertEqual(self.converge(image_id=None), (OLD, BOX_ID, MACHINE))
+        self.assertIn("Would resize the BB Box worker to 2 cores, 3 GiB memory",
+                      self.output.getvalue())
+        self.assertEqual(fake.actions, [])
+        self.assert_blocked("Resize the BB Box worker", status=True, image_id=IMAGE)
+        self.assertEqual(fake.actions, [])
+        self.assertEqual(self.converge(apply=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual((fake.cores, fake.memory_gib), (2, 3))
+        self.assertEqual(self.converge(apply=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual(self.converge(status=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
+
+    def test_resize_refuses_required_restart_without_force_or_restart(self):
+        fake = self.fixture
+        fake.image = IMAGE
+        fake.memory_gib = 2
+        fake.resize_restart = True
+        self.assert_blocked("requires a restart", apply=True, image_id=IMAGE)
+        self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual((fake.container, fake.image), (OLD, IMAGE))
+        self.assertNotIn("--force", self.output.getvalue())
+
+    def test_resize_happens_before_rebuild_and_rebuild_verifies_size(self):
+        fake = self.fixture
+        fake.memory_gib = 2
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["resize", "rebuild"])
+        self.assertEqual((fake.cores, fake.memory_gib), (2, 3))
+        self.assertIn("BB Box reserve 4608 MiB", self.output.getvalue())
+
+    def test_rebuild_with_wrong_size_is_rejected(self):
+        fake = self.fixture
+        fake.image = OLD_IMAGE
+        fake.rebuild_resets_size = 2
+        self.assert_blocked("expected size", apply=True)
+        self.assertEqual(fake.actions, ["rebuild"])
+
+    def test_new_machine_is_verified_against_the_preset(self):
+        fake = self.fixture
+        fake.plugin = "missing"
+        fake.config = {"schema": 1, "revision": 0, "backends": [], "kinds": {}, "general": {}}
+        fake.container = fake.machine = None
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual((fake.cores, fake.memory_gib), (2, 3))
+
+    def test_new_machine_with_wrong_size_is_rejected(self):
+        fake = self.fixture
+        fake.plugin = "missing"
+        fake.config = {"schema": 1, "revision": 0, "backends": [], "kinds": {}, "general": {}}
+        fake.container = fake.machine = None
+        fake.create_wrong_size = True
+        self.assert_blocked("expected size", apply=True)
+        self.assertEqual(fake.actions, ["install", "config", "reload", "create"])
+
     def test_wrong_volume_labels_refuse_rebuild(self):
         self.fixture.volume_install = "another-install"
         self.assert_blocked("volume ownership labels", apply=True)
@@ -406,7 +489,7 @@ class BoxTest(unittest.TestCase):
 
     def test_target_tag_must_match_image_before_config_changes(self):
         self.fixture.tag_image = OLD_IMAGE
-        self.assert_blocked("tag does not resolve", apply=True, reserve=2048)
+        self.assert_blocked("tag does not resolve", apply=True, reserve=4608)
         self.assertEqual(self.fixture.actions, [])
 
     def test_rejects_replacement_running_wrong_image_despite_cli_success(self):

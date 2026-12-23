@@ -107,15 +107,35 @@ class WorkerImageTests(unittest.TestCase):
             "proxmox-lxc/template/baseline-packages.txt",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
             "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
-            "worker/openspec-skills.sh", "worker/package-lock.json", "worker/package.json",
-            "worker/start",
+            "worker/fnm-node.sh", "worker/openspec-skills.sh", "worker/package-lock.json",
+            "worker/package.json", "worker/start",
         })
         dockerfile = (self.context / "Dockerfile").read_text()
         self.assertIn("FROM ubuntu AS linux\n", dockerfile)
         self.assertIn("FROM linux AS worker\n", dockerfile)
+        self.assertIn('fnm-node.sh "$TARGETARCH"', dockerfile)
         self.assertIn("libnss3", (self.context / "proxmox-lxc/template/baseline-packages.txt").read_text())
+        self.assertIn("xz-utils", (self.context / "proxmox-lxc/template/baseline-packages.txt").read_text())
         self.assertEqual((self.context / "worker/docker").read_bytes(),
                          (ROOT / "engine/docker").read_bytes())
+
+    def test_fnm_and_node_installer_is_pinned(self):
+        script = (ROOT / "worker/fnm-node.sh").read_text()
+        for value in (
+            "fnm_version=1.39.0", "node_version=26.15.1",
+            "7807664f39d39fc518da1c35ba0181e4b3267603c4b1dedeb4b5fc6ae440a224",
+            "4eaff58b2c5bf30d0934027572dd0b5bbb60d2a1af309230b53662d4b1d45599",
+            "382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae",
+            "47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420",
+            "prefix=/home/box/.npm-global",
+            "export FNM_DIR=/opt/fnm",
+            "/etc/profile.d/fnm.sh",
+        ):
+            self.assertIn(value, script)
+        self.assertIn("sha256sum --check --status", script)
+        start = (ROOT / "worker/start").read_text()
+        self.assertIn("/opt/fnm/aliases/default/bin/$tool", start)
+        self.assertIn("Preserving existing", start)
 
     def test_build_requires_one_tag(self):
         for args in [(), ("",), ("--help",), ("first", "second")]:

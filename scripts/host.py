@@ -1,15 +1,17 @@
 """Remote half of deploy.py. Sent over SSH as python3 -c, no checkout needed."""
 
 import fcntl
+import gzip
 import hashlib
 import importlib.util
 from inspect import signature
 import ipaddress
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -21,6 +23,12 @@ NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
 SHA = r"[0-9a-f]{40}"
 NETWORK = "bb_default"
 SOCKET = "/var/run/docker.sock"
+
+try:
+    from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
+                             open_archive_stream)
+except ImportError:
+    pass
 
 
 def require(ok, message):
@@ -677,14 +685,20 @@ def deploy(root, action, sha, tmp):
         print("First managed worker release. Rollback across adoption is unavailable. Keep a full backup.")
     require(not prior or managed, "Refusing to abandon a managed worker")
     require(not migration or managed, "Enable worker management before migration")
+    controller_changed = False
+    box_actions = []
+
     def check_controller():
+        nonlocal controller_changed, box_actions
         plugin = boxes.check_plugin()
         require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
-        controller.converge(src, status=status)
+        controller_changed = bool(controller.converge(src, status=status))
         if not migration:
+            box_actions = []
             boxes.converge(src, state["tag"], state["image"], worker, box,
                            state["machine"], apply=False, reserve=reserve, status=status,
-                           expected_seccomp=expected_policy, **resume_worker)
+                           expected_seccomp=expected_policy, actions_out=box_actions,
+                           **resume_worker)
 
     if managed:
         if not prior and worker and not migration:
@@ -785,6 +799,24 @@ def deploy(root, action, sha, tmp):
         idle()
     if action == "plan":
         return
+
+    build_pending = bool(managed and not state["image"])
+    box_or_controller_change = bool(managed and (controller_changed or box_actions))
+    publication = bool(not target.exists() or current != sha or previous_link != previous)
+    needs_mutation = bool(changed or fresh or resume or publication or build_pending
+                          or box_or_controller_change or migration)
+    if action == "deploy" and needs_mutation:
+        if not fresh and not offline:
+            idle()
+        backup_id = _create_backup(root, reason="pre-deploy-" + sha[:7], sha=sha,
+                                   check_healthy=False, verify_services=True)
+        print(f"Backup {backup_id}", flush=True)
+        if not fresh and not offline:
+            idle()
+            check_auth()
+            require(worker_id(allow_stopped=allow_stopped) == (worker, box),
+                    "Worker changed during pre-deploy backup")
+            require(not network or bridge() == network, "Network changed during pre-deploy backup")
 
     rendered_at = src
     if not target.exists():
@@ -903,22 +935,1569 @@ def deploy(root, action, sha, tmp):
     print("Verified", sha)
 
 
-def main(action, path, sha):
+# --- Verified backup and full-state restore ---------------------------------
+
+BACKUP_SCHEMA = 1
+BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
+BACKUP_REASON = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+BACKUP_EXCLUDES = {"backups", "migrations", "maintenance", ".maintenance"}
+CHECKSUM = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9._-]+)")
+CONTAINER_ID_FULL = re.compile(r"[0-9a-f]{64}")
+METADATA = {"manifest.json", "SHA256SUMS", "RESTORE.md"}
+VOLUME_HELPERS = {"worker-home.tar.gz", "engine-data.tar.gz"}
+
+
+def _backup_private(path, *, directory):
+    info = path.lstat()
+    matches = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    require(matches and info.st_uid == os.geteuid() and not info.st_mode & 0o077
+            and (directory or info.st_nlink == 1),
+            "Expected private backup files and directories")
+
+
+def _fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _backup_reason(reason):
+    if not isinstance(reason, str):
+        return "manual"
+    text = re.sub(r"[^a-z0-9]+", "-", reason.lower()).strip("-")[:48].strip("-")
+    return text or "manual"
+
+
+def _backups_directory(root, *, create=False):
+    path = root / "backups"
+    require(not path.is_symlink(), "Unexpected symlink in backup storage")
+    if create and not path.exists():
+        os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)
+        _fsync_directory(root)
+    if path.exists():
+        _backup_private(path, directory=True)
+    return path
+
+
+def _unique_backup_id(backups, base):
+    candidate, number = base, 1
+    while (backups / candidate).exists() or (backups / candidate).is_symlink():
+        number += 1
+        candidate = f"{base}-{number}"
+    require(bool(BACKUP_ID.fullmatch(candidate)), "Invalid backup ID")
+    return candidate
+
+
+def _fsync_backup_files(directory):
+    for path in sorted(directory.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    _fsync_directory(directory)
+
+
+def _sha256_file(path):
+    digest_value = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest_value.update(block)
+    return digest_value.hexdigest()
+
+
+def _tree_size(path):
+    total = 0
+    if path.is_symlink() or not path.exists():
+        return 0
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    for current, directories, filenames in os.walk(path, followlinks=False):
+        directories[:] = [name for name in directories if name not in BACKUP_EXCLUDES]
+        for name in filenames:
+            item = Path(current) / name
+            try:
+                info = item.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def _tar_xattrs(path):
+    headers = {}
+    try:
+        names = os.listxattr(path, follow_symlinks=False)
+    except (AttributeError, OSError):
+        return headers
+    for name in names:
+        try:
+            value = os.getxattr(path, name, follow_symlinks=False)
+        except OSError:
+            continue
+        headers["SCHILY.xattr." + name] = value.decode("utf-8", "surrogateescape")
+    return headers
+
+
+def _tar_add(tar, path, arcname, inodes):
+    info = path.lstat()
+    member = tarfile.TarInfo(arcname)
+    member.uid, member.gid = info.st_uid, info.st_gid
+    member.mode = info.st_mode & 0o7777
+    member.mtime = int(info.st_mtime)
+    member.pax_headers = _tar_xattrs(path)
+    if stat.S_ISDIR(info.st_mode):
+        member.type = tarfile.DIRTYPE
+        tar.addfile(member)
+        for child in sorted(path.iterdir(), key=lambda item: item.name):
+            if child.name in BACKUP_EXCLUDES:
+                continue
+            _tar_add(tar, child, arcname + "/" + child.name, inodes)
+    elif stat.S_ISLNK(info.st_mode):
+        member.type = tarfile.SYMTYPE
+        member.linkname = os.readlink(path)
+        tar.addfile(member)
+    elif stat.S_ISREG(info.st_mode):
+        key = (info.st_dev, info.st_ino)
+        if info.st_nlink > 1 and key in inodes:
+            member.type = tarfile.LNKTYPE
+            member.linkname = inodes[key]
+            tar.addfile(member)
+        else:
+            inodes[key] = arcname
+            member.type = tarfile.REGTYPE
+            member.size = info.st_size
+            with path.open("rb") as stream:
+                tar.addfile(member, stream)
+    elif stat.S_ISFIFO(info.st_mode):
+        member.type = tarfile.FIFOTYPE
+        tar.addfile(member)
+    else:
+        raise RuntimeError("Backup contains an unsupported file type")
+
+
+def _gnu_tar():
+    try:
+        result = subprocess.run(["tar", "--version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and b"GNU tar" in result.stdout
+
+
+def _host_tar_create(root, archive, members):
+    members = [name for name in members if (root / name).exists() or (root / name).is_symlink()]
+    require(members, "No backup files are present for a component")
+    compressed = archive.name.endswith(".gz")
+    if _gnu_tar():
+        arguments = ["tar", "-C", str(root), "--format=pax", "--numeric-owner",
+                     "--xattrs", "--xattrs-include=*", "--acls"]
+        for name in sorted(BACKUP_EXCLUDES):
+            arguments.extend(("--exclude=" + name, "--exclude=*/" + name))
+        arguments.extend(("-czf" if compressed else "-cf", str(archive), *members))
+        result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=3600)
+        require(result.returncode == 0, "Could not create a backup archive")
+        archive.chmod(0o600)
+        return
+    mode = "w:gz" if compressed else "w"
+    options = {"format": tarfile.PAX_FORMAT}
+    if compressed:
+        options["compresslevel"] = 6
+    with tarfile.open(archive, mode, **options) as tar:
+        inodes = {}
+        added = set()
+        for name in members:
+            parts = PurePosixPath(name).parts
+            for depth in range(1, len(parts)):
+                parent = "/".join(parts[:depth])
+                if parent in added:
+                    continue
+                parent_path = root / parent
+                if parent_path.is_dir() and not parent_path.is_symlink():
+                    info = parent_path.lstat()
+                    member = tarfile.TarInfo(parent)
+                    member.type = tarfile.DIRTYPE
+                    member.uid, member.gid = info.st_uid, info.st_gid
+                    member.mode = info.st_mode & 0o7777
+                    member.mtime = int(info.st_mtime)
+                    member.pax_headers = _tar_xattrs(parent_path)
+                    tar.addfile(member)
+                    added.add(parent)
+            _tar_add(tar, root / name, name, inodes)
+            added.add(name)
+    archive.chmod(0o600)
+
+
+def _apply_xattrs(path, headers, *, symlink=False):
+    for key, value in headers.items():
+        if not key.startswith("SCHILY.xattr."):
+            continue
+        name = key[len("SCHILY.xattr."):]
+        data = value.encode("utf-8", "surrogateescape")
+        try:
+            if symlink:
+                try:
+                    os.setxattr(path, name, data, follow_symlinks=False)
+                except TypeError:
+                    continue
+            else:
+                os.setxattr(path, name, data)
+        except OSError as error:
+            if error.errno not in (95, 45, 1):
+                raise
+
+
+def _apply_owner(path, member, *, symlink=False):
+    try:
+        current = os.lstat(path)
+    except OSError:
+        current = None
+    if current is not None and (current.st_uid, current.st_gid) == (member.uid, member.gid):
+        return
+    try:
+        if symlink:
+            try:
+                os.chown(path, member.uid, member.gid, follow_symlinks=False)
+            except TypeError:
+                pass
+        else:
+            os.chown(path, member.uid, member.gid)
+    except PermissionError:
+        if os.geteuid() != 0:
+            raise RuntimeError("Could not restore archive ownership") from None
+        raise
+
+
+def _python_extract(archive, destination):
+    with tarfile.open(archive, "r:*") as tar:
+        members = list(tar)
+        members.sort(key=lambda member: (len(_archive_path(member.name).split("/")),
+                                         not member.isdir(), member.name))
+        directories = []
+        links = []
+        for member in members:
+            name = _archive_path(member.name)
+            target = destination if name == "." else destination / name
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                directories.append((target, member))
+            elif member.isreg():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                with tar.extractfile(member) as source, target.open("xb") as output:
+                    shutil.copyfileobj(source, output)
+                _apply_owner(target, member)
+                os.chmod(target, member.mode & 0o7777)
+                _apply_xattrs(target, member.pax_headers)
+                os.utime(target, (member.mtime, member.mtime))
+            elif member.issym():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(member.linkname, target)
+                try:
+                    os.chown(target, member.uid, member.gid, follow_symlinks=False)
+                except (PermissionError, TypeError):
+                    if os.geteuid() == 0:
+                        raise
+                _apply_xattrs(target, member.pax_headers, symlink=True)
+                try:
+                    os.utime(target, (member.mtime, member.mtime), follow_symlinks=False)
+                except (NotImplementedError, OSError):
+                    pass
+            elif member.islnk():
+                links.append((target, member))
+            elif member.isfifo():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.mkfifo(target, member.mode & 0o7777)
+                _apply_owner(target, member)
+                os.chmod(target, member.mode & 0o7777)
+        for target, member in links:
+            source = destination / _archive_path(member.linkname)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            os.link(source, target)
+        for target, member in reversed(directories):
+            _apply_owner(target, member)
+            _apply_xattrs(target, member.pax_headers)
+            os.chmod(target, member.mode & 0o7777)
+            os.utime(target, (member.mtime, member.mtime))
+
+
+def _verify_tree_archive(path, *, require_root=True):
+    try:
+        with path.open("rb") as stream:
+            entries, anchors = _read_archive(stream, require_root=require_root)
+    except (OSError, tarfile.TarError, EOFError):
+        raise RuntimeError("Backup archive could not be read") from None
+    return entries, anchors
+
+
+def _extract_host_archive(archive, destination):
+    _verify_tree_archive(archive, require_root=False)
+    if _gnu_tar():
+        arguments = ["tar", "-C", str(destination),
+                     "-xzpf" if archive.name.endswith(".gz") else "-xpf", str(archive),
+                     "--numeric-owner", "--same-owner", "--delay-directory-restore",
+                     "--xattrs", "--xattrs-include=*", "--acls"]
+        result = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, timeout=3600)
+        require(result.returncode == 0, "Could not extract a backup archive")
+    else:
+        try:
+            _python_extract(archive, destination)
+        except (OSError, tarfile.TarError, EOFError):
+            raise RuntimeError("Could not extract a backup archive") from None
+
+
+def _verify_image_tar(path, records):
+    names, manifest_bytes = set(), None
+    try:
+        with path.open("rb") as raw:
+            stream = open_archive_stream(raw)
+            try:
+                with tarfile.open(fileobj=stream, mode="r:") as archive:
+                    for member in archive:
+                        name = _archive_path(member.name)
+                        require(name not in names, "Image archive has a duplicate path")
+                        require(member.type in (tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.AREGTYPE,
+                                                tarfile.SYMTYPE, tarfile.LNKTYPE),
+                                "Image archive has an unsupported file type")
+                        names.add(name)
+                        if name == "manifest.json" and member.isfile():
+                            manifest_bytes = archive.extractfile(member).read()
+                    stream.seek(archive.offset)
+                    require(stream.read(1024) == bytes(1024)
+                            and all(block.count(0) == len(block)
+                                    for block in iter(lambda: stream.read(1024 * 1024), b"")),
+                            "Image archive is incomplete")
+            finally:
+                if stream is not raw:
+                    stream.close()
+    except RuntimeError:
+        raise
+    except (OSError, tarfile.EOFError, tarfile.TarError):
+        raise RuntimeError("Image archive could not be read") from None
+    if not records:
+        return
+    require(manifest_bytes is not None, "Image archive is missing manifest.json")
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (ValueError, RecursionError):
+        raise RuntimeError("Image archive manifest is invalid") from None
+    require(isinstance(manifest, list) and all(isinstance(row, dict) for row in manifest),
+            "Image archive manifest is invalid")
+    configs, tags = set(), set()
+    for row in manifest:
+        config = row.get("Config")
+        if isinstance(config, str):
+            name = config.split("/")[-1]
+            configs.add(name[:-5] if name.endswith(".json") else name)
+        for tag in row.get("RepoTags") or []:
+            if isinstance(tag, str) and "<none>" not in tag:
+                tags.add(tag)
+    for record in records:
+        hex_id = record["id"].split(":", 1)[1]
+        require(hex_id in configs, "Image archive is missing a recorded image ID")
+        for tag in record.get("tags", []):
+            require(tag in tags, "Image archive is missing a recorded image tag")
+
+
+def _docker_optional(*args, timeout=60):
+    try:
+        result = subprocess.run(("docker", *map(str, args)), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Docker command failed to complete") from None
+    if result.returncode:
+        if b"no such volume" in result.stderr.lower():
+            return None
+        raise RuntimeError(f"{' '.join(map(str, args[:3]))} failed ({result.returncode})")
+    return result.stdout.decode().strip()
+
+
+def _load_box_id(root):
+    path = root / "config" / "bb.env"
+    if not path.is_file() or path.is_symlink():
+        return
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeError):
+        return
+    selected = re.findall(r"^\s*BB_BOX_ID\s*=(.*)$", text, re.M)
+    if len(selected) != 1:
+        return
+    value = selected[0].strip().strip("'\"")
+    if value and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", value):
+        os.environ["BB_BOX_ID"] = value
+
+
+def _backup_inventory(root):
+    names = set(docker("ps", "-a", "--format", "{{.Names}}").splitlines())
+    live = {}
+    for service, name in NAMES.items():
+        if name not in names:
+            continue
+        item = inspect(name)
+        labels = item["Config"]["Labels"]
+        project = "bb-engine" if service in ("policy", "engine") else "bb"
+        require(labels.get("com.docker.compose.project") == project
+                and labels.get("com.docker.compose.service") == service,
+                f"Unexpected owner of {name}")
+        live[service] = item
+    return live
+
+
+def _volume_metadata(name):
+    if not name:
+        return None
+    value = _docker_optional("volume", "inspect", name)
+    if value is None:
+        return None
+    try:
+        rows = json.loads(value)
+    except (ValueError, RecursionError):
+        raise RuntimeError("Docker volume inspect returned invalid data") from None
+    require(isinstance(rows, list) and len(rows) == 1
+            and rows[0].get("Name") == name, "Could not verify the backup volume")
+    return rows[0]
+
+
+def _home_labels(worker, box):
+    return {"bbbox.box": box, "bbbox.install": worker["Config"]["Labels"].get("bbbox.install"),
+            "bbbox.home": "true"}
+
+
+def _worker_record(root, worker, box, live, *, strict):
+    if not worker:
+        return {"present": False}
+    item = inspect(worker)
+    labels = item["Config"]["Labels"]
+    install = labels.get("bbbox.install")
+    require(isinstance(install, str) and install and labels.get("bbbox.box") == box
+            and isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
+            "Could not verify the worker identity")
+    homes = [mount for mount in item.get("Mounts", [])
+             if mount.get("Destination") == "/home/box"]
+    require(len(homes) == 1 and homes[0].get("Type") == "volume"
+            and homes[0].get("Name") == f"bbbox-{box}-home" and homes[0].get("RW") is True,
+            "Worker home is not mounted from its own volume")
+    volume_name = homes[0]["Name"]
+    volume = _volume_metadata(volume_name)
+    volume_present = volume is not None
+    if volume is None:
+        require(not strict, "Worker home volume is missing")
+    else:
+        expected_labels = _home_labels(item, box)
+        require(all((volume.get("Labels") or {}).get(key) == value
+                    for key, value in expected_labels.items()),
+                "Worker home volume labels do not match the worker")
+    machine = ""
+    bb_running = "bb" in live and live["bb"]["State"]["Running"]
+    if bb_running:
+        try:
+            rows = json.loads(docker("exec", "bb", "bb", "box", "machines", "--json"))
+            match = [row for row in rows if row.get("id") == box]
+            require(len(match) == 1 and match[0].get("name") == labels.get("bbbox.name"),
+                    "Could not match the worker to its BB Box record")
+            enrol = match[0].get("enrol") or {}
+            require(enrol.get("state") != "failed", "Worker enrollment failed")
+            host_id = enrol.get("hostId")
+            if isinstance(host_id, str):
+                machine = host_id
+        except (RuntimeError, ValueError, TypeError, KeyError, RecursionError):
+            if strict:
+                raise
+    return {
+        "present": True,
+        "box": box,
+        "container": worker,
+        "image": item["Image"],
+        "install": install,
+        "name": labels.get("bbbox.name"),
+        "machine": machine,
+        "volume": volume_name,
+        "volumePresent": volume_present,
+        "volumeLabels": (volume.get("Labels") or {}) if volume is not None else {},
+    }
+
+
+def _engine_record(live):
+    item = live.get("engine")
+    present = item is not None
+    volume = _volume_metadata("bb-engine_data")
+    return {
+        "present": present,
+        "image": item["Image"] if present else None,
+        "volume": "bb-engine_data" if volume is not None else None,
+        "volumeLabels": (volume.get("Labels") or {}) if volume is not None else {},
+    }
+
+
+def _pointer_safe(root, name):
+    try:
+        return pointer(root, name)
+    except (SystemExit, RuntimeError, OSError):
+        return None
+
+
+def _collect_images(root, live, worker):
+    records = {}
+
+    def add(image, source, tags=()):
+        require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image),
+                "Unexpected image ID in backup inventory")
+        record = records.setdefault(image, {"id": image, "tags": set(), "sources": set()})
+        record["sources"].add(source)
+        for tag in tags:
+            if isinstance(tag, str) and tag and "<none>" not in tag:
+                record["tags"].add(tag)
+
+    for service in ("bb", "bb-security", "policy", "engine"):
+        if service in live:
+            add(live[service]["Image"], "container:" + service)
+    if worker:
+        add(inspect(worker)["Image"], "worker")
+    releases = {}
+    for name in ("current", "previous"):
+        revision = _pointer_safe(root, name)
+        releases[name] = revision
+        if revision:
+            path = root / "releases" / (revision + ".json")
+            try:
+                if not path.is_symlink():
+                    record = json.loads(path.read_text())
+                    if isinstance(record, dict):
+                        for service, image in (record.get("images") or {}).items():
+                            if isinstance(service, str):
+                                add(image, "release:" + revision + ":" + service)
+                        worker_record = record.get("worker")
+                        if isinstance(worker_record, dict) and worker_record.get("image"):
+                            add(worker_record["image"], "release:" + revision + ":worker")
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                pass
+    result = []
+    for image_id_value, record in sorted(records.items()):
+        try:
+            raw = docker("image", "inspect", image_id_value)
+            rows = json.loads(raw)
+            require(isinstance(rows, list) and len(rows) == 1
+                    and rows[0].get("Id") == image_id_value,
+                    "Could not inspect backup image")
+        except (RuntimeError, ValueError, TypeError, RecursionError):
+            raise RuntimeError("Could not inspect backup image") from None
+        tags = [tag for tag in rows[0].get("RepoTags") or []
+                if isinstance(tag, str) and tag and "<none>" not in tag]
+        record["tags"].update(tags)
+        size = rows[0].get("Size")
+        result.append({
+            "id": image_id_value,
+            "tags": sorted(record["tags"]),
+            "sources": sorted(record["sources"]),
+            "size": size if type(size) is int and size > 0 else 0,
+        })
+    return result
+
+
+def _volume_helper(volume, image, *, read_only, script, stdin_file=None, stdout_file=None,
+                   capture=False):
+    mount = f"type=volume,source={volume},target=/migration,volume-nocopy"
+    if read_only:
+        mount += ",readonly"
+    arguments = [
+        "run", "--rm", "--interactive", "--pull", "never", "--network", "none",
+        "--log-driver", "none", "--read-only", "--security-opt", "no-new-privileges",
+        "--user", "0:0", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
+        "--cap-add", "CHOWN", "--cap-add", "FOWNER", "--cap-add", "FSETID",
+        "--cap-add", "SETFCAP", "--workdir", "/migration", "--mount", mount,
+        "--env", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "--env", "TAR_OPTIONS=",
+        "--entrypoint", "/bin/sh", image, "-c", script,
+    ]
+    input_stream = stdin_file if stdin_file is not None else subprocess.DEVNULL
+    if stdout_file is not None:
+        output_stream = stdout_file
+    elif capture:
+        output_stream = subprocess.PIPE
+    else:
+        output_stream = subprocess.DEVNULL
+    try:
+        result = subprocess.run(["docker", *arguments], stdin=input_stream,
+                                stdout=output_stream, stderr=subprocess.PIPE, timeout=3600)
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("Backup volume helper failed to complete") from None
+    require(result.returncode == 0, "Backup volume helper failed")
+    return result.stdout or b""
+
+
+def _volume_measure(volume, image):
+    require(isinstance(image, str) and image, "No image is available to measure the volume")
+    output = _volume_helper(volume, image, read_only=True, script="exec du -sb .",
+                            capture=True)
+    fields = output.split()
+    require(fields and fields[0].isdigit(), "Could not measure backup volume size")
+    return int(fields[0])
+
+
+def _volume_capture(volume, image, path, staging):
+    script = ("exec tar -czf - --format=pax --numeric-owner "
+              "--xattrs --xattrs-include='*' --acls .")
+    with path.open("wb") as output:
+        _volume_helper(volume, image, read_only=True, script=script, stdout_file=output)
+    path.chmod(0o600)
+    expected = _archive_manifest(path, require_root=True)
+    with tempfile.TemporaryFile(dir=staging) as readback:
+        _volume_helper(volume, image, read_only=True, script=script, stdout_file=readback)
+        readback.seek(0)
+        entries, anchors = _read_archive(readback, require_root=True)
+        actual = _manifest(entries, anchors, {})
+    require(_matches_restore(expected, actual), "Volume readback does not match its archive")
+    return expected
+
+
+def _archive_manifest(path, *, require_root=True):
+    with path.open("rb") as stream:
+        entries, anchors = _read_archive(stream, require_root=require_root)
+    return _manifest(entries, anchors, {})
+
+
+def _backup_estimate(root, images, worker, engine, helper_image):
+    total = sum(_tree_size(root / name) for name in ("data", "config", "engine", "releases"))
+    total += sum(record.get("size", 0) for record in images)
+    for volume in (worker.get("volume"), engine.get("volume")):
+        if volume:
+            total += _volume_measure(volume, helper_image)
+    return total
+
+
+def _compress_file(source, destination):
+    with source.open("rb") as reader, gzip.open(destination, "wb", compresslevel=6) as writer:
+        shutil.copyfileobj(reader, writer, 1024 * 1024)
+    destination.chmod(0o600)
+    source.unlink()
+
+
+def _require_stopped(item, label):
+    state = item["State"]
+    require(state.get("Running") is False and state.get("Paused") is not True
+            and state.get("Restarting") is not True and state.get("Pid", 0) == 0
+            and state.get("Status") in ("created", "exited"),
+            f"Could not stop the {label} safely")
+
+
+def _wait_controller_health():
+    for attempt in range(61):
+        try:
+            docker("exec", "bb", "curl", "-fsS", "--max-time", "5",
+                   "http://127.0.0.1:38886/health")
+            return
+        except RuntimeError:
+            if attempt == 60:
+                raise
+            time.sleep(2)
+
+
+def _wait_worker_connected(box, name, machine_id):
+    for attempt in range(61):
+        try:
+            boxes = json.loads(docker("exec", "bb", "bb", "box", "machines", "--json"))
+            match = [row for row in boxes if row.get("id") == box]
+            if len(match) == 1 and match[0].get("name") == name and match[0].get("state") == "ready":
+                enrol = match[0].get("enrol") or {}
+                host_id = enrol.get("hostId")
+                require(not (machine_id and host_id and host_id != machine_id),
+                        "BB Box machine ID changed during backup or restore")
+                if enrol.get("state") == "enrolled" and isinstance(host_id, str) and host_id:
+                    machines = json.loads(docker("exec", "bb", "bb", "machine", "list", "--json"))
+                    found = [row for row in machines if row.get("id") == host_id]
+                    if len(found) == 1 and found[0].get("status") == "connected":
+                        require(not machine_id or host_id == machine_id,
+                                "BB machine identity changed during backup or restore")
+                        return host_id
+        except RuntimeError as error:
+            if "machine ID changed" in str(error):
+                raise
+        except (ValueError, TypeError, KeyError, RecursionError):
+            pass
+        if attempt == 60:
+            raise RuntimeError("Timed out waiting for the BB Box machine to connect")
+        time.sleep(2)
+    raise RuntimeError("Timed out waiting for the BB Box machine to connect")
+
+
+def _container_running(name):
+    try:
+        return bool(inspect(name)["State"].get("Running"))
+    except RuntimeError:
+        return False
+
+
+def _container_exists(name):
+    return name in docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+
+
+def _start_runtime(worker_record, engine_record, *, start_controller, start_worker,
+                   start_engine, verify_services, ensure_loaders=False, strict=True,
+                   machine_expected=""):
+    if ensure_loaders:
+        for loader in ("bb-security", "bb-engine-policy"):
+            if _container_exists(loader) and not _container_running(loader):
+                docker("start", loader, timeout=120)
+    if start_controller and _container_exists("bb"):
+        if not _container_running("bb"):
+            docker("start", "bb", timeout=120)
+        if verify_services or strict:
+            _wait_controller_health()
+    if start_worker and worker_record.get("present"):
+        worker_id_value = worker_record.get("container") or worker_id(allow_stopped=True)[0]
+        if _container_running(worker_id_value):
+            pass
+        elif _container_exists("bb") and _container_running("bb"):
+            try:
+                docker("exec", "bb", "bb", "box", "start", worker_record["box"],
+                       "--machine", timeout=600)
+            except RuntimeError:
+                if strict:
+                    raise
+                if not _container_running(worker_id_value):
+                    docker("start", worker_id_value, timeout=120)
+            if verify_services or strict or machine_expected:
+                seen = _wait_worker_connected(worker_record["box"], worker_record.get("name", ""),
+                                              machine_expected or worker_record.get("machine", ""))
+                if machine_expected:
+                    require(seen == machine_expected, "BB machine identity changed during restore")
+        else:
+            if not _container_running(worker_id_value):
+                docker("start", worker_id_value, timeout=120)
+    if start_engine and engine_record.get("present"):
+        if not _container_running("bb-engine"):
+            docker("start", "bb-engine", timeout=120)
+        if verify_services:
+            for attempt in range(61):
+                try:
+                    if inspect("bb-engine")["State"]["Health"]["Status"] == "healthy":
+                        break
+                except (RuntimeError, KeyError, TypeError):
+                    pass
+                if attempt == 60:
+                    raise RuntimeError("Timed out waiting for the engine to become healthy")
+                time.sleep(2)
+    if verify_services:
+        worker_up = bool(worker_record.get("present")) and _container_running(
+            worker_record.get("container", ""))
+        engine_up = bool(engine_record.get("present")) and _container_running("bb-engine")
+        if _container_exists("bb"):
+            verify(worker_record.get("container") if worker_up else None,
+                   engine_up and worker_up)
+        if worker_up and worker_record.get("machine"):
+            seen = _wait_worker_connected(worker_record["box"], worker_record.get("name", ""),
+                                          worker_record["machine"])
+            require(seen == worker_record["machine"], "BB machine identity changed")
+
+
+def _write_private(path, data):
+    with path.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path.chmod(0o600)
+
+
+def _checksum_text(directory, names):
+    lines = []
+    for name in sorted(set(names)):
+        lines.append(f"{_sha256_file(directory / name)}  {name}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _validate_backup(directory, backup_id):
+    require(bool(BACKUP_ID.fullmatch(backup_id)), "Invalid backup ID")
+    require(directory.is_dir() and not directory.is_symlink(), "Backup directory is missing")
+    _backup_private(directory, directory=True)
+    for name in METADATA:
+        path = directory / name
+        require(not path.is_symlink() and path.is_file(), f"Backup is missing {name}")
+        _backup_private(path, directory=False)
+    manifest_path = directory / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        raise RuntimeError("Backup manifest is invalid") from None
+    require(isinstance(manifest, dict) and type(manifest.get("schema")) is int
+            and manifest["schema"] == BACKUP_SCHEMA and manifest.get("id") == backup_id
+            and isinstance(manifest.get("createdAt"), str)
+            and isinstance(manifest.get("reason"), str)
+            and isinstance(manifest.get("components"), dict)
+            and isinstance(manifest.get("images"), list)
+            and isinstance(manifest.get("releases"), dict)
+            and isinstance(manifest.get("worker"), dict)
+            and isinstance(manifest.get("engine"), dict),
+            "Backup manifest has an unsupported schema")
+    checksums = {}
+    try:
+        lines = (directory / "SHA256SUMS").read_text().splitlines()
+    except (OSError, UnicodeError):
+        raise RuntimeError("Backup checksums are unreadable") from None
+    for line in lines:
+        if not line.strip():
+            continue
+        match = CHECKSUM.fullmatch(line)
+        require(match is not None, "Backup checksum file is invalid")
+        name, value = match.group(2), match.group(1)
+        require(name not in checksums and name not in (".", ".."),
+                "Backup checksum file has duplicate or unsafe names")
+        checksums[name] = value
+    actual_names = set()
+    for item in directory.iterdir():
+        require(not item.is_symlink() and item.is_file(), "Backup contains an unexpected entry")
+        _backup_private(item, directory=False)
+        actual_names.add(item.name)
+    require(actual_names == set(checksums) | {"SHA256SUMS"},
+            "Backup files do not match SHA256SUMS")
+    require((METADATA - {"SHA256SUMS"}).issubset(checksums), "SHA256SUMS is incomplete")
+    for name, value in checksums.items():
+        require(_sha256_file(directory / name) == value, "Backup checksum mismatch")
+    component_files = set()
+    for name, record in manifest["components"].items():
+        require(isinstance(name, str) and isinstance(record, dict)
+                and isinstance(record.get("file"), str)
+                and record["file"] not in component_files
+                and isinstance(record.get("size"), int) and record["size"] >= 0
+                and isinstance(record.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", record["sha256"]),
+                "Backup component metadata is invalid")
+        filename = record["file"]
+        require("/" not in filename and filename not in METADATA, "Unsafe backup component name")
+        require(filename in checksums and checksums[filename] == record["sha256"],
+                "Backup component checksum is inconsistent")
+        path = directory / filename
+        require(path.stat().st_size == record["size"], "Backup component size differs")
+        component_files.add(filename)
+        if filename.startswith("images.tar"):
+            _verify_image_tar(path, manifest["images"])
+        else:
+            _verify_tree_archive(path, require_root=filename in VOLUME_HELPERS)
+    require(component_files.issubset(actual_names), "Backup component file is missing")
+    require(set(checksums) == component_files | (METADATA - {"SHA256SUMS"}),
+            "Backup checksum file has unexpected entries")
+    images = manifest["images"]
+    require(all(isinstance(record, dict)
+                and isinstance(record.get("id"), str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", record["id"])
+                and isinstance(record.get("tags"), list)
+                and all(isinstance(tag, str) for tag in record["tags"]) for record in images),
+            "Backup image inventory is invalid")
+    if images:
+        require(any(name.startswith("images.tar") for name in component_files),
+                "Backup is missing image archives")
+    releases = manifest["releases"]
+    for name in ("current", "previous"):
+        revision = releases.get(name)
+        require(revision is None or isinstance(revision, str) and re.fullmatch(SHA, revision),
+                "Backup release pointer is invalid")
+    worker = manifest["worker"]
+    require(isinstance(worker.get("present"), bool), "Backup worker record is invalid")
+    if worker.get("present"):
+        require(isinstance(worker.get("box"), str)
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", worker["box"])
+                and isinstance(worker.get("volume"), str)
+                and isinstance(worker.get("volumeLabels"), dict)
+                and isinstance(worker.get("machine"), str)
+                and isinstance(worker.get("image"), str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", worker["image"])
+                and isinstance(worker.get("name"), str)
+                and isinstance(worker.get("volumePresent", True), bool),
+                "Backup worker record is incomplete")
+        if worker.get("volumePresent", True):
+            require("worker-home.tar.gz" in component_files, "Backup is missing the worker home")
+    engine = manifest["engine"]
+    require(isinstance(engine.get("present"), bool), "Backup engine record is invalid")
+    if engine.get("volume"):
+        require(isinstance(engine.get("volumeLabels"), dict),
+                "Backup engine volume labels are invalid")
+        require("engine-data.tar.gz" in component_files, "Backup is missing the engine volume")
+    return manifest
+
+
+def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=True,
+                   id_override=None):
+    reason = _backup_reason(reason)
+    require(re.fullmatch(SHA, sha), "Invalid backup revision")
+    _load_box_id(root)
+    live = _backup_inventory(root)
+    worker, box = worker_id(allow_stopped=True)
+    bb_running = "bb" in live and live["bb"]["State"]["Running"]
+    if bb_running and check_healthy:
+        if "bb-security" in live and live["bb-security"]["State"]["Running"]:
+            docker("exec", "bb-security", "/entrypoint.sh", "check")
+        check_auth()
+        idle()
+    worker_record = _worker_record(root, worker, box, live, strict=check_healthy)
+    engine_record = _engine_record(live)
+    images = _collect_images(root, live, worker)
+    helper_image = ((worker_record.get("image") if worker_record.get("present") else None)
+                    or (engine_record.get("image") if engine_record.get("present") else None)
+                    or (live.get("bb") or {}).get("Image"))
+    estimate = _backup_estimate(root, images, worker_record, engine_record, helper_image)
+    free = shutil.disk_usage(root).free
+    require(free >= estimate + 16 * 1024**2,
+            "Need more free space on the deployment volume for the backup")
+    backups = _backups_directory(root, create=True)
+    base = id_override or (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + reason)
+    final_id = _unique_backup_id(backups, base)
+    final = backups / final_id
+    staging = Path(tempfile.mkdtemp(prefix=".staging-", dir=backups))
+    staging.chmod(0o700)
+    worker_running = bool(worker and inspect(worker)["State"].get("Running"))
+    engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
+    stopped = {"worker": False, "engine": False, "controller": False}
+    published = False
+    try:
+        try:
+            if worker_running:
+                if bb_running:
+                    docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
+                else:
+                    docker("stop", worker, timeout=120)
+                stopped["worker"] = True
+                _require_stopped(inspect(worker), "worker")
+            if engine_running:
+                docker("stop", "bb-engine", timeout=120)
+                stopped["engine"] = True
+                _require_stopped(inspect("bb-engine"), "engine")
+            if bb_running:
+                docker("stop", "bb", timeout=120)
+                stopped["controller"] = True
+                _require_stopped(inspect("bb"), "controller")
+
+            components = {}
+
+            def record_component(name, filename, size, digest_value):
+                components[name] = {"file": filename, "size": size, "sha256": digest_value}
+
+            def add_tree(name, filename, members):
+                path = staging / filename
+                _host_tar_create(root, path, members)
+                _verify_tree_archive(path, require_root=False)
+                record_component(name, filename, path.stat().st_size, _sha256_file(path))
+                return path
+
+            if worker_record.get("present") and worker_record.get("volumePresent", True):
+                require(helper_image, "No image is available for the worker volume helper")
+                volume_path = staging / "worker-home.tar.gz"
+                _volume_capture(worker_record["volume"], helper_image, volume_path, staging)
+                record_component("worker_home", "worker-home.tar.gz", volume_path.stat().st_size,
+                                 _sha256_file(volume_path))
+            if engine_record.get("volume"):
+                require(helper_image, "No image is available for the engine volume helper")
+                volume_path = staging / "engine-data.tar.gz"
+                _volume_capture(engine_record["volume"], helper_image, volume_path, staging)
+                record_component("engine_volume", "engine-data.tar.gz", volume_path.stat().st_size,
+                                 _sha256_file(volume_path))
+            if (root / "data").is_dir() and not (root / "data").is_symlink():
+                add_tree("data", "data.tar.gz", ["data"])
+            if (root / "config").is_dir() and not (root / "config").is_symlink():
+                add_tree("config", "config.tar.gz", ["config"])
+            tls_members = [name for name in ("engine/server", "engine/issuer")
+                           if (root / name).exists() or (root / name).is_symlink()]
+            if tls_members:
+                add_tree("engine_tls", "engine.tar.gz", tls_members)
+            release_members = [name for name in ("releases", "current", "previous")
+                               if (root / name).exists() or (root / name).is_symlink()]
+            if release_members:
+                add_tree("releases", "releases.tar.gz", release_members)
+            if images:
+                image_path = staging / "images.tar"
+                references = []
+                for record in images:
+                    for reference in (record["tags"] or [record["id"]]):
+                        if reference not in references:
+                            references.append(reference)
+                docker("save", "-o", str(image_path), *references, timeout=1800)
+                image_path.chmod(0o600)
+                compressed_path = staging / "images.tar.gz"
+                _compress_file(image_path, compressed_path)
+                _verify_image_tar(compressed_path, images)
+                record_component("images", "images.tar.gz", compressed_path.stat().st_size,
+                                 _sha256_file(compressed_path))
+
+            current = _pointer_safe(root, "current")
+            previous = _pointer_safe(root, "previous")
+            manifest = {
+                "schema": BACKUP_SCHEMA,
+                "id": final_id,
+                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "reason": reason,
+                "revision": sha,
+                "components": components,
+                "images": [{key: record[key] for key in ("id", "tags", "sources")}
+                           for record in images],
+                "releases": {"current": current, "previous": previous},
+                "sources": {
+                    "root": str(root),
+                    "data": "data/" if (root / "data").is_dir() else None,
+                    "config": "config/" if (root / "config").is_dir() else None,
+                    "engineTls": tls_members,
+                    "releases": release_members,
+                },
+                "worker": worker_record,
+                "engine": engine_record,
+            }
+            manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
+            _write_private(staging / "manifest.json", manifest_bytes)
+            restore_text = (
+                f"# Restore backup {final_id}\n\n"
+                "A full restore discards every change made after this backup. Confirm the backup ID,\n"
+                "stop new work and keep the backup directory private before proceeding.\n\n"
+                "On the operator computer:\n\n"
+                "```sh\n"
+                f"DEPLOY_HOST=<ssh-host> DEPLOY_ROOT=<deployment-root> python3 scripts/deploy.py restore {final_id}\n"
+                "```\n\n"
+                "Restore order is security and policy loaders, controller, worker through BB Box, then\n"
+                "the development engine. The current broken state is preserved in a private\n"
+                "pre-restore snapshot under the deployment root's backups/ directory first.\n\n"
+                f"Backup ID: {final_id}\n"
+                f"Created: {manifest['createdAt']}\n"
+                f"Revision: {sha}\n"
+            )
+            _write_private(staging / "RESTORE.md", restore_text.encode())
+            names = set(entry["file"] for entry in components.values())
+            names.update(METADATA - {"SHA256SUMS"})
+            _write_private(staging / "SHA256SUMS", _checksum_text(staging, names))
+            _validate_backup(staging, final_id)
+            _fsync_backup_files(staging)
+            _start_runtime(
+                worker_record, engine_record,
+                start_controller=stopped["controller"], start_worker=stopped["worker"],
+                start_engine=stopped["engine"],
+                verify_services=bool(verify_services and (bb_running or "bb" in live)),
+                strict=verify_services, ensure_loaders=False)
+            os.rename(staging, final)
+            _fsync_directory(backups)
+            published = True
+            return final_id
+        except BaseException as error:
+            restart_error = None
+            if any(stopped.values()):
+                try:
+                    _start_runtime(
+                        worker_record, engine_record,
+                        start_controller=stopped["controller"], start_worker=stopped["worker"],
+                        start_engine=stopped["engine"], verify_services=False,
+                        strict=False, ensure_loaders=False)
+                except BaseException as restart_failure:
+                    restart_error = restart_failure
+            if restart_error is not None:
+                detail = str(error) or type(error).__name__
+                raise RuntimeError(
+                    f"Backup failed and not all stopped services restarted: {restart_error} "
+                    f"(original failure: {detail})") from None
+            raise
+    finally:
+        if not published:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _swap_directory(root, new_path, name):
+    current = root / name
+    old = root / ("." + name + "-restore-old-" + os.urandom(4).hex())
+    if current.exists() or current.is_symlink():
+        require(not current.is_symlink() and current.is_dir(), f"Unexpected existing {name} path")
+        os.rename(current, old)
+    try:
+        os.rename(new_path, current)
+        _fsync_directory(root)
+    except BaseException:
+        if old.exists() and not current.exists():
+            os.rename(old, current)
+        raise
+    if old.exists():
+        shutil.rmtree(old)
+
+
+def _set_pointer(root, name, revision):
+    link = root / name
+    if revision is None:
+        if link.is_symlink():
+            link.unlink()
+            _fsync_directory(root)
+        else:
+            require(not link.exists(), f"Unexpected existing {name} path")
+        return
+    require(not link.exists() or link.is_symlink(), f"Unexpected existing {name} path")
+    temporary = root / ("." + name + "-link-" + os.urandom(4).hex())
+    if temporary.exists() or temporary.is_symlink():
+        temporary.unlink()
+    temporary.symlink_to("releases/" + revision)
+    try:
+        os.replace(temporary, link)
+    finally:
+        if temporary.is_symlink():
+            temporary.unlink()
+    _fsync_directory(root)
+
+
+def _restore_tree(root, archive, top):
+    staging = Path(tempfile.mkdtemp(prefix=".restore-tree-", dir=root))
+    try:
+        _extract_host_archive(archive, staging)
+        new = staging / top
+        require(new.is_dir() and not new.is_symlink(),
+                f"Backup is missing the {top} tree")
+        _swap_directory(root, new, top)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _restore_releases(root, manifest, archive):
+    staging = Path(tempfile.mkdtemp(prefix=".restore-releases-", dir=root))
+    try:
+        _extract_host_archive(archive, staging)
+        new = staging / "releases"
+        require(new.is_dir() and not new.is_symlink(), "Backup is missing releases")
+        for name in ("current", "previous"):
+            revision = manifest["releases"].get(name)
+            if revision:
+                require((new / revision).is_dir() and not (new / revision).is_symlink()
+                        and (new / (revision + ".json")).is_file()
+                        and not (new / (revision + ".json")).is_symlink(),
+                        "Backup release tree or metadata is missing")
+        _swap_directory(root, new, "releases")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    for name in ("current", "previous"):
+        _set_pointer(root, name, manifest["releases"].get(name))
+
+
+def _restore_images(manifest, archive):
+    docker("load", "-i", str(archive), timeout=1800)
+    for record in manifest["images"]:
+        references = record["tags"] or [record["id"]]
+        for reference in references:
+            actual = docker("image", "inspect", "--format", "{{.Id}}", reference)
+            require(actual == record["id"], "Restored image does not match the backup")
+
+
+def _restore_volume(volume, labels, image, archive, staging):
+    require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image),
+            "Backup has no image for volume extraction")
+    require(image_id(image) == image, "Backup volume helper image is unavailable")
+    info = _volume_metadata(volume)
+    if info is None:
+        arguments = ["volume", "create"]
+        for key, value in sorted(labels.items()):
+            arguments.extend(("--label", f"{key}={value}"))
+        arguments.append(volume)
+        docker(*arguments, timeout=120)
+        info = _volume_metadata(volume)
+        require(info is not None, "Could not create the restored volume")
+    else:
+        require(all((info.get("Labels") or {}).get(key) == value
+                    for key, value in labels.items()),
+                "Volume labels differ from the backup")
+    script = ("set -eu\n"
+              "find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n"
+              "tar -xzf - --numeric-owner --same-owner --delay-directory-restore "
+              "--xattrs --xattrs-include='*' --acls\n"
+              "sync -f .\n")
+    with archive.open("rb") as stream:
+        _volume_helper(volume, image, read_only=False, script=script, stdin_file=stream)
+    expected = _archive_manifest(archive, require_root=True)
+    with tempfile.TemporaryFile(dir=staging) as readback:
+        _volume_helper(volume, image, read_only=True,
+                       script=("exec tar -czf - --format=pax --numeric-owner "
+                               "--xattrs --xattrs-include='*' --acls ."),
+                       stdout_file=readback)
+        readback.seek(0)
+        entries, anchors = _read_archive(readback, require_root=True)
+        actual = _manifest(entries, anchors, {})
+    require(_matches_restore(expected, actual), "Restored volume does not match the backup")
+
+
+def _check_restore_targets(manifest):
+    worker = manifest["worker"]
+    if worker.get("present"):
+        info = _volume_metadata(worker["volume"])
+        if info is not None:
+            require(all((info.get("Labels") or {}).get(key) == value
+                        for key, value in worker["volumeLabels"].items()),
+                    "Worker home volume labels differ from the backup")
+    engine = manifest["engine"]
+    if engine.get("volume"):
+        info = _volume_metadata(engine["volume"])
+        if info is not None:
+            require(all((info.get("Labels") or {}).get(key) == value
+                        for key, value in engine["volumeLabels"].items()),
+                    "Engine volume labels differ from the backup")
+
+
+def _restore_release_containers(root, manifest, worker_record):
+    revision = manifest["releases"].get("current")
+    require(isinstance(revision, str) and re.fullmatch(SHA, revision),
+            "Restore requires a current release for container replacement")
+    target = root / "releases" / revision
+    require(target.is_dir() and not target.is_symlink()
+            and (target / "docker-compose.yaml").is_file(),
+            "Restored release tree is incomplete")
+    env = environment(root)
+    box_id = manifest["worker"].get("box") if manifest["worker"].get("present") else None
+    if box_id:
+        os.environ["BB_BOX_ID"] = box_id
+    engine_enabled = "bb-engine" in env
+    require(not manifest["engine"].get("present") or engine_enabled,
+            "Restored engine configuration is missing")
+    with tempfile.TemporaryDirectory(dir=root) as temporary:
+        scratch = Path(temporary)
+        network_flags = []
+        if "bb_default" in docker("network", "ls", "--format", "{{.Name}}").splitlines():
+            network = scratch / "network.json"
+            network.write_text(json.dumps({
+                "networks": {"default": {"name": "bb_default", "external": True}}}))
+            network_flags = ["-f", str(network)]
+        engine_flags = []
+        if engine_enabled:
+            volume = scratch / "volume.json"
+            volume.write_text(json.dumps({
+                "volumes": {"data": {"name": "bb-engine_data", "external": True}}}))
+            engine_flags = ["-f", str(volume)]
+
+        def compose(project, cwd, *args):
+            flags = ["-p", project, "--env-file", env.get(project, os.devnull),
+                     "-f", "docker-compose.yaml"]
+            flags.extend(network_flags if project == "bb" else engine_flags)
+            print(project, *args, flush=True)
+            return docker("compose", *flags, *args, cwd=cwd, timeout=1800)
+
+        compose("bb", target, "up", "-d", "--wait", "--no-build", "--no-deps",
+                "--force-recreate", "bb-security")
+        if engine_enabled:
+            compose("bb-engine", target / "engine", "up", "-d", "--wait", "--no-build",
+                    "--no-deps", "--force-recreate", "policy")
+        compose("bb", target, "up", "-d", "--wait", "--no-build", "--no-deps",
+                "--force-recreate", "bb")
+        _wait_controller_health()
+
+        worker = dict(worker_record)
+        if manifest["worker"].get("present"):
+            worker_id_value = worker_record.get("container") or manifest["worker"].get("container")
+            require(isinstance(worker_id_value, str) and CONTAINER_ID_FULL.fullmatch(worker_id_value),
+                    "Restored backup has no worker container identity")
+            boxes = release_module(target, "box")
+            image = manifest["worker"]["image"]
+            tags = [tag for record in manifest["images"] if record["id"] == image
+                    for tag in record.get("tags", [])]
+            if tags:
+                tag = tags[0]
+                require(image_id(tag) == image,
+                        "Restored worker image tag differs from manifest")
+            else:
+                tag = "bb-deploy/worker:restore-" + image.split(":", 1)[1][:12]
+                docker("image", "tag", image, tag, timeout=120)
+            expected_policy = browser_profile(target)
+            managed, reserve = worker_options(env, target, True)
+            require(managed, "Restored worker must remain managed")
+            machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
+            if not machine:
+                machine = boxes.machine_identity(worker_id_value, manifest["worker"]["box"])
+            new_worker, new_box, new_machine = boxes.converge(
+                target, tag, image, worker_id_value, manifest["worker"]["box"], machine,
+                apply=True, reserve=reserve, status=False, recovering=True,
+                expected_seccomp=expected_policy)
+            require(new_box == manifest["worker"]["box"]
+                    and new_machine == manifest["worker"]["machine"],
+                    "Restored worker identity differs from the backup")
+            worker.update(container=new_worker, box=new_box, machine=new_machine, present=True)
+
+        if engine_enabled and manifest["engine"].get("present"):
+            compose("bb-engine", target / "engine", "up", "-d", "--wait", "--no-build",
+                    "--no-deps", "--force-recreate", "engine")
+            for attempt in range(61):
+                try:
+                    if inspect("bb-engine")["State"]["Health"]["Status"] == "healthy":
+                        break
+                except (RuntimeError, KeyError, TypeError):
+                    pass
+                if attempt == 60:
+                    raise RuntimeError("Timed out waiting for the restored engine")
+                time.sleep(2)
+
+    verify(worker.get("container") if manifest["worker"].get("present") else None,
+           bool(manifest["engine"].get("present") and engine_enabled))
+    return worker
+
+
+SQLITE_INTEGRITY = r"""
+const fs = require("node:fs");
+const path = require("node:path");
+let Database;
+for (const candidate of [
+  "/opt/bb/node_modules/better-sqlite3",
+  "/usr/local/lib/node_modules/bb-app/node_modules/better-sqlite3",
+]) {
+  try { Database = require(candidate); break; } catch (error) {}
+}
+if (!Database) throw new Error("better-sqlite3 is unavailable");
+function walk(dir, found) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (error) { return found; }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(full, found);
+    else if (entry.isFile() && entry.name.endsWith(".db")) found.push(full);
+  }
+  return found;
+}
+const files = walk("/home/node/.bb", []);
+if (files.length === 0) throw new Error("No controller database found");
+for (const file of files) {
+  const db = new Database(file, { readonly: true });
+  try {
+    const rows = db.pragma("integrity_check");
+    const ok = Array.isArray(rows) && rows.length === 1 && rows[0].integrity_check === "ok";
+    if (!ok) throw new Error("SQLite integrity check failed");
+  } finally { db.close(); }
+}
+"""
+
+
+def _sqlite_integrity():
+    docker("exec", "bb", "node", "-e", SQLITE_INTEGRITY, timeout=120)
+
+
+def _emergency_stop():
+    try:
+        names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
+    except RuntimeError:
+        return
+    order = []
+    if "bb" in names and _container_running("bb"):
+        try:
+            worker = worker_id(allow_stopped=True)[0]
+            box = worker_id(allow_stopped=True)[1]
+            if worker and _container_running(worker):
+                docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
+        except (RuntimeError, SystemExit):
+            pass
+    for name in list(NAMES.values()):
+        if name in ("bb", "bb-setup") or name not in names:
+            continue
+        try:
+            if _container_running(name):
+                docker("stop", name, timeout=120)
+        except RuntimeError:
+            pass
+    try:
+        if "bb" in names and _container_running("bb"):
+            docker("stop", "bb", timeout=120)
+    except RuntimeError:
+        pass
+    try:
+        for candidate in docker("ps", "-aq", "--no-trunc", "--filter", "label=bbbox.box").splitlines():
+            if candidate and _container_running(candidate):
+                docker("stop", candidate, timeout=120)
+    except RuntimeError:
+        pass
+
+
+def restore_action(root, backup_id, sha):
+    require(bool(BACKUP_ID.fullmatch(backup_id)), "Invalid backup ID")
+    require(re.fullmatch(SHA, sha), "Invalid restore revision")
+    backups = _backups_directory(root, create=False)
+    directory = backups / backup_id
+    manifest = _validate_backup(directory, backup_id)
+    total = sum(record["size"] for record in manifest["components"].values())
+    require(shutil.disk_usage(root).free >= total * 2 + 16 * 1024**2,
+            "Need more free space on the deployment volume for restore and its snapshot")
+    components = {record["file"]: directory / record["file"]
+                  for record in manifest["components"].values()}
+    require("data.tar.gz" in components, "Backup is missing controller data")
+    print(f"WARNING: A full restore of {backup_id} discards all changes made after that backup.",
+          flush=True)
+    snapshot_base = (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                     + "-pre-restore-" + backup_id)
+    snapshot_id = _create_backup(
+        root, reason="pre-restore", sha=sha, check_healthy=False,
+        verify_services=False, id_override=snapshot_base)
+    snapshot_path = str(root / "backups" / snapshot_id)
+    print(f"Preserved current state in backups/{snapshot_id}", flush=True)
+    try:
+        _load_box_id(root)
+        live = _backup_inventory(root)
+        worker, box = worker_id(allow_stopped=True)
+        worker_record = (_worker_record(root, worker, box, live, strict=False)
+                         if worker else {"present": False})
+        if manifest["worker"].get("present"):
+            require(worker_record.get("present")
+                    and worker_record["box"] == manifest["worker"]["box"]
+                    and worker_record["volume"] == manifest["worker"]["volume"],
+                    "Stopped worker identity or home mount differs from the backup")
+        engine_record = _engine_record(live)
+        bb_running = "bb" in live and live["bb"]["State"]["Running"]
+        worker_running = bool(worker and inspect(worker)["State"].get("Running"))
+        engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
+        if worker_running:
+            if bb_running:
+                docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
+            else:
+                docker("stop", worker, timeout=120)
+            _require_stopped(inspect(worker), "worker")
+        if engine_running:
+            docker("stop", "bb-engine", timeout=120)
+            _require_stopped(inspect("bb-engine"), "engine")
+        if bb_running:
+            docker("stop", "bb", timeout=120)
+            _require_stopped(inspect("bb"), "controller")
+        _check_restore_targets(manifest)
+
+        # Restore order: images, releases and pointers, config/TLS, data, then volumes.
+        if "images.tar.gz" in components:
+            _restore_images(manifest, components["images.tar.gz"])
+        if "releases.tar.gz" in components:
+            _restore_releases(root, manifest, components["releases.tar.gz"])
+        else:
+            for name in ("current", "previous"):
+                _set_pointer(root, name, None)
+            if (root / "releases").is_dir():
+                shutil.rmtree(root / "releases")
+        if "config.tar.gz" in components:
+            _restore_tree(root, components["config.tar.gz"], "config")
+        elif (root / "config").is_dir():
+            shutil.rmtree(root / "config")
+        if "engine.tar.gz" in components:
+            _restore_tree(root, components["engine.tar.gz"], "engine")
+        elif (root / "engine").is_dir():
+            shutil.rmtree(root / "engine")
+        _restore_tree(root, components["data.tar.gz"], "data")
+
+        volume_staging = Path(tempfile.mkdtemp(prefix=".restore-volume-", dir=root))
+        try:
+            if manifest["worker"].get("present") and manifest["worker"].get("volumePresent", True):
+                _restore_volume(manifest["worker"]["volume"], manifest["worker"]["volumeLabels"],
+                                manifest["worker"]["image"], components["worker-home.tar.gz"],
+                                volume_staging)
+            if manifest["engine"].get("volume"):
+                helper = (manifest["engine"].get("image")
+                          or manifest["worker"].get("image")
+                          or (manifest["images"][0]["id"] if manifest["images"] else None))
+                _restore_volume(manifest["engine"]["volume"], manifest["engine"]["volumeLabels"],
+                                helper, components["engine-data.tar.gz"], volume_staging)
+        finally:
+            shutil.rmtree(volume_staging, ignore_errors=True)
+
+        if manifest["releases"].get("current"):
+            start_worker = _restore_release_containers(root, manifest, worker_record)
+        else:
+            start_worker = dict(worker_record)
+            if manifest["worker"].get("present"):
+                start_worker.update({
+                    "present": True,
+                    "machine": manifest["worker"]["machine"],
+                    "name": manifest["worker"]["name"],
+                    "box": manifest["worker"]["box"],
+                    "container": worker_record.get("container") or manifest["worker"].get("container"),
+                })
+            else:
+                start_worker["present"] = False
+            start_engine = dict(engine_record)
+            start_engine["present"] = bool(manifest["engine"].get("present"))
+            _start_runtime(
+                start_worker, start_engine, start_controller=True,
+                start_worker=bool(manifest["worker"].get("present")),
+                start_engine=bool(manifest["engine"].get("present")),
+                verify_services=True, ensure_loaders=True, strict=True,
+                machine_expected=(manifest["worker"].get("machine", "")
+                                  if manifest["worker"].get("present") else ""))
+
+        _sqlite_integrity()
+        if manifest["worker"].get("present"):
+            current_worker = start_worker.get("container")
+            item = inspect(current_worker)
+            require(item["State"].get("Running") is True, "Restored worker is not running")
+            labels = item["Config"]["Labels"]
+            require(labels.get("bbbox.box") == manifest["worker"]["box"],
+                    "Restored worker identity differs from the backup")
+            homes = [mount for mount in item.get("Mounts", [])
+                     if mount.get("Destination") == "/home/box"]
+            require(len(homes) == 1 and homes[0].get("Type") == "volume"
+                    and homes[0].get("Name") == manifest["worker"]["volume"]
+                    and homes[0].get("RW") is True,
+                    "Restored worker home mount differs from the backup")
+            volume = _volume_metadata(manifest["worker"]["volume"])
+            require(volume is not None
+                    and all((volume.get("Labels") or {}).get(key) == value
+                            for key, value in manifest["worker"]["volumeLabels"].items()),
+                    "Restored worker home volume labels differ from the backup")
+            seen = _wait_worker_connected(manifest["worker"]["box"],
+                                          manifest["worker"]["name"],
+                                          manifest["worker"]["machine"])
+            require(seen == manifest["worker"]["machine"],
+                    "Restored BB machine identity differs from the backup")
+        if manifest["engine"].get("present"):
+            require(_container_running("bb-engine"), "Restored engine is not running")
+        check_auth()
+        print(f"Restored {backup_id}", flush=True)
+        print(f"Preserved previous state in {snapshot_path}", flush=True)
+        return snapshot_id
+    except BaseException as error:
+        _emergency_stop()
+        message = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        raise RuntimeError(
+            f"Restore failed; previous state is preserved in {snapshot_path}, "
+            f"backup {backup_id} remains intact. Manual recovery required: {message}") from None
+
+
+def backup_action(root, sha, reason):
+    require(re.fullmatch(SHA, sha), "Invalid backup revision")
+    environment(root)
+    live = _backup_inventory(root)
+    if "bb" in live and live["bb"]["State"]["Running"]:
+        if "bb-security" in live and live["bb-security"]["State"]["Running"]:
+            docker("exec", "bb-security", "/entrypoint.sh", "check")
+        check_auth()
+        idle()
+    return _create_backup(root, reason=reason, sha=sha, check_healthy=False,
+                          verify_services=True)
+
+
+def main(action, path, sha, *extra):
     os.umask(0o077)
     root = Path(path)
-    require(action in ("plan", "deploy", "rollback", "recover", "status", "migrate-worker") and re.fullmatch(SHA, sha),
-            "Invalid action or revision")
+    require(action in ("plan", "deploy", "rollback", "recover", "status",
+                       "migrate-worker", "backup", "restore")
+            and re.fullmatch(SHA, sha), "Invalid action or revision")
     require(root.is_absolute() and root != Path("/") and root.resolve(strict=True) == root
             and root.is_dir() and root.stat().st_uid == os.geteuid()
             and not root.stat().st_mode & 0o077, "Expected private deployment directory")
-    for child in ("data", "engine", "config", "releases"):
+    for child in ("data", "engine", "config", "releases", "backups"):
         require(not (root / child).is_symlink(), "Unexpected symlink in deployment root")
-    require((root / "data").is_dir(), "Prepare a private data/ directory for UID 1000")
+    if action not in ("backup", "restore"):
+        require((root / "data").is_dir(), "Prepare a private data/ directory for UID 1000")
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with tempfile.TemporaryDirectory(dir=root) as tmp:
-            deploy(root, action, sha, Path(tmp))
+            if action == "backup":
+                require(len(extra) <= 1, "Usage: backup [reason]")
+                reason = _backup_reason(extra[0]) if extra else "manual"
+                backup_id = backup_action(root, sha, reason)
+                print(f"Backup {backup_id}", flush=True)
+            elif action == "restore":
+                require(len(extra) == 1, "Usage: restore BACKUP-ID")
+                restore_action(root, extra[0], sha)
+            else:
+                deploy(root, action, sha, Path(tmp))
     finally:
         os.close(fd)
 

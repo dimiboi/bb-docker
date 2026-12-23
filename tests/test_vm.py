@@ -96,7 +96,7 @@ class VMTests(unittest.TestCase):
                 vm.start()
                 args = execute.call_args.args[0]
                 self.assertEqual("--cpus=2" in args, actions == "true")
-                self.assertEqual("--memory=5" in args, actions == "true")
+                self.assertEqual("--memory=6" in args, actions == "true")
                 self.assertNotIn("GITHUB_TOKEN", execute.call_args.kwargs["env"])
                 self.assertEqual(args[-1], str(run.HERE / "debian.yaml"))
 

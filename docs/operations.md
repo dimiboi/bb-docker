@@ -10,6 +10,8 @@ The host needs Python 3.9 or newer, Bash, curl, tar, gzip, sha256sum, access to 
 
 Store host overrides in mode-0600 files under `config/` in that root. [`bb.env`](../config/bb.env.example) is optional and accepts the worker label, app URL and resource settings. [`engine.env`](../config/engine.env.example) enables the [optional development engine](development-engine.md#enable-the-engine-with-ssh-deployment). Deployment supplies the absolute data and server TLS mount paths, the Docker socket group and the bridge subnet.
 
+Deployment creates a verified pre-deploy backup under the deployment root's `backups/` directory before the first real mutation. `just plan`, `just status` and a no-op deploy do not create backups. The backup briefly quiesces and restarts the live services unchanged, then deployment rechecks idle state and worker identity before continuing. A failed backup aborts before any release or container change.
+
 For example, an operator deploying to the SSH alias `dev-host` would put these two lines in `.deploy.env` on their own computer.
 
 ```dotenv
@@ -29,6 +31,8 @@ Once the host is prepared, make changes in your local checkout. Test and commit 
 | `just rollback` | Reapplies the previous successful release using retained images. |
 | `just recover` | Restores the currently verified release after a failed deployment. |
 | `just migrate-worker` | Applies the release, backs up a compatible legacy home, verifies its volume and rebuilds the worker. |
+| `just backup [reason]` | Creates and verifies a full-state backup under `/volume1/docker/bb/backups/` (or the configured root's `backups/`). |
+| `just restore <backup-id>` | Restores one exact verified backup after preserving the current broken state. A full restore discards all later changes. |
 
 Plan, deploy and migrate-worker send a Git archive of the commit. Keep credentials, private configuration, TLS keys and runtime state out of commits. An idle check blocks service changes when threads are active or queued, including hidden threads. Deployment interruption can leave services partially updated while release pointers remain unchanged. For interrupted home moves follow [migration recovery](#worker-home-migration). For ordinary upgrades inspect `just status`, then use `just recover` to restore the current verified release. On a first install with no verified release, inspect the failure and retry the same commit once the cause is resolved. A successful setup can be resumed when the private `releases/setup.json` matches the commit and the completed setup container’s image. Preserve the setup container and data directory on failure. Keep new work paused throughout the maintenance window and check status afterward.
 
@@ -36,10 +40,11 @@ Plan, deploy and migrate-worker send a Git archive of the commit. Keep credentia
 
 A fresh deployment manages the worker by default. Set `BB_MANAGE_WORKER=0` in the host’s private `config/bb.env` before first deploy to run controller-only. Existing installations keep their current worker unmanaged until you set `BB_MANAGE_WORKER=1`. Once a managed release succeeds, deployment refuses to abandon the worker.
 
-- [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, enables the built-in Browser Automation plugin and seeds the Claude launcher. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
+- [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, the server-wide `idleProviderSessionTimeoutMinutes` to 10, enables the built-in Browser Automation plugin, seeds the Claude launcher and sets managed concurrency to global 1 with every host override cleared. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
 - BB masks the launcher value. Deployment verifies the managed row and note. A changed value with an unchanged note is invisible to status. An unmarked existing row blocks adoption. Review it privately and explicitly set the intended non-secret value and note through BB before retrying.
 - The deployer checks BB 0.52.0 and requires Browser Automation to be running. The controller maintains a marked [instructions block](../config/worker-agents.md) in `/home/node/.bb/AGENTS.md`. Personal text outside the block stays intact.
-- [BB Box settings](../config/box.json) select the image and sandbox. A conflicting configuration revision stops the deploy. Run `just plan` again. The other BB settings use read, compare and write, so avoid concurrent edits.
+- [BB Box settings](../config/box.json) select the image, sandbox, 4608 MiB host reserve and two-core, 3 GiB worker preset. Deployment reconciles size drift by resizing the existing worker through its stable box ID without `--restart` or `--force`, and verifies the new size after creation or rebuild. A conflicting configuration revision stops the deploy. Run `just plan` again. The other BB settings use read, compare and write, so avoid concurrent edits.
+- Concurrency uses `bb concurrency-limit status --json` to detect drift whenever the global limit differs from 1 or any host override exists, regardless of host ID. Deployment clears each override with `bb concurrency-limit host <host-id> auto` and sets `bb concurrency-limit global 1`. A second run performs no commands. `idleProviderSessionTimeoutMinutes` applies server-wide to every enrolled machine and session.
 
 If adopting a reviewed launcher row, use the following command on the host. This replaces its value. Update the declaration first if the intended path differs.
 
@@ -84,15 +89,17 @@ Size the worker for the commands that run together. An editor, a compiler and tw
 | Component | Memory limit | CPU limit | Where to change it |
 | --- | ---: | ---: | --- |
 | Controller and setup, each | 1280 MiB | 1.5 | [BB_MEMORY](../config/bb.env.example) |
-| Persistent worker | 2 GiB | 2 | [BB Box preset](../config/box.json) |
+| Persistent worker | 3 GiB | 2 | [BB Box preset](../config/box.json) |
 | Each policy loader | 64 MiB | Host default | Its Compose project |
 | Development engine and all test containers | 1 GiB | 1.5 | [Engine Compose](../engine/docker-compose.yaml) |
 
-These example limits cap consumption. Actual idle use varies. The worker preset applies when creating a machine. Editing the example file does not resize a running worker.
+These example limits cap consumption. Actual idle use varies. The worker preset applies when creating a machine, and deployment now reconciles size drift on an existing worker through BB Box without `--restart` or `--force`. A resize that reports a required restart fails with an explicit message instead of restarting the worker implicitly.
+
+The default one-box budget uses a 4608 MiB reserve: controller 1280 MiB + development engine 1024 MiB + about 1280 MiB for the other NAS containers + about 1024 MiB for host userland and safety margin. Worker 3072 MiB + reserve 4608 MiB = 7680 MiB host memory; this is an OOM ceiling, not an expected allocation. Leave swap disabled (`MemorySwap == Memory`). `BB_WORKER_RESERVE_MIB` in the host's `config/bb.env` overrides `reserve-memory-mib` from `config/box.json`; the effective reserve is printed by plan, status and apply. Keep the override explicit and review it when sizing the host.
 
 Set `BB_MEMORY` in the host’s `config/bb.env` for SSH deployments or in `.env` for manual Compose. Leave `BB_MEMORY_SWAP` unset to keep the combined memory and swap limit equal to `BB_MEMORY`, which disables swap for the controller and setup. Explicit overrides take precedence over the defaults.
 
-Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 5500 MiB reserve. Set `BB_WORKER_RESERVE_MIB` in `config/bb.env` to leave room for the host and other services. The concurrency plugin separately limits active turns. Start with one active turn and measure memory pressure during a representative build before increasing concurrency.
+Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 4608 MiB reserve; `BB_WORKER_RESERVE_MIB` in `config/bb.env` overrides it. The controller sets the concurrency plugin to global 1 and clears all host overrides; start with one active turn and measure memory pressure (`memory.current`, `memory.peak`, provider RSS, `MemAvailable`, and worker `memory.events` OOM counters) during a representative build before raising concurrency in a separate reviewed change. The managed idle provider session timeout is 10 minutes and applies server-wide.
 
 ## Check the layers in order
 
@@ -140,6 +147,30 @@ For managed workers, [the build script](../worker/build.sh) verifies the fork ar
 
 For a legacy installation still using the [older fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8), check out that revision separately on the Docker host. Review `setup/docker/build.sh` before running it. It may prune old build cache when disk space is low. From that checkout, `bash setup/docker/build.sh linux` builds the Linux target and leaves the BB app download to enrollment. If using `--bb-url` to include the app during the build, the URL must be reachable by both the script and the build container. Host loopback normally points at a different machine inside the build. Verify the resulting tag and run Doctor.
 
+## Backup and restore
+
+`just backup [reason]` creates `/volume1/docker/bb/backups/<UTC>-<reason>/` (using the configured deployment root's `backups/` directory) on the persistent deployment volume, never `/tmp`. The directory is private (`0700` files and directories), written through a private staging directory and published only after complete verification. It contains `manifest.json`, `SHA256SUMS`, `RESTORE.md`, verified gzip-compressed component archives (`.tar.gz`) for controller `data/` (captured while `bb` is stopped), `config/`, engine TLS `engine/server/` and `engine/issuer/`, `releases/` metadata and current/previous pointers, worker home volume `bbbox-<box-id>-home`, `bb-engine_data` when present, and a compressed `images.tar.gz` from `docker save` for the current and previous release/worker images. Volume sizes are measured through the read-only helper container so host mountpoint permissions do not understate the free-space preflight. `backups/`, `migrations/` and maintenance directories are excluded from recursive captures. Manifests record paths, volume names/labels, IDs/tags and identity metadata without secret values.
+
+A manual backup runs the same read-only deployment checks and idle validation when the controller is reachable, checks free space before stopping anything, then stops the worker through BB Box, the engine and the controller in that order, captures and verifies every archive (including volume readback), and restarts loaders/controller, worker and engine in safe order before reporting the backup ID. A failed capture restarts what it stopped and leaves no staging directory advertised as a backup.
+
+`just restore <backup-id>` requires the exact backup ID and validates permissions, manifest schema, `SHA256SUMS`, all archive paths and archive integrity before any destructive change. Before overwriting, it preserves the current broken state in a private `backups/<UTC>-pre-restore-<id>/` snapshot using the same verified capture helpers; if that preservation fails, restore fails closed and leaves the backup and current state untouched. Restore then stops controller, worker and engine, restores images, releases metadata and pointers atomically, config/TLS, data with numeric ownership, and volumes with numeric owners, xattrs and ACLs (allowing only the UGOS archive-bit addition on readback; recreating absent volumes with recorded labels). It recreates the security loader, policy loader, controller and engine services from the restored release and images, reconciles or rebuilds the worker to the manifest worker image through BB Box, and verifies health, required sign-in, SQLite integrity (accepting both controller module layouts), BB machine identity/enrollment, worker home labels/mount/files and rootless engine access.
+
+**A full restore discards all changes made after that backup.** Confirm the backup ID before running. `just rollback` remains the fast release rollback and does not restore data; `just restore` is the explicit full-state recovery path. If restore fails midway, keep the reported pre-restore snapshot path and partial state for manual recovery; do not delete the preserved snapshot or backup.
+
+Backups are not pruned automatically, and every real deployment creates a pre-deploy backup. Monitor free space under the persistent deployment root and deliberately remove old verified backup directories after a deployment has been verified, keeping at least the latest manual safety backup and the verified pre-deploy backup for the current release. Prefer pruning old automatic `pre-deploy-*` backups over manual or pre-restore snapshots, never delete a backup you are relying on for rollback/recovery, and check `manifest.json`/`SHA256SUMS` before deleting anything unexpected.
+
+Rollback commands for managed controller settings:
+
+```sh
+docker exec bb bb settings general idleProviderSessionTimeoutMinutes 30
+docker exec bb bb settings show --json
+docker exec bb bb concurrency-limit status --json
+docker exec bb bb concurrency-limit global 6
+docker exec bb bb concurrency-limit host <previous-host-id> 6
+```
+
+Use the host ID from the live status output (do not hardcode one), then verify with `bb concurrency-limit status --json`.
+
 ## What to back up
 
 | State | Where it lives | Recovery implications |
@@ -150,7 +181,7 @@ For a legacy installation still using the [older fork](https://github.com/dimibo
 | Development TLS identity | `engine/issuer/`, `engine/server/` and the worker's `~/.docker` | Protect the CA offline. The issuer key must never be mounted into the engine. |
 | Deployment settings | Host `config/` for SSH deployments, or `.env` and optional `engine/.env` for manual Compose | Keep private copies of the settings and any local Compose or policy edits. |
 
-**Managed workers cannot use BB Box snapshots.** Follow the pinned [home volume backup and restore procedure](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/docs/guide/home-volume.md#back-up-and-restore-a-home-volume). Run BB commands through `docker exec bb bb` and Docker commands on the host. Confirm the mounted volume and its labels, stop the box, archive it read-only and test extraction into an empty scratch volume. Compare contents, modes and numeric owners before relying on the backup. Keep the archive private. For restore, preserve any newer data first, restore into the empty, correctly labelled volume while the box is stopped, then start it and verify enrollment, files and engine access.
+**Managed workers cannot use BB Box snapshots.** Use `just backup` for the repository-owned verified capture of the worker home, controller data, TLS, releases, engine volume and images, or follow the pinned [home volume backup and restore procedure](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/docs/guide/home-volume.md#back-up-and-restore-a-home-volume). Run BB commands through `docker exec bb bb` and Docker commands on the host. Confirm the mounted volume and its labels, stop the box, archive it read-only and test extraction into an empty scratch volume. Compare contents, modes and numeric owners before relying on the backup. Keep the archive private. For restore, preserve any newer data first, restore into the empty, correctly labelled volume while the box is stopped, then start it and verify enrollment, files and engine access.
 
 **Legacy writable-layer workers only.** The box name and the BB machine display name can diverge after a rename. Check `bb box machines` before using a name in snapshot commands. To preview a snapshot's impact without taking it, run `docker exec bb bb box snapshot take dev-box --machine --check`. Remove `--check` only when ready for a pause. A restore replaces the worker disk. Preserve newer changes first and make sure no active thread depends on the worker.
 

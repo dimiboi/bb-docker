@@ -4,7 +4,7 @@ set -euo pipefail
 
 test "$(id -un)" = box
 export HOME=/home/box
-export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/fnm/aliases/default/bin:/usr/local/bin:/usr/bin:/bin"
 test -x /usr/local/sbin/bb-box-start
 test -x /usr/local/libexec/bb-box/fork-hold
 test -s /usr/share/bb-box/image.json
@@ -14,6 +14,7 @@ for tool in codex claude pi; do
     [[ $binary == "$HOME/"* && -O $binary && -x $binary ]]
     "$tool" --version </dev/null
 done
+command -v bb >/dev/null
 test -x /usr/local/bin/claude-bb
 test "$(stat -c '%u:%a' /usr/local/bin/claude-bb)" = 0:755
 test "$(stat -c '%u:%a' /usr/local/bin/docker)" = 0:755
@@ -22,8 +23,73 @@ test ! -S /var/run/docker.sock
 /usr/local/bin/docker compose version
 /usr/local/bin/docker buildx version
 
-test "$(command -v openspec)" = /usr/local/bin/openspec
-test "$(openspec --version)" = 2.3.0
+# BB's daemon and CLI stay on the bundled Node 24 runtime.
+test "$(/usr/local/bin/node --version)" = v24.21.0
+case "$(readlink -f /usr/local/bin/node)" in
+    /opt/bb-box-tools/node-24.21.0/*) ;;
+    *) echo "Unexpected BB Node runtime" >&2; exit 1 ;;
+esac
+
+test "$(/usr/local/bin/fnm --version)" = "fnm 1.39.0"
+test ! -L /usr/local/bin/fnm
+grep -Fxq 'export FNM_DIR=/opt/fnm' /usr/local/bin/fnm
+test -x /opt/fnm/bin/fnm
+test -x /opt/fnm/aliases/default/bin/node
+test ! -w /opt/fnm
+test "$(/opt/fnm/aliases/default/bin/node --version)" = v26.15.1
+if [[ -e $HOME/.local/share/fnm ]]; then
+    echo "Reported unmanaged user fnm copy at $HOME/.local/share/fnm; authoritative fnm is /opt/fnm"
+fi
+for tool in node npm npx; do
+    link="$HOME/.local/bin/$tool"
+    expected="/opt/fnm/aliases/default/bin/$tool"
+    if [[ -e $link || -L $link ]]; then
+        if [[ ! -L $link || $(readlink "$link") != "$expected" ]]; then
+            echo "Reported existing user $tool at $link; expected link to $expected" >&2
+        fi
+    else
+        echo "Missing managed $tool link at $link" >&2
+        exit 1
+    fi
+done
+agent_path="$HOME/.local/bin:$HOME/.npm-global/bin:/opt/fnm/aliases/default/bin:/usr/local/bin:/usr/bin:/bin"
+for shell_args in "bash -lc" "sh -c"; do
+    read -r -a invoke <<<"$shell_args"
+    env -i HOME="$HOME" USER=box LOGNAME=box SHELL=/bin/bash LANG=C PATH="$agent_path" \
+        "${invoke[@]}" '
+set -eu
+test "$(command -v node)" = "$HOME/.local/bin/node"
+case "$(readlink -f "$HOME/.local/bin/node")" in
+    /opt/fnm/*) ;;
+    *) echo "Node does not resolve under /opt/fnm" >&2; exit 1 ;;
+esac
+case "$(readlink -f "$HOME/.local/bin/node")" in
+    "$HOME/.local/share/fnm"/*) echo "Node uses the unmanaged home fnm copy" >&2; exit 1 ;;
+esac
+test "$(node --version)" = v26.15.1
+test "$(npm --version)" != ""
+test "$(npm config get prefix)" = /home/box/.npm-global
+test "$(npm config get globalconfig)" = /opt/fnm/node-versions/v26.15.1/installation/etc/npmrc
+npm_global=$(npm ls -g --depth=0 </dev/null)
+grep -Fq "@fission-ai/openspec@2.3.0" <<<"$npm_global"
+grep -Eq "(^|/)pi@|pi-coding-agent@" <<<"$npm_global"
+'
+done
+env -i HOME="$HOME" USER=box LOGNAME=box SHELL=/bin/bash LANG=C PATH="$agent_path" sh -c '
+set -eu
+test -z "${FNM_DIR:-}"
+test "$(fnm --version)" = "fnm 1.39.0"
+list=$(fnm list)
+grep -Fq "v26.15.1" <<<"$list"
+grep -Eq "v26.15.1.*default|default.*v26.15.1" <<<"$list"
+'
+
+test "$(/usr/local/bin/openspec --version)" = 2.3.0
+visible_openspec=$(command -v openspec || true)
+if [[ -n $visible_openspec && $visible_openspec != /usr/local/bin/openspec ]]; then
+    version=$("$visible_openspec" --version 2>/dev/null || echo unavailable)
+    echo "Reported OpenSpec shadow at $visible_openspec ($version); authoritative binary is /usr/local/bin/openspec" >&2
+fi
 skills=/usr/local/share/openspec/skills
 for skill in openspec openspec-{propose,explore,new-change,continue-change,apply-change,update-change,sync-specs,archive-change,verify-change}; do
     test -s "$skills/$skill/SKILL.md"

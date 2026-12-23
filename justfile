@@ -33,6 +33,14 @@ recover:
 migrate-worker:
     python3 scripts/deploy.py migrate-worker
 
+# Create and verify a full-state backup on the host.
+backup reason="manual":
+    python3 scripts/deploy.py backup "{{reason}}"
+
+# Restore a verified backup by its exact ID. Discards later changes.
+restore backup_id:
+    python3 scripts/deploy.py restore "{{backup_id}}"
+
 # Run the production worker image upgrade and recovery suite in a disposable guest.
 e2e-full:
     python3 -m vm.run e2e-full

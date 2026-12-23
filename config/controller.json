@@ -1,11 +1,15 @@
 {
   "generalSettings": {
-    "machineServerUrl": "http://bb.local:38886"
+    "machineServerUrl": "http://bb.local:38886",
+    "idleProviderSessionTimeoutMinutes": 10
   },
   "plugins": {
     "browser-automation": "builtin:browser-automation"
   },
   "machineEnvironment": {
     "BB_CLAUDE_CODE_EXECUTABLE": "/usr/local/bin/claude-bb"
+  },
+  "concurrency": {
+    "global": 1
   }
 }

@@ -7,6 +7,7 @@ LABEL org.opencontainers.image.base.name="https://github.com/dimiboi/bb-box" \
 
 RUN --mount=type=bind,source=worker,target=/mnt/worker \
     bash /mnt/worker/chrome.sh "$TARGETARCH" \
+ && bash /mnt/worker/fnm-node.sh "$TARGETARCH" \
  && bash /mnt/worker/openspec-skills.sh \
  && install -D -m 0644 /mnt/worker/codex-requirements.toml /etc/codex/requirements.toml \
  && echo synthetic >/etc/bb-sandbox-canary \

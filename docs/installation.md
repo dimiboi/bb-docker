@@ -45,7 +45,7 @@ Read [the security model](security.md) before granting the controller its socket
 | `.env` | Set `DOCKER_SOCKET_GID` to the numeric group ID of the host Docker socket. See [the BB settings example](../config/bb.env.example) for resource and app URL overrides. Leave `BB_BOX_ID` unset until the worker exists. |
 | [docker-compose.yaml](../docker-compose.yaml) | Check that the fixed container names and loopback port 38886 are unused. |
 | `data/` | Create this directory for the image's `node` user, UID 1000. Use mode 0700. Check filesystem ACLs and any user namespace remapping. |
-| [box.example.json](box.example.json) | Review the one-box limit, 5500 MiB memory reserve and two-core, 2 GiB preset. The network must be the one created below. |
+| [box.example.json](box.example.json) | Review the one-box limit, 4608 MiB memory reserve and two-core, 3 GiB preset. The network must be the one created below. |
 
 The [Dockerfile](../Dockerfile) installs the controller with `npm ci` from the [reviewed lockfile](../controller/package-lock.json). Compose builds use the default Docker network. To check a host’s builder without cached layers, run `docker compose -p bb build --no-cache setup bb-security` after preparing the environment below. For the engine, run `docker compose -p bb-engine build --no-cache engine` from the prepared engine directory. If resolution fails, check DNS and firewall access from the build network before retrying.
 
@@ -116,7 +116,7 @@ docker exec bb bb box config apply /tmp/box.example.json
 docker exec bb bb box images list
 ```
 
-The example points at `/etc/bb-box/seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false. Verify these values before creating a machine.
+The example points at `/etc/bb-box/browser-seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false. Verify these values before creating a machine.
 
 ### Build the Linux image
 

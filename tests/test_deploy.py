@@ -21,6 +21,11 @@ SERVICES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb"}
 TAGS = {"bb-security": "fixture/loader:1", "setup": "fixture/bb:1", "bb": "fixture/bb:1"}
 
 
+def stat_mode(path):
+    import stat
+    return stat.S_IMODE(path.stat().st_mode)
+
+
 def fake_command(executable, args):
     """Simulate git inputs, SSH's argv/stdin handoff and a persistent Docker daemon."""
     work = Path(os.environ["DEPLOY_FIXTURE"])
@@ -117,7 +122,77 @@ def fake_command(executable, args):
                 loader["Mounts"] = [dict(Destination="/aa/.load", Type="bind", RW=True,
                                          Source="/sys/kernel/security/apparmor/.load")]
     elif args[:2] == ["image", "inspect"]:
-        print(tags[args[-1]])
+        if len(args) >= 3 and args[2] == "--format":
+            print(tags[args[-1]])
+        else:
+            image_id = args[2]
+            if not image_id.startswith("sha256:"):
+                image_id = tags[image_id]
+            repo_tags = [tag for tag, value in tags.items() if value == image_id]
+            print(json.dumps([{"Id": image_id, "RepoTags": repo_tags, "Size": 1024}]))
+    elif args[0] == "save":
+        assert args[1] == "-o", args
+        if state.get("fail_save"):
+            state_file.write_text(json.dumps(state))
+            sys.exit(1)
+        output = Path(args[2])
+        rows, seen = [], set()
+        for reference in args[3:]:
+            image_id = reference if reference.startswith("sha256:") else tags[reference]
+            if image_id in seen:
+                continue
+            seen.add(image_id)
+            hex_id = image_id.split(":", 1)[1]
+            rows.append({"Config": hex_id + ".json",
+                         "RepoTags": [tag for tag, value in tags.items() if value == image_id],
+                         "Layers": []})
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            manifest_bytes = json.dumps(rows).encode()
+            item = tarfile.TarInfo("manifest.json")
+            item.size = len(manifest_bytes)
+            archive.addfile(item, io.BytesIO(manifest_bytes))
+            for row in rows:
+                config = b"{}"
+                item = tarfile.TarInfo(row["Config"])
+                item.size = len(config)
+                archive.addfile(item, io.BytesIO(config))
+        output.write_bytes(buffer.getvalue())
+    elif args[:2] == ["volume", "inspect"]:
+        name = args[2]
+        if name != "bbbox-fixture-home" or WORKER not in containers:
+            sys.stderr.write("Error: no such volume\n")
+            sys.exit(1)
+        labels = containers[WORKER]["Config"]["Labels"]
+        print(json.dumps([{"Name": name, "Labels": {
+            "bbbox.box": labels["bbbox.box"], "bbbox.install": labels["bbbox.install"],
+            "bbbox.home": "true"}}]))
+    elif args[:2] == ["volume", "create"]:
+        return
+    elif args[0] == "run":
+        if "du -sb" in args[-1]:
+            sys.stdout.buffer.write(b"1024\t.\n")
+        else:
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                root = tarfile.TarInfo(".")
+                root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o700, 1000, 1000
+                archive.addfile(root)
+                data = b"worker-home\n"
+                item = tarfile.TarInfo("./marker")
+                item.size, item.mode, item.uid, item.gid = len(data), 0o600, 1000, 1000
+                archive.addfile(item, io.BytesIO(data))
+            sys.stdout.buffer.write(buffer.getvalue())
+    elif args[0] == "stop":
+        container = containers.get(args[-1])
+        if container:
+            container["State"]["Running"] = False
+            container["State"]["Status"] = "exited"
+    elif args[0] == "start":
+        container = containers.get(args[-1])
+        if container:
+            container["State"]["Running"] = True
+            container["State"]["Status"] = "running"
     elif args[:2] == ["image", "tag"]:
         _, _, image, tag = args
         assert image in tags.values() or any(c.get("Image") == image for c in containers.values())
@@ -136,6 +211,23 @@ def fake_command(executable, args):
         print(json.dumps([containers[args[1]]]))
     elif args[:5] == ["exec", "bb", "bb", "thread", "list"]:
         print(json.dumps(state["threads"].get(args[-1], [])))
+    elif args[:6] == ["exec", "bb", "bb", "box", "machines", "--json"]:
+        rows = [] if WORKER not in containers else [{
+            "id": "fixture", "name": "dev-box", "kind": "linux", "provider": "Docker",
+            "state": "ready", "enrol": {"hostId": "host-fixture", "state": "enrolled"},
+            "sizeNow": {"cores": 2, "memoryGiB": 3}}]
+        print(json.dumps(rows))
+    elif args[:6] == ["exec", "bb", "bb", "machine", "list", "--json"]:
+        print(json.dumps([{"id": "host-fixture", "name": "dev-box",
+                           "machineProviderId": "bb-box", "status": "connected"}]))
+    elif args[:6] == ["exec", "bb", "bb", "box", "stop", "fixture"]:
+        assert containers["bb"]["State"]["Running"]
+        if WORKER in containers:
+            containers[WORKER]["State"].update(Running=False, Status="exited")
+    elif args[:6] == ["exec", "bb", "bb", "box", "start", "fixture"]:
+        assert containers["bb"]["State"]["Running"]
+        if WORKER in containers:
+            containers[WORKER]["State"].update(Running=True, Status="running")
     elif args[:5] == ["exec", "bb", "bb", "access", "require-sign-in"]:
         print('{"requireSignIn":true}')
     elif args[:3] == ["exec", "bb", "cat"]:
@@ -169,7 +261,7 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("deploy.py", "host.py"):
+        for name in ("deploy.py", "archive.py", "host.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         for name in ("git", "ssh", "docker"):
             stub = self.work / name
@@ -202,8 +294,8 @@ class DeploymentTests(unittest.TestCase):
                 member = tarfile.TarInfo("data/fixture")
                 release.addfile(member, io.BytesIO())
 
-    def run_action(self, action, error=None):
-        result = subprocess.run([sys.executable, "scripts/deploy.py", action], cwd=self.work,
+    def run_action(self, action, error=None, *extra):
+        result = subprocess.run([sys.executable, "scripts/deploy.py", action, *extra], cwd=self.work,
                                 env=self.env, capture_output=True, text=True, timeout=30)
         if error is None:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -217,11 +309,19 @@ class DeploymentTests(unittest.TestCase):
 
     def add_worker(self):
         state = self.state()
+        image = "sha256:" + "d" * 64
+        state["tags"]["fixture/worker:1"] = image
         state["containers"][WORKER] = {
-            "Config": {"Labels": {"bbbox.box": "fixture"}},
-            "Name": "/bbbox-fixture", "State": {"Running": True},
-            "AppArmorProfile": "bb-box-nested-v1", "HostConfig": {"Privileged": False},
+            "Id": WORKER, "Image": image,
+            "Config": {"Labels": {"bbbox.box": "fixture", "bbbox.install": "install-fixture",
+                                  "bbbox.name": "dev-box", "bbbox.kind": "linux",
+                                  "bbbox.backend": "docker"}},
+            "Name": "/bbbox-fixture", "State": {"Status": "running", "Running": True},
+            "AppArmorProfile": "bb-box-nested-v1",
+            "HostConfig": {"Privileged": False, "NetworkMode": "bb_default"},
             "NetworkSettings": {"Networks": {"bb_default": {}}},
+            "Mounts": [{"Destination": "/home/box", "Type": "volume",
+                        "Name": "bbbox-fixture-home", "RW": True}],
         }
         self.set_state(state)
 
@@ -424,6 +524,48 @@ class DeploymentTests(unittest.TestCase):
         self.run_action("rollback")
         self.assertEqual(self.pointer("current"), SECOND)
         self.assertEqual(self.pointer("previous"), THIRD)
+
+    def test_deploy_backup_gate_noop_manual_and_failure_abort(self):
+        self.revision(FIRST)
+        self.run_action("plan")
+        self.assertFalse((self.host / "backups").exists())
+        self.run_action("deploy")
+        backups = sorted((self.host / "backups").iterdir())
+        self.assertEqual(len(backups), 1)
+        backup = backups[0]
+        self.assertRegex(backup.name, r"^\d{8}T\d{6}Z-pre-deploy-aaaaaaa$")
+        self.assertEqual(stat_mode(backup), 0o700)
+        for name in ("manifest.json", "SHA256SUMS", "RESTORE.md"):
+            self.assertTrue((backup / name).is_file())
+            self.assertEqual(stat_mode(backup / name), 0o600)
+        self.run_action("status")
+        self.assertEqual(sorted((self.host / "backups").iterdir()), backups)
+        self.run_action("deploy")
+        self.assertEqual(sorted((self.host / "backups").iterdir()), backups)
+        self.add_worker()
+        self.run_action("deploy")
+        backups = sorted((self.host / "backups").iterdir())
+        self.assertEqual(len(backups), 2)
+        self.run_action("deploy")
+        self.assertEqual(sorted((self.host / "backups").iterdir()), backups)
+        self.run_action("backup", None, "My Reason")
+        names = sorted(path.name for path in (self.host / "backups").iterdir())
+        self.assertEqual(len(names), 3)
+        self.assertRegex(names[-1], r"^\d{8}T\d{6}Z-my-reason$")
+        self.run_action("restore", "restore requires one exact backup ID", "../escape")
+
+        self.revision(SECOND, change_loader=True)
+        baseline = self.state()
+        state = self.state()
+        state["fail_save"] = True
+        self.set_state(state)
+        self.run_action("deploy", "failed (1)")
+        after = self.state()
+        self.assertEqual(after["containers"], baseline["containers"])
+        self.assertEqual(self.pointer("current"), FIRST)
+        self.assertFalse((self.host / "releases" / SECOND).exists())
+        self.assertNotIn(".staging-", " ".join(
+            path.name for path in (self.host / "backups").iterdir()))
 
     def test_refuses_active_second_page_and_private_archive(self):
         self.revision(FIRST)

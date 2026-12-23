@@ -38,8 +38,9 @@ fields["home-volume"] = False
 # Leave room for the worker if the example reserve exceeds the guest capacity.
 with open("/proc/meminfo") as info:
     memory_mib = int(info.readline().split()[1]) // 1024
-if memory_mib < fields["reserve-memory-mib"] + cfg["kinds"]["linux"]["presets"]["small"]["memoryMiB"]:
-    fields["reserve-memory-mib"] = 2048
+preset_memory = cfg["kinds"]["linux"]["presets"]["small"]["memoryMiB"]
+if memory_mib < fields["reserve-memory-mib"] + preset_memory:
+    fields["reserve-memory-mib"] = min(1024, max(0, memory_mib - preset_memory))
 json.dump(cfg, sys.stdout)' <current/docs/box.example.json |
             docker exec -i bb sh -ec 'cat >/tmp/box.json'
         bb box config check /tmp/box.json

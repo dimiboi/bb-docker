@@ -26,7 +26,14 @@ NOTE = "Managed by bb-docker. Expected value: " + LAUNCHER
 class ControllerTests(unittest.TestCase):
     def setUp(self):
         self.version = b"0.52.0\n"
-        self.settings = {"machineServerUrl": None, "telemetryEnabled": False}
+        self.settings = {"machineServerUrl": None, "telemetryEnabled": False,
+                         "idleProviderSessionTimeoutMinutes": 30}
+        self.concurrency = {
+            "globalLimit": 6,
+            "hostOverrides": [{"hostId": "host_fixture", "limit": 6}],
+            "hosts": [{"hostId": "host_fixture", "automaticLimit": 2,
+                       "effectiveLimit": 6, "override": 6}],
+        }
         self.plugins = [{"id": "owner-plugin", "source": "owner source", "enabled": False}]
         self.variables = [{"name": "OWNER_TOKEN", "secret": True, "value": None, "note": None}]
         self.agent_drift = True
@@ -54,6 +61,8 @@ class ControllerTests(unittest.TestCase):
             return self.version
         if args == ("bb", "settings", "show", "--json"):
             return json.dumps({"generalSettings": self.settings}).encode()
+        if args == ("bb", "concurrency-limit", "status", "--json"):
+            return json.dumps(self.concurrency).encode()
         if args == ("bb", "plugin", "list", "--json"):
             return json.dumps({"plugins": self.plugins}).encode()
         if args == ("bb", "machine", "env", "list", "--json"):
@@ -73,6 +82,29 @@ class ControllerTests(unittest.TestCase):
         if args == ("bb", "settings", "general", "machineServerUrl", URL):
             if not self.keep_url:
                 self.settings["machineServerUrl"] = URL
+        elif args == ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"):
+            self.settings["idleProviderSessionTimeoutMinutes"] = 10
+        elif args == ("bb", "concurrency-limit", "global", "1"):
+            self.concurrency["globalLimit"] = 1
+            for host in self.concurrency["hosts"]:
+                if host.get("override") is None:
+                    host["effectiveLimit"] = min(host["automaticLimit"], 1)
+        elif args[:4] == ("bb", "concurrency-limit", "host", "host_fixture") and args[4] == "auto":
+            self.concurrency["hostOverrides"] = []
+            for host in self.concurrency["hosts"]:
+                if host.get("hostId") == "host_fixture":
+                    host.pop("override", None)
+                    host["effectiveLimit"] = min(host["automaticLimit"],
+                                                 self.concurrency["globalLimit"])
+        elif args[:3] == ("bb", "concurrency-limit", "host") and args[-1] == "auto":
+            host_id = args[3]
+            self.concurrency["hostOverrides"] = [
+                row for row in self.concurrency["hostOverrides"] if row["hostId"] != host_id]
+            for host in self.concurrency["hosts"]:
+                if host.get("hostId") == host_id:
+                    host.pop("override", None)
+                    host["effectiveLimit"] = min(host["automaticLimit"],
+                                                 self.concurrency["globalLimit"])
         elif args == ("bb", "plugin", "install", SOURCE, "--yes"):
             self.plugins.append({"id": "browser-automation", "source": SOURCE, "enabled": False})
             if self.add_foreign_env_on_install:
@@ -94,10 +126,13 @@ class ControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r"drift.*machineServerUrl.*AGENTS.md"):
             controller.converge(ROOT, status=True)
         self.assertTrue(controller.converge(ROOT, apply=True))
-        self.assertEqual(len(self.writes), 5)
+        self.assertEqual(len(self.writes), 8)
         self.assertFalse(controller.converge(ROOT, apply=True))
         self.assertFalse(controller.converge(ROOT, status=True))
-        self.assertEqual(len(self.writes), 5)
+        self.assertEqual(len(self.writes), 8)
+        self.assertEqual(self.settings["idleProviderSessionTimeoutMinutes"], 10)
+        self.assertEqual(self.concurrency["globalLimit"], 1)
+        self.assertEqual(self.concurrency["hostOverrides"], [])
         self.assertEqual(self.plugins[0]["id"], "owner-plugin")
         self.assertEqual(self.variables[0]["name"], "OWNER_TOKEN")
         self.assertFalse(self.settings["telemetryEnabled"])
@@ -151,9 +186,108 @@ class ControllerTests(unittest.TestCase):
             controller.converge(ROOT, apply=True)
         self.assertEqual(self.writes, [
             ("bb", "settings", "general", "machineServerUrl", URL),
+            ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"),
             ("bb", "plugin", "install", SOURCE, "--yes"),
             ("bb", "plugin", "enable", "browser-automation"),
         ])
+
+    def test_idle_timeout_and_any_host_override_are_reconciled(self):
+        controller.converge(ROOT, apply=True)
+        self.writes.clear()
+        self.settings["idleProviderSessionTimeoutMinutes"] = 30
+        self.concurrency = {
+            "globalLimit": 1,
+            "hostOverrides": [{"hostId": "host_other", "limit": 4}],
+            "hosts": [{"hostId": "host_other", "automaticLimit": 2,
+                       "effectiveLimit": 4, "override": 4}],
+        }
+        with self.assertRaisesRegex(RuntimeError, r"drift.*idleProviderSessionTimeoutMinutes"):
+            controller.converge(ROOT, status=True)
+        self.assertTrue(controller.converge(ROOT, apply=True))
+        self.assertEqual(self.writes, [
+            ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"),
+            ("bb", "concurrency-limit", "host", "host_other", "auto"),
+        ])
+        self.assertEqual(self.settings["idleProviderSessionTimeoutMinutes"], 10)
+        self.assertEqual(self.concurrency["hostOverrides"], [])
+        self.writes.clear()
+        self.assertFalse(controller.converge(ROOT, apply=True))
+        self.assertEqual(self.writes, [])
+
+    def test_host_override_without_global_drift_still_reports_and_clears(self):
+        controller.converge(ROOT, apply=True)
+        self.writes.clear()
+        self.concurrency["hostOverrides"] = [{"hostId": "host_any", "limit": 3}]
+        self.concurrency["hosts"] = [
+            {"hostId": "host_any", "automaticLimit": 2, "effectiveLimit": 3, "override": 3}]
+        with self.assertRaisesRegex(RuntimeError, "host_override|host_any|drift"):
+            controller.converge(ROOT, status=True)
+        self.assertTrue(controller.converge(ROOT, apply=True))
+        self.assertEqual([args for args in self.writes if args[0] == "bb"],
+                         [("bb", "concurrency-limit", "host", "host_any", "auto")])
+
+    def test_malformed_concurrency_status_blocks_writes(self):
+        for value in (
+            {"globalLimit": "1", "hostOverrides": [], "hosts": []},
+            {"globalLimit": 1, "hostOverrides": [{"limit": 1}], "hosts": []},
+            {"globalLimit": 1, "hostOverrides": [], "hosts": [{"automaticLimit": 2}]},
+            {"globalLimit": 1, "hostOverrides": [], "hosts": [
+                {"automaticLimit": 2, "effectiveLimit": 2, "override": "2"}]},
+        ):
+            with self.subTest(value=value):
+                self.concurrency = value
+                with self.assertRaisesRegex(RuntimeError, "concurrency"):
+                    controller.converge(ROOT, apply=True)
+                self.assertEqual(self.writes, [])
+
+    def test_invalid_controller_configuration_is_rejected_before_writes(self):
+        base = json.loads((ROOT / "config/controller.json").read_text())
+        cases = []
+        for key, value in (("idleProviderSessionTimeoutMinutes", "10"),
+                           ("idleProviderSessionTimeoutMinutes", 15),
+                           ("idleProviderSessionTimeoutMinutes", True),
+                           ("idleProviderSessionTimeoutMinutes", 0.5)):
+            config = json.loads(json.dumps(base))
+            config["generalSettings"][key] = value
+            cases.append(config)
+        config = json.loads(json.dumps(base))
+        del config["generalSettings"]["idleProviderSessionTimeoutMinutes"]
+        cases.append(config)
+        for value in (0, -1, "1", True, 1.0):
+            config = json.loads(json.dumps(base))
+            config["concurrency"]["global"] = value
+            cases.append(config)
+        config = json.loads(json.dumps(base))
+        config["concurrency"]["hosts"] = {"host_fixture": 2}
+        cases.append(config)
+        config = json.loads(json.dumps(base))
+        config["unknown"] = True
+        cases.append(config)
+        config = json.loads(json.dumps(base))
+        config["generalSettings"]["unknown"] = True
+        cases.append(config)
+        config = json.loads(json.dumps(base))
+        config["machineEnvironment"]["unknown"] = "x"
+        cases.append(config)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "config").mkdir()
+            shutil.copyfile(ROOT / "config/worker-agents.md", src / "config/worker-agents.md")
+            for config in cases:
+                with self.subTest(config=config):
+                    (src / "config/controller.json").write_text(json.dumps(config))
+                    with self.assertRaisesRegex(RuntimeError, "Invalid controller"):
+                        controller._desired(src)
+        # Allowed idle values are accepted.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            (src / "config").mkdir()
+            shutil.copyfile(ROOT / "config/worker-agents.md", src / "config/worker-agents.md")
+            for value in controller.IDLE_VALUES:
+                config = json.loads(json.dumps(base))
+                config["generalSettings"]["idleProviderSessionTimeoutMinutes"] = value
+                (src / "config/controller.json").write_text(json.dumps(config))
+                controller._desired(src)
 
 
 @unittest.skipUnless(shutil.which("node"), "Node is required for the container file helper")

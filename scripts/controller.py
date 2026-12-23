@@ -10,6 +10,9 @@ import time
 
 
 URL_KEY = "machineServerUrl"
+IDLE_KEY = "idleProviderSessionTimeoutMinutes"
+IDLE_VALUES = {0, 5, 10, 30, 60}
+GLOBAL_KEY = "concurrency"
 BB_VERSION = "0.52.0"
 PLUGIN = "browser-automation"
 ENV_KEY = "BB_CLAUDE_CODE_EXECUTABLE"
@@ -225,13 +228,30 @@ def _desired(src):
             raise ValueError
         config = json.loads(raw)
         # Explicit keys and inputs keep this reconciler scoped to the controller.
-        url = config["generalSettings"][URL_KEY]
-        launcher = config["machineEnvironment"][ENV_KEY]
-        if (config != {
-            "generalSettings": {URL_KEY: url},
-            "plugins": {PLUGIN: "builtin:" + PLUGIN},
-            "machineEnvironment": {ENV_KEY: launcher},
-        } or not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", url)
+        if not isinstance(config, dict) or set(config) != {
+                "generalSettings", "plugins", "machineEnvironment", GLOBAL_KEY}:
+            raise ValueError
+        general = config["generalSettings"]
+        if not isinstance(general, dict) or set(general) != {URL_KEY, IDLE_KEY}:
+            raise ValueError
+        url = general[URL_KEY]
+        idle = general[IDLE_KEY]
+        plugins = config["plugins"]
+        if plugins != {PLUGIN: "builtin:" + PLUGIN}:
+            raise ValueError
+        environment = config["machineEnvironment"]
+        if not isinstance(environment, dict) or set(environment) != {ENV_KEY}:
+            raise ValueError
+        launcher = environment[ENV_KEY]
+        concurrency = config[GLOBAL_KEY]
+        if not isinstance(concurrency, dict) or set(concurrency) != {"global"}:
+            raise ValueError
+        global_limit = concurrency["global"]
+        if (type(idle) is not int or idle not in IDLE_VALUES
+                or type(global_limit) is not int or global_limit < 1
+                or not isinstance(url, str)
+                or not re.fullmatch(r"https?://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", url)
+                or not isinstance(launcher, str)
                 or not re.fullmatch(r"/usr/local/bin/[A-Za-z0-9_-]+", launcher)):
             raise ValueError
         with (src / "config/worker-agents.md").open("rb") as stream:
@@ -245,13 +265,47 @@ def _desired(src):
     return config, body if body.endswith(b"\n") else body + b"\n"
 
 
+def _concurrency_status():
+    result = _read("BB concurrency-limit status", "concurrency-limit", "status")
+    global_limit = result.get("globalLimit")
+    if type(global_limit) is not int or global_limit < 1:
+        raise RuntimeError("Unexpected BB concurrency globalLimit")
+    overrides = result.get("hostOverrides")
+    if not isinstance(overrides, list):
+        raise RuntimeError("Unexpected BB concurrency hostOverrides")
+    hosts = result.get("hosts")
+    if not isinstance(hosts, list) or any(not isinstance(row, dict) for row in hosts):
+        raise RuntimeError("Unexpected BB concurrency hosts")
+    host_ids = []
+    for row in overrides:
+        if not isinstance(row, dict) or not isinstance(row.get("hostId"), str) or not row["hostId"]:
+            raise RuntimeError("Unexpected BB concurrency host override")
+        if row["hostId"] not in host_ids:
+            host_ids.append(row["hostId"])
+    for row in hosts:
+        if type(row.get("automaticLimit")) is not int or type(row.get("effectiveLimit")) is not int:
+            raise RuntimeError("Unexpected BB concurrency host limits")
+        override = row.get("override")
+        if override is not None:
+            if type(override) is not int:
+                raise RuntimeError("Unexpected BB concurrency host override value")
+            host_id = row.get("hostId") or row.get("id")
+            if isinstance(host_id, str) and host_id and host_id not in host_ids:
+                host_ids.append(host_id)
+    return global_limit, host_ids
+
+
 def _changes(config, body):
     settings = _read("BB settings show", "settings", "show").get("generalSettings")
     if not isinstance(settings, dict) or URL_KEY not in settings:
         raise RuntimeError("Unexpected BB generalSettings response")
     url = config["generalSettings"][URL_KEY]
+    idle = config["generalSettings"][IDLE_KEY]
     if settings[URL_KEY] is not None and not isinstance(settings[URL_KEY], str):
         raise RuntimeError("Unexpected BB machineServerUrl type")
+    live_idle = settings.get(IDLE_KEY)
+    if IDLE_KEY in settings and type(live_idle) is not int:
+        raise RuntimeError("Unexpected BB idleProviderSessionTimeoutMinutes type")
 
     source = config["plugins"][PLUGIN]
     plugin = _plugin_action(source)
@@ -261,6 +315,8 @@ def _changes(config, body):
     changes = {}
     if settings[URL_KEY] != url:
         changes[URL_KEY] = ("settings", "general", URL_KEY, url)
+    if live_idle != idle:
+        changes[IDLE_KEY] = ("settings", "general", IDLE_KEY, str(idle))
     if plugin:
         changes[PLUGIN] = ("plugin", plugin, source, "--yes") if plugin == "install" else (
             "plugin", "enable", PLUGIN)
@@ -268,6 +324,14 @@ def _changes(config, body):
         changes[ENV_KEY] = ("machine", "env", "set", ENV_KEY, "--note", note)
     if _inspect_agents(body):
         changes["AGENTS.md"] = ()
+    global_limit, host_ids = _concurrency_status()
+    wanted_global = config["concurrency"]["global"]
+    for host_id in host_ids:
+        changes["concurrency-host:" + host_id] = (
+            "concurrency-limit", "host", host_id, "auto")
+    if global_limit != wanted_global:
+        changes["concurrency-global"] = (
+            "concurrency-limit", "global", str(wanted_global))
     return changes
 
 

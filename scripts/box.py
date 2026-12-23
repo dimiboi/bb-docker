@@ -115,7 +115,22 @@ def _config_file(src, tag, reserve):
     if reserve is not None:
         _require(type(reserve) is int and reserve >= 0, "Invalid BB Box memory reserve")
         fields["reserve-memory-mib"] = reserve
+    _desired_size(desired)
     return desired
+
+
+def _desired_size(desired):
+    kinds = _object(desired.get("kinds"), "Managed BB Box kinds")
+    linux = _object(kinds.get("linux"), "Managed BB Box linux kind")
+    name = linux.get("default")
+    presets = _object(linux.get("presets"), "Managed BB Box presets")
+    _require(isinstance(name, str) and name, "Managed BB Box needs a default linux preset")
+    preset = _object(presets.get(name), "Managed BB Box default preset")
+    cores, memory = preset.get("cores"), preset.get("memoryMiB")
+    _require(type(cores) is int and cores >= 1
+             and type(memory) is int and memory > 0 and memory % 1024 == 0,
+             "Managed BB Box preset needs whole-GiB memory and positive cores")
+    return cores, memory // 1024
 
 
 def _overlay(live, managed):
@@ -282,6 +297,31 @@ def _box_machines():
     return _rows(_bb("List BB Box machines", "box", "machines"), "BB Box machines")
 
 
+def _box_size(box_id, name):
+    matches = [row for row in _box_machines() if row.get("id") == box_id]
+    _require(len(matches) == 1 and matches[0].get("name") == name,
+             "Could not match the container to its BB Box machine record")
+    size = _object(matches[0].get("sizeNow"), "BB Box machine size")
+    cores, memory = size.get("cores"), size.get("memoryGiB")
+    _require(type(cores) is int and cores >= 1 and type(memory) is int and memory >= 1,
+             "Unexpected BB Box machine size")
+    return cores, memory
+
+
+def _restart_required(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in ("restartRequired", "requiresRestart") and item is True:
+                return True
+            if key == "restart" and item in (True, "required", "needed"):
+                return True
+            if _restart_required(item):
+                return True
+    elif isinstance(value, list):
+        return any(_restart_required(item) for item in value)
+    return False
+
+
 def _bb_machines():
     return _rows(_bb("List BB machines", "machine", "list"), "BB machines")
 
@@ -363,7 +403,8 @@ def _rebuild(original, box_id, image_id):
 
 
 def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=None,
-             status=False, migrating=False, recovering=False, expected_seccomp=None):
+             status=False, migrating=False, recovering=False, expected_seccomp=None,
+             actions_out=None):
     """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs.
 
     An explicit migration requires a stopped worker and an independently copied
@@ -382,8 +423,13 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
              "Recovery requires a recorded BB machine")
     _require(expected_seccomp is None or isinstance(expected_seccomp, dict),
              "Expected a parsed BB Box seccomp policy")
+    _require(actions_out is None or isinstance(actions_out, list),
+             "Invalid BB Box action output")
     expected_seccomp = _without_comments(expected_seccomp)
     desired = _config_file(src, tag, reserve)
+    cores, memory_gib = _desired_size(desired)
+    effective_reserve = desired["backends"][0]["fields"].get("reserve-memory-mib")
+    print(f"BB Box reserve {effective_reserve} MiB" + (" (host override)" if reserve is not None else ""))
     apparmor = desired["backends"][0]["fields"].get("sandbox-apparmor-profile")
     plugin = check_plugin()
     original = None
@@ -409,6 +455,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
             _require(not any(row.get("name") == WORKER_NAME for row in _box_machines()),
                      "A BB Box record already uses the managed worker name")
     config_changed = live is None or live != draft
+    size_now = _box_size(box_id, original.name) if original else None
+    size_changed = original is not None and size_now != (cores, memory_gib)
     seccomp_drift = original and expected_seccomp is not None and original.seccomp != expected_seccomp
     rebuild = bool(original and (not original.home or seccomp_drift
                                 or (image_id is not None and image_id != original.image)))
@@ -422,6 +470,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         actions.append("Reconcile managed BB Box configuration")
     if plugin == "needs-configuration":
         actions.append("Reload the configured BB Box plugin before first use")
+    if size_changed:
+        actions.append(f"Resize the BB Box worker to {cores} cores, {memory_gib} GiB memory")
     if not original:
         actions.append("Create the dev-box BB machine")
     elif seccomp_drift:
@@ -435,6 +485,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     if status and actions:
         raise RuntimeError("BB Box drift requires action. " + ". ".join(actions))
     if not apply:
+        if actions_out is not None:
+            actions_out.extend(actions)
         for action in actions:
             print(f"Would {action[0].lower()}{action[1:]}")
         return worker, box_id, machine_id
@@ -464,6 +516,16 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
             plugin = check_plugin()
         _require(plugin == "running", "Could not verify the configured BB Box plugin")
 
+    if original and size_changed:
+        print(f"Resize the BB Box worker to {cores} cores, {memory_gib} GiB memory")
+        reply = _object(_bb("Resize BB Box machine", "box", "machines", "resize", box_id,
+                            "--cores", str(cores), "--memory-gib", str(memory_gib), timeout=600),
+                        "BB Box resize")
+        _require(not _restart_required(reply),
+                 "BB Box resize requires a restart. Replace the worker through the normal rebuild path.")
+        _require(_box_size(box_id, original.name) == (cores, memory_gib),
+                 "BB Box did not resize the worker to the expected size")
+
     if not original or rebuild:
         _check_image(tag, image_id)
         _require(_read_config() == live, "BB Box configuration changed before changing the worker")
@@ -478,6 +540,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         _require(isinstance(box_id, str) and BOX_ID.fullmatch(box_id)
                  and created.get("name") == name and created.get("state") == "ready",
                  "BB Box did not confirm the new machine")
+        _require(_box_size(box_id, name) == (cores, memory_gib),
+                 "BB Box did not create the worker with the expected size")
     else:
         name = original.name
         if rebuild:
@@ -506,4 +570,6 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
                  "Managed BB Box worker changed or failed to start")
         current = started
     _require(current.running, "Managed BB Box container is not running")
+    _require(_box_size(box_id, name) == (cores, memory_gib),
+             "BB Box worker does not have the expected size")
     return current.id, box_id, _wait_connected(box_id, name, machine_id)

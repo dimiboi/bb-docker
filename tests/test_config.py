@@ -307,8 +307,8 @@ class PolicyTests(OfflineTest):
         self.assertEqual(host.worker_options({}, ROOT, False), (False, None))
         self.assertEqual(host.worker_options({}, ROOT, True), (True, None))
         env = self.root / "bb.env"
-        env.write_text("BB_MANAGE_WORKER=1\nBB_WORKER_RESERVE_MIB=2048\n")
-        self.assertEqual(host.worker_options({"bb": str(env)}, ROOT, False), (True, 2048))
+        env.write_text("BB_MANAGE_WORKER=1\nBB_WORKER_RESERVE_MIB=4608\n")
+        self.assertEqual(host.worker_options({"bb": str(env)}, ROOT, False), (True, 4608))
         env.write_text("BB_MANAGE_WORKER=1\nBB_MANAGE_WORKER=0\n")
         with self.assertRaisesRegex(SystemExit, "Duplicate"):
             host.worker_options({"bb": str(env)}, ROOT, False)
