@@ -55,12 +55,14 @@ Size the worker for the commands that run together. An editor, a compiler and tw
 
 | Component | Memory limit | CPU limit | Where to change it |
 | --- | ---: | ---: | --- |
-| Controller and setup, each | 768 MiB | 1.5 | [Main Compose](../docker-compose.yaml) |
+| Controller and setup, each | 1280 MiB | 1.5 | [BB_MEMORY](../config/bb.env.example) |
 | Persistent worker | 2 GiB | 2 | [BB Box preset](box.example.json) |
 | Each policy loader | 64 MiB | Host default | Its Compose project |
 | Development engine and all test containers | 1 GiB | 1.5 | [Engine Compose](../engine/docker-compose.yaml) |
 
 These example limits cap consumption. Actual idle use varies. The worker preset applies when creating a machine. Editing the example file does not resize a running worker.
+
+Set `BB_MEMORY` in the host’s `config/bb.env` for SSH deployments or in `.env` for manual Compose. Leave `BB_MEMORY_SWAP` unset to keep the combined memory and swap limit equal to `BB_MEMORY`, which disables swap for the controller and setup. Explicit overrides take precedence over the defaults.
 
 Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 5500 MiB reserve. Adjust that reserve to leave room for the host and other services. The concurrency plugin separately limits active turns. Start with one active turn and measure memory pressure during a representative build before increasing concurrency.
 
@@ -104,7 +106,7 @@ Expect `bb-box-nested-v1` on the worker, `bb-rootless-v1` on the engine, and a r
 
 Server and worker images have different build paths. A working build with host networking does not establish that the controller or worker can reach registries. Check DNS resolution and HTTPS from the affected container. For a restrictive host firewall, identify the actual bridge subnet and resolver before allowing the required traffic.
 
-A worker created from an existing image or snapshot can keep running after an image refresh fails. Inspect `docker exec bb bb box images list` and the specific build failure before rebuilding. If the controller hits its memory limit during plugin installation, schedule a quiet period and review the temporary memory budget. Plugin installation previously needed more than the 768 MiB steady-state limit.
+A worker created from an existing image or snapshot can keep running after an image refresh fails. Inspect `docker exec bb bb box images list` and the specific build failure before rebuilding. Plugin installation exhausted the previous 768 MiB controller limit. If this happens again, schedule installation during a quiet period and review the [controller memory budget](#capacity-planning).
 
 For a manual fallback, check out the [pinned fork](https://github.com/dimiboi/bb-box/commit/fef0235f6df74d3e02692e782f7dd0ceefee56d8) separately on the Docker host. Review `setup/docker/build.sh` before running it. It may prune old build cache when disk space is low. From that checkout, `bash setup/docker/build.sh linux` builds the Linux target and leaves the BB app download to enrollment. If using `--bb-url` to include the app during the build, the URL must be reachable by both the script and the build container. Host loopback normally points at a different machine inside the build. Verify the resulting tag and run Doctor.
 

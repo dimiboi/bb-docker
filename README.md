@@ -19,11 +19,11 @@ Agents need a reachable cloud model or [separate inference host](docs/agents.md#
 - **Optional development engine** — The host also needs `/dev/net/tun`, Bash, Python 3 and OpenSSL. Check the [worker tools and network prerequisites](docs/development-engine.md#prepare-the-deployment).
 - **Capacity** — The worker’s two CPUs and 2 GiB of RAM are example limits. The 5500 MiB host memory reserve affects whether the worker can be created. Neither defines minimum hardware. Review [capacity planning](docs/operations.md#capacity-planning).
 
-Tests used one amd64 host running Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. Other kernels, architectures, Docker Desktop, a fresh install on a second host and recovery after a host reboot or OS upgrade remain unverified.
+The reference deployment runs on an amd64 host with Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. A Debian 12 ARM64 VM also exercised fresh installation and cold boot with a smaller test worker. Docker Desktop and host OS upgrades remain unverified.
 
 **[Start with installation](docs/installation.md)** to bring up BB with manual Compose or deploy a reviewed commit over SSH. If BB is already running on your host, follow the [adoption guide](docs/operations.md#adopt-an-existing-installation) to preserve its state.
 
-Run `just test` from your local checkout for offline checks. The [deployment guide](docs/operations.md#deploy-reviewed-commits) covers `just plan`, `just deploy`, `just status` and `just rollback`.
+Run `just test` for offline checks. Run `just e2e` for a deployment rehearsal in a [disposable Debian VM](docs/vm.md). [GitHub Actions](docs/vm.md#github-actions) runs the same suite on AMD64 for pull requests and pushes to `main`. The [deployment guide](docs/operations.md#deploy-reviewed-commits) covers `just plan`, `just deploy`, `just status` and `just rollback`.
 
 ## How BB runs a task
 

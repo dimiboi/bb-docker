@@ -1,0 +1,23 @@
+minimumLimaVersion: 2.0.0
+base:
+  - template:_images/debian-12
+# Lima selects the native architecture and driver (VZ on macOS, QEMU on Linux).
+cpus: 4
+memory: 8GiB
+disk: 60GiB
+plain: true
+mounts: []
+propagateProxyEnv: false
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+user:
+  name: bbtest
+  comment: BB Docker test operator
+  uid: 1000
+provision:
+  - mode: system
+    script: |
+      #!/bin/sh
+      set -eu
+      echo bb-docker-test-v1 > /etc/bb-docker-test

@@ -1,0 +1,38 @@
+name: Deployment E2E
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deployment:
+    name: Debian 12 / amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.46.0'
+      - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
+        with:
+          version: v2.3.1
+          ssh: 'false' # Use only the test guest's generated SSH config.
+      - name: Check virtualization and guest template
+        run: |
+          test -r /dev/kvm
+          test -w /dev/kvm
+          limactl validate vm/debian.yaml
+      - name: Test installation, upgrade, rollback and cold boot
+        run: just e2e

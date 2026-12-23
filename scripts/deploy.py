@@ -41,6 +41,13 @@ def release(revision):
     return git("archive", "--format=tar", revision)
 
 
+def payload(action, root, revision):
+    # Use the same commit for the remote program and the input tar stream.
+    program = git("show", revision + ":scripts/host.py").decode()
+    command = shlex.join(["python3", "-c", program, action, root, revision])
+    return command, release(revision) if action in ("plan", "deploy") else b""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "deploy", "status", "rollback"))
@@ -51,10 +58,7 @@ def main():
         raise SystemExit("Commit or set aside local changes first. Only committed files are deployed.")
 
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()
-    # Use the same commit for the remote program and the input tar stream.
-    program = git("show", revision + ":scripts/host.py").decode()
-    command = shlex.join(["python3", "-c", program, action, root, revision])
-    archive = release(revision) if action in ("plan", "deploy") else b""
+    command, archive = payload(action, root, revision)
     print(f"{action} on {host} in {root} (client revision {revision[:12]})", flush=True)
     return subprocess.run(
         ["ssh", "-T", "-a", "-o", "BatchMode=yes", host, command], input=archive

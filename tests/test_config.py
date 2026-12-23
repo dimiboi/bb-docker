@@ -95,20 +95,32 @@ class ComposeConfigTests(OfflineTest):
 
     def test_controller_config_preserves_state_and_loopback(self):
         data = self.root / "private data"
+        # Compose 2.38 omits false from service binds, while 5.8 omits true.
+        # Render a known-safe bind with the same CLI instead of guessing the default.
+        reference = self.root / "reference.yaml"
+        reference.write_text("""services:
+  reference:
+    image: unused
+    volumes:
+      - {type: bind, source: ./data, target: /home/node, bind: {create_host_path: false}}
+""")
         for source in (None, data):
             with self.subTest(data=source):
                 settings = {"DOCKER_SOCKET_GID": "1234"}
                 if source is not None:
                     settings.update(BB_DATA_DIR=data, BB_BOX_ID=BOX, BB_APP_URL="https://bb.example.test")
-                result = self.config("bb", settings)
+                result = self.config("bb", settings, reference)
                 self.assert_ok(result)
                 model = json.loads(result.stdout)
                 self.assertEqual(model["networks"]["default"]["name"], "bb_default")
+                self.assertIs(model["x-data"]["bind"].get("create_host_path"), False)
                 services = model["services"]
+                expected = self.mount(services["reference"], "/home/node")
                 for name in ("setup", "bb"):
                     mount = self.mount(services[name], "/home/node")
+                    self.assertEqual(mount["type"], "bind")
                     self.assertEqual(mount["source"], str(source or self.release / "data"))
-                    self.assertFalse(mount["bind"]["create_host_path"])
+                    self.assertEqual(mount["bind"], expected["bind"])
                 bb = services["bb"]
                 self.assertIn("1234", list(map(str, bb["group_add"])))
                 self.assertEqual([(p.get("host_ip"), p["target"], str(p["published"]))

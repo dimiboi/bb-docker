@@ -7,7 +7,7 @@ test:
 
 # Check shell scripts with ShellCheck.
 lint:
-    shellcheck -S warning entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
+    shellcheck -S warning vm/*.sh entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
 
 # Preview the committed revision on the configured host.
 plan:
@@ -24,3 +24,31 @@ status:
 # Reapply the previous release. Persistent data is not reverted.
 rollback:
     python3 scripts/deploy.py rollback
+
+# Start or resume the private Debian test guest.
+vm-up:
+    python3 -m vm.run up
+
+# Deploy committed HEAD to the test guest only.
+vm-deploy:
+    python3 -m vm.run deploy
+
+# Deploy HEAD and check BB Box and the development engine in the test guest.
+vm-test:
+    python3 -m vm.run test
+
+# Open an interactive shell in the test guest.
+vm-ssh:
+    python3 -m vm.run ssh
+
+# Stop the test guest and retain its state.
+vm-down:
+    python3 -m vm.run down
+
+# Delete the persistent test guest and its data.
+vm-destroy:
+    python3 -m vm.run destroy
+
+# Run the full deployment and recovery suite in a disposable guest.
+e2e:
+    python3 -m vm.run e2e
