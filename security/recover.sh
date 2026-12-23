@@ -25,8 +25,18 @@
 # Best-effort recovery for the narrowly identified AppArmor startup failure.
 (
   docker_cmd=${DOCKER_CLI:-docker}
+  LC_ALL=C
+  box_id=${BB_BOX_ID:-}
+  case $box_id in
+    '') exit 0 ;;
+    [!a-zA-Z0-9]*|*[!a-zA-Z0-9_-]*)
+      echo "Invalid BB_BOX_ID, skipping box recovery" >&2
+      exit 0 ;;
+  esac
+
   timeout=${BB_RECOVERY_WAIT_SECONDS:-60}
   case $timeout in ''|*[!0-9]*) timeout=60;; esac
+  health=
   i=0
   while [ "$i" -lt "$timeout" ]; do
     health=$("$docker_cmd" inspect --format '{{.State.Health.Status}}' bb-security 2>/dev/null) || health=
@@ -36,8 +46,10 @@
   done
   [ "$health" = healthy ] || { echo "bb-security unavailable, skipping box recovery" >&2; exit 0; }
 
-  box=$("$docker_cmd" ps -aq --no-trunc --filter label=bbbox.box=REPLACE_BOX_ID --filter 'name=^/bbbox-REPLACE_BOX_ID(-[0-9a-f]{8})?$') || exit 0
+  box=$("$docker_cmd" ps -aq --no-trunc --filter "label=bbbox.box=$box_id" \
+    --filter "name=^/bbbox-$box_id(-[0-9a-f]{8})?$") || exit 0
   [ "${#box}" = 64 ] || exit 0
+  case $box in *[!0123456789abcdef]*) exit 0 ;; esac
   data=$("$docker_cmd" inspect --format '{{.Id}}|{{.State.Status}}|{{json .HostConfig.SecurityOpt}}|{{.State.Error}}' "$box" 2>/dev/null) || exit 0
   id=${data%%|*}; rest=${data#*|}
   status=${rest%%|*}; rest=${rest#*|}

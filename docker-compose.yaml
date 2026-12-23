@@ -1,15 +1,21 @@
+x-data: &data
+  type: bind
+  source: ${BB_DATA_DIR:-./data}
+  target: /home/node
+  bind:
+    create_host_path: false
 x-base: &base
   image: bb-controller-local:0.52.0
   pull_policy: never
   init: true
   volumes:
-    - ./data:/home/node
+    - *data
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  cpus: 1.5
-  mem_limit: 768m
-  memswap_limit: 768m
-  pids_limit: 256
+  cpus: ${BB_CPUS:-1.5}
+  mem_limit: ${BB_MEMORY:-768m}
+  memswap_limit: ${BB_MEMORY_SWAP:-${BB_MEMORY:-768m}}
+  pids_limit: ${BB_PIDS_LIMIT:-256}
   logging:
     driver: local
     options:
@@ -33,9 +39,19 @@ services:
         aliases: [bb.local]
     group_add: ["${DOCKER_SOCKET_GID:?Set DOCKER_SOCKET_GID to the numeric group of /var/run/docker.sock}"]
     volumes:
-      - ./data:/home/node
-      - ./security/recover.sh:/etc/bb-box/recover.sh:ro
-      - ./security/seccomp.json:/etc/bb-box/seccomp.json:ro
+      - *data
+      - type: bind
+        source: ./security/recover.sh
+        target: /etc/bb-box/recover.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./security/seccomp.json
+        target: /etc/bb-box/seccomp.json
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
@@ -45,7 +61,8 @@ services:
       setup:
         condition: service_completed_successfully
     environment:
-      BB_APP_URL: http://bb.local
+      BB_APP_URL: ${BB_APP_URL:-http://bb.local}
+      BB_BOX_ID: ${BB_BOX_ID:-}
     restart: unless-stopped
     ports:
       - "127.0.0.1:38886:38886"
@@ -66,8 +83,8 @@ services:
     cap_drop: [ALL]
     cap_add: [MAC_ADMIN]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 16
-    mem_limit: 64m
+    pids_limit: ${BB_POLICY_PIDS_LIMIT:-16}
+    mem_limit: ${BB_POLICY_MEMORY:-64m}
     volumes:
       - type: bind
         source: /sys/kernel/security/apparmor/.load

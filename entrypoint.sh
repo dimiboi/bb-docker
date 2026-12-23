@@ -4,7 +4,7 @@ set -eu
 bb-server --server-bind-host 127.0.0.1 --server-port 38886 &
 pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
-for i in $(seq 1 90); do
+for _ in $(seq 1 90); do
   kill -0 "$pid"
   if curl -fsS -o /dev/null http://127.0.0.1:38886/ 2>/dev/null; then break; fi
   sleep 1

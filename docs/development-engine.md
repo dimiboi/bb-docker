@@ -28,22 +28,17 @@ docker exec -u box "$worker" sh -ec '
 '
 ```
 
-Create a private `engine/.env` file with both settings below. Replace the example subnet with the IPv4 subnet of `bb_default` from the inspection above.
-
-```dotenv
-BB_BRIDGE_CIDR=172.20.0.0/16
-EXTRA_BLOCKED_CIDRS=
-```
+For manual Compose, create a private `engine/.env` with `BB_BRIDGE_CIDR` set to the IPv4 subnet of `bb_default` from the inspection above. For SSH deployment, the host derives this setting. Both workflows require an explicit `EXTRA_BLOCKED_CIDRS` entry. See the [engine settings example](../config/engine.env.example).
 
 The bridge subnet controls which clients can reach the Docker API. Review the [built-in outbound blocks](../engine/engine/start) and add any other local networks to `EXTRA_BLOCKED_CIDRS` as a space-separated list of IPv4 CIDRs. Include any custom blocks from a previous installation. Leave the value empty only if the built-in blocks cover all your local ranges. Compose requires an explicit choice.
 
 - Check that the inner networks `10.179.0.0/24` and `10.180.0.0/16` do not overlap required destinations.
-- Check the worker label in `engine/certs.sh`. Its selector must match exactly one running machine. The reference scripts assume the `box` account and Docker CLI location above.
+- Use the persistent Docker label for `BB_BOX_ID`. Certificate provisioning requires exactly one container matching that label and the expected worker name. The worker must be running for provisioning.
 - Run certificate generation as the host account with UID 1000 on this rootful, non-remapped Docker installation. The rootless daemon needs read access to the private server key. Adapt ownership deliberately on other systems. Do not make keys world-readable.
 
-## Start the daemon
+## Start the daemon with manual Compose
 
-The first command generates `engine/seccomp.json` and `engine/loader/policy` from the main profiles. Review both before building. Run `init` only for a new CA. Keep the private issuer directory out of all images, containers and repositories.
+The generator writes `engine/seccomp.json` and `engine/loader/policy` from the main profiles. Review both before building. Run `init` only for a new CA. If you already have the server files and issuer, reuse them and skip `init`. Keep the private issuer directory out of all images, containers and repositories.
 
 ```sh
 (
@@ -61,14 +56,29 @@ The first command generates `engine/seccomp.json` and `engine/loader/policy` fro
 
 The `policy` service installs `bb-rootless-v1`. The `engine` service waits for its health check. Compose mounts the server certificate directory read-only and stores daemon state in `bb-engine_data`. Only `bb_default` exposes TCP 2376. No host port is published.
 
+## Enable the engine with SSH deployment
+
+Deploy the controller first and create the worker. From the deployment root on the host, set the TLS paths before running certificate commands. For a new CA, run the following under the certificate ownership requirements above. Reuse existing material if you are adopting an engine.
+
+```sh
+export ENGINE_SERVER_DIR="$PWD/engine/server"
+export ENGINE_ISSUER_DIR="$PWD/engine/issuer"
+mkdir -p engine
+bash current/engine/certs.sh init
+```
+
+With those paths still exported, set `BB_BOX_ID` to the verified worker label and run `bash current/engine/certs.sh client` to create the worker’s `dev-engine` context before deploying the daemon. If the context already exists, confirm that it points to this engine and uses the existing CA. The deployment verifies connectivity through that context.
+
+Create the private `config/engine.env` under the deployment root after reviewing the blocked ranges above. Run `just plan` and `just deploy` from the operator checkout. After verification, activate the context in the worker and check it using the last two commands below. Removing `engine.env` while the engine exists is rejected. Plan a separate migration to disable the engine.
+
 ## Provision the worker
 
 The worker and daemon have independent lifecycles. A network endpoint lets a replacement worker reconnect without sharing a host socket or mounting host directories. Other services on the bridge can reach the same endpoint, so the daemon requires a trusted client certificate.
 
-The client step creates a private key inside the worker, signs its request with the host-side CA and installs a context named `dev-engine`. It refuses to overwrite an existing context.
+The client step creates a private key inside the worker, signs its request with the host-side CA and installs a context named `dev-engine`. It refuses to overwrite an existing context. For manual Compose, run the following from the project root with `box_id` and `worker` set as in [installation](installation.md#6-create-the-persistent-machine).
 
 ```sh
-bash engine/certs.sh client
+BB_BOX_ID="$box_id" bash engine/certs.sh client
 docker exec -u box "$worker" /usr/bin/docker context use dev-engine
 docker exec -u box "$worker" /usr/bin/docker info --format '{{.ServerVersion}} {{.Driver}} {{.SecurityOptions}}'
 ```
@@ -79,7 +89,7 @@ Expect VFS and rootless mode. The engine's own health check uses a local Unix so
 
 Buildx records activity under the Docker configuration directory even when the daemon is remote. The [wrapper](../engine/docker) gives it temporary writable state in read-only sandboxes. Docker's streaming commands can also attempt a direct connection from Claude's isolated network. The wrapper opens a per-command loopback listener and tunnels encrypted traffic through Claude's HTTP CONNECT proxy. The server certificate includes both `bb-engine` and `127.0.0.1` for this reason.
 
-Install the wrapper only if the real CLI is `/usr/bin/docker`. The command refuses to overwrite another wrapper. Install the [Claude launcher](agents.md#bb-cli-and-child-threads) for Claude integration. Open a new session afterward.
+Install the wrapper only if the real CLI is `/usr/bin/docker`. Run the command from the manual project directory or the deployment root’s `current/` directory. The command refuses to overwrite another wrapper. Install the [Claude launcher](agents.md#bb-cli-and-child-threads) for Claude integration. Open a new session afterward.
 
 ```sh
 docker exec -i -u root "$worker" sh -ec '

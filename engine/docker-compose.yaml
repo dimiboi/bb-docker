@@ -12,16 +12,25 @@ services:
     cap_add: [MAC_ADMIN]
     security_opt: ["no-new-privileges:true"]
     volumes:
-      - /sys/kernel/security/apparmor/.load:/aa/.load:rw
-      - /sys/kernel/security/apparmor/profiles:/aa/profiles:ro
+      - type: bind
+        source: /sys/kernel/security/apparmor/.load
+        target: /aa/.load
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /sys/kernel/security/apparmor/profiles
+        target: /aa/profiles
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "/entrypoint.sh", "check"]
       interval: 30s
       start_interval: 2s
       start_period: 15s
       timeout: 5s
-    mem_limit: 64m
-    pids_limit: 16
+    mem_limit: ${ENGINE_POLICY_MEMORY:-64m}
+    pids_limit: ${ENGINE_POLICY_PIDS_LIMIT:-16}
     logging: {driver: local}
   engine:
     container_name: bb-engine
@@ -35,10 +44,10 @@ services:
     init: true
     restart: unless-stopped
     read_only: true
-    cpus: 1.5
-    mem_limit: 1g
-    memswap_limit: 1g
-    pids_limit: 512
+    cpus: ${ENGINE_CPUS:-1.5}
+    mem_limit: ${ENGINE_MEMORY:-1g}
+    memswap_limit: ${ENGINE_MEMORY_SWAP:-${ENGINE_MEMORY:-1g}}
+    pids_limit: ${ENGINE_PIDS_LIMIT:-512}
     networks: [bb]
     environment:
       BB_BRIDGE_CIDR: "${BB_BRIDGE_CIDR:?Set BB_BRIDGE_CIDR to the IPv4 subnet of bb_default}"
@@ -55,7 +64,12 @@ services:
       - systempaths=unconfined
     volumes:
       - data:/home/rootless/.local/share/docker
-      - ./server:/engine-tls:ro
+      - type: bind
+        source: ${ENGINE_SERVER_DIR:-./server}
+        target: /engine-tls
+        read_only: true
+        bind:
+          create_host_path: false
     tmpfs:
       - /tmp:mode=1777,size=128m
       - /run:uid=1000,gid=1000,mode=755,size=64m

@@ -21,7 +21,9 @@ Agents need a reachable cloud model or [separate inference host](docs/agents.md#
 
 Tests used one amd64 host running Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. Other kernels, architectures, Docker Desktop, a fresh install on a second host and recovery after a host reboot or OS upgrade remain unverified.
 
-**[Start with installation](docs/installation.md)** to pair a client and create the worker, then [configure an agent](docs/agents.md).
+**[Start with installation](docs/installation.md)** to bring up BB with manual Compose or deploy a reviewed commit over SSH. If BB is already running on your host, follow the [adoption guide](docs/operations.md#adopt-an-existing-installation) to preserve its state.
+
+Run `just test` from your local checkout for offline checks. The [deployment guide](docs/operations.md#deploy-reviewed-commits) covers `just plan`, `just deploy`, `just status` and `just rollback`.
 
 ## How BB runs a task
 
@@ -56,11 +58,11 @@ flowchart TB
 
 ## What survives a restart
 
-The controller stores identity, threads and plugin data in `./data`, mounted at `/home/node`. Reusing that directory preserves them across controller replacement.
+The controller stores identity, threads and plugin data in `data/`, mounted at `/home/node`. For SSH deployments, it lives at the deployment root outside the release directories. Reusing it preserves state across controller replacement.
 
 The worker’s writable layer keeps checkouts, tools and sign-ins across threads and restarts of the same container. Reuse saves setup time, but concurrent edits can collide. Separate Git worktrees reduce conflicts while sharing account access.
 
-**Back up checkouts separately from `./data`.** Deleting or replacing the worker can lose local changes. Restoring a snapshot replaces its disk, so save newer work first. Development images, cache and volumes live separately in `bb-engine_data`, outside worker snapshots. See [backup and recovery](docs/operations.md#what-to-back-up).
+**Back up checkouts separately from the controller home.** Deleting or replacing the worker can lose local changes. Restoring a snapshot replaces its disk, so save newer work first. Development images, cache and volumes live separately in `bb-engine_data`, outside worker snapshots. See [backup and recovery](docs/operations.md#what-to-back-up).
 
 ## Why optional Docker tests use a second daemon
 

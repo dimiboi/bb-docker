@@ -1,0 +1,31 @@
+name: Validate
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        with:
+          just-version: '1.46.0'
+      - run: just test
+      - run: just lint
+      - name: Scan the checked-out tree for credentials
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" \
+            zricethezav/gitleaks:v8.24.3@sha256:e1b35e12a8c6fa8901f060459cfb6b2fc4c484d3afbe3b029733a3bbfab07055 \
+            dir --redact /src
+      - name: Build all images without starting services
+        run: |
+          docker build .
+          docker build -t bb-local/security:v1 security/loader
+          cd engine
+          python3 generate.py
+          docker build loader
+          docker build engine

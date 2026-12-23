@@ -6,6 +6,16 @@
 !/Dockerfile
 !/README.md
 !/docker-compose.yaml
+!/.deploy.env.example
+!/.github/workflows/validate.yaml
+!/config/bb.env.example
+!/config/engine.env.example
+!/justfile
+!/scripts/deploy.py
+!/scripts/host.py
+!/tests/test_client.py
+!/tests/test_config.py
+!/tests/test_deploy.py
 !/docs/MOBY-LICENSE.txt
 !/docs/agents.md
 !/docs/box.example.json

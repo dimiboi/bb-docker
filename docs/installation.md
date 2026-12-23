@@ -2,10 +2,12 @@
 
 [Overview](../README.md) · [Security model](security.md) · [Next step: configure agents](agents.md)
 
-Use a fresh deployment copy on the Linux host. Commands below run in Bash on the host from the project root unless marked otherwise. They assume the Compose project name `bb`. The development engine is optional.
+Choose manual Compose or [SSH deployment from a reviewed commit](operations.md#deploy-reviewed-commits). For manual Compose, use a fresh deployment copy on the Linux host. For SSH deployment, complete the host checks below and follow the deployment guide, then continue with [client pairing](#4-connect-a-client) using `current/` under your deployment root as the project directory. For an existing installation, follow [adoption](operations.md#adopt-an-existing-installation) before applying changes.
+
+Commands below run in Bash on the Linux host from the project root unless marked otherwise. The main Compose project is `bb`. The development engine is optional.
 
 > [!IMPORTANT]
-> Keep the deployment copy private. It accumulates account data, keys and local changes to scripts. Git ignore rules cannot protect secrets added to tracked files.
+> Keep account data, keys and private settings outside tracked files. Git ignore rules cannot protect secrets already tracked.
 
 ## 1. Check the host
 
@@ -30,11 +32,10 @@ Read [the security model](security.md) before granting the controller its socket
 
 | File or directory | What to set |
 | --- | --- |
-| `.env` | Set `DOCKER_SOCKET_GID` to the numeric group ID of the host Docker socket. Compose uses it for the controller’s supplementary group. |
+| `.env` | Set `DOCKER_SOCKET_GID` to the numeric group ID of the host Docker socket. See [the BB settings example](../config/bb.env.example) for resource and app URL overrides. Leave `BB_BOX_ID` unset until the worker exists. |
 | [docker-compose.yaml](../docker-compose.yaml) | Check that the fixed container names and loopback port 38886 are unused. |
 | `data/` | Create this directory for the image's `node` user, UID 1000. Use mode 0700. Check filesystem ACLs and any user namespace remapping. |
 | [box.example.json](box.example.json) | Review the one-box limit, 5500 MiB memory reserve and two-core, 2 GiB preset. The network must be the one created below. |
-| [security/recover.sh](../security/recover.sh) | Leave `REPLACE_BOX_ID` in place for the first start. The recovery hook skips the worker until you select its identity. |
 
 The [Dockerfile](../Dockerfile) pins the controller software and Compose names the resulting image. Some builds use `build.network: host` because the test host’s resolver was bound to loopback. Remove that setting if ordinary build networking works. Runtime services use separate network settings.
 
@@ -131,13 +132,13 @@ docker ps --filter label=bbbox.box --format '{{.Names}} {{.Label "bbbox.box"}}'
 
 Check for one ready box and a connected machine. The machine name is your choice. The box label is the persistent identifier. The Docker container ID can change after restoration.
 
-In your deployment copy, replace every `REPLACE_BOX_ID` in `security/recover.sh` and `engine/certs.sh` with the selected **box label**, not the machine name or Docker ID. If editing replaced the bind-mounted recovery file, recreate the controller during an idle period so it reads the new file. Keep these local edits out of published changes.
+For manual Compose, set `BB_BOX_ID` in the project's `.env` to the **box label** printed above. During an idle period, run `docker compose -p bb up -d --no-deps bb` to apply the setting. For SSH deployments, the next deployment detects a single existing worker. Set `BB_BOX_ID` in the host's `config/bb.env` to select it explicitly.
 
 The remaining guides use `worker` for the current container ID. Set it in each administrator shell after confirming the label.
 
 ```sh
 read -r -p 'Box label: ' box_id
-worker=$(docker ps -q --filter "label=bbbox.box=$box_id")
+worker=$(docker ps -q --no-trunc --filter "label=bbbox.box=$box_id")
 docker inspect --format '{{.Name}} {{.AppArmorProfile}} {{.HostConfig.Privileged}}' "$worker"
 docker exec -u box "$worker" sh -c 'id; bwrap --version; command -v socat; test ! -S /var/run/docker.sock'
 ```
