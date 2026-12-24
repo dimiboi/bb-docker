@@ -33,6 +33,7 @@
 !/worker/check.sh
 !/worker/chrome-packages.txt
 !/worker/chrome.sh
+!/worker/apt-https.sh
 !/worker/fnm-node.sh
 !/worker/openspec-skills.sh
 !/worker/package-lock.json

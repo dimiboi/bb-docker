@@ -29,13 +29,30 @@ class WorkerImageTests(unittest.TestCase):
         (self.release / "data").mkdir()
         (self.release / "data/auth.json").write_text("synthetic private state")
         self.archive = self.root / "upstream.tar.gz"
+        upstream_dockerfile = (
+            b"ARG UBUNTU=ubuntu:24.04\n"
+            b"FROM ${UBUNTU} AS fetch\n"
+            b"RUN --mount=type=bind,source=proxmox-lxc/template/guest/apt.sh,target=/mnt/apt.sh \\\n"
+            b"    bash /mnt/apt.sh update -q \\\n"
+            b" && bash /mnt/apt.sh install -y -q --no-install-recommends ca-certificates curl jq \\\n"
+            b" && rm -rf /var/lib/apt/lists/*\n"
+            b"FROM ${UBUNTU} AS linux\n"
+            b"RUN --mount=type=bind,source=proxmox-lxc/template,target=/mnt/template \\\n"
+            b"    --mount=type=bind,source=docker/customize.sh,target=/mnt/customize.sh \\\n"
+            b"    --mount=type=bind,from=fetch,source=/artifacts,target=/mnt/artifacts \\\n"
+            b"    --mount=type=bind,from=fetch,source=/etc/ssl/certs/ca-certificates.crt,target=/mnt/ca-certificates.crt \\\n"
+            b"    --mount=type=cache,id=bb-box-apt,target=/var/cache/bb-box-apt,sharing=locked \\\n"
+            b"    bash /mnt/customize.sh linux\n"
+        )
         upstream_files = {
-            "docker/Dockerfile": b"FROM ubuntu AS linux\n",
+            "docker/Dockerfile": upstream_dockerfile,
             "docker/customize.sh": b"",
             "docker/start": b"",
             "docker/fork-hold": b"",
             "proxmox-lxc/host/common.sh": b"",
             "proxmox-lxc/template/baseline-packages.txt": b"unzip\n",
+            "proxmox-lxc/template/guest/apt.sh": b"#!/bin/bash\nexit 0\n",
+            "proxmox-lxc/template/guest/baseline.sh": b"URIs: http://gb.archive.ubuntu.com/ubuntu\n",
             "unrelated": b"outside the selected setup paths",
         }
         with tarfile.open(self.archive, "w:gz") as archive:
@@ -105,19 +122,71 @@ class WorkerImageTests(unittest.TestCase):
             "Dockerfile", "docker/Dockerfile", "docker/customize.sh", "docker/start",
             "docker/fork-hold", "proxmox-lxc/host/common.sh",
             "proxmox-lxc/template/baseline-packages.txt",
+            "proxmox-lxc/template/guest/apt.sh",
+            "proxmox-lxc/template/guest/baseline.sh",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
             "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
-            "worker/fnm-node.sh", "worker/openspec-skills.sh", "worker/package-lock.json",
-            "worker/package.json", "worker/start",
+            "worker/apt-https.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
+            "worker/package-lock.json", "worker/package.json", "worker/start",
         })
         dockerfile = (self.context / "Dockerfile").read_text()
-        self.assertIn("FROM ubuntu AS linux\n", dockerfile)
+        self.assertIn("FROM ${UBUNTU} AS fetch\n", dockerfile)
+        self.assertIn("FROM ${UBUNTU} AS linux\n", dockerfile)
+        self.assertLess(dockerfile.index("ARG UBUNTU=ubuntu:24.04"),
+                        dockerfile.index("FROM ${UBUNTU} AS fetch"))
         self.assertIn("FROM linux AS worker\n", dockerfile)
         self.assertIn('fnm-node.sh "$TARGETARCH"', dockerfile)
+        root_node = next(line for line in (ROOT / "Dockerfile").read_text().splitlines()
+                         if line.startswith("FROM node:24-bookworm@"))
+        ca_image = root_node.removeprefix("FROM ")
+        self.assertEqual(dockerfile.count(
+            f"COPY --from={ca_image} /etc/ssl/certs/ca-certificates.crt "
+            "/etc/ssl/certs/ca-certificates.crt\n"), 2)
+        self.assertEqual(dockerfile.count(
+            "RUN --mount=type=bind,source=worker/apt-https.sh,target=/mnt/apt-https.sh "
+            "bash /mnt/apt-https.sh\n"), 2)
+        self.assertIn("bash /mnt/apt.sh update -q", dockerfile)
+        self.assertIn("bash /mnt/customize.sh linux", dockerfile)
+        self.assertNotIn("--network=host", dockerfile)
+        self.assertEqual(
+            (self.context / "proxmox-lxc/template/guest/apt.sh").read_bytes(),
+            b"#!/bin/bash\nexit 0\n")
+        self.assertIn("URIs: https://gb.archive.ubuntu.com/ubuntu\n",
+                      (self.context / "proxmox-lxc/template/guest/baseline.sh").read_text())
         self.assertIn("libnss3", (self.context / "proxmox-lxc/template/baseline-packages.txt").read_text())
         self.assertIn("xz-utils", (self.context / "proxmox-lxc/template/baseline-packages.txt").read_text())
         self.assertEqual((self.context / "worker/docker").read_bytes(),
                          (ROOT / "engine/docker").read_bytes())
+
+    def test_apt_https_rewrites_known_and_rejects_unknown_http(self):
+        path = self.release / "worker/build.sh"
+        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        path.write_text(path.read_text().replace(ARCHIVE_HASH, checksum))
+        result = self.build("local/worker:r1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        apt_script = self.context / "worker/apt-https.sh"
+        root = self.root / "aptroot"
+        sources = root / "etc/apt/sources.list.d/ubuntu.sources"
+        sources.parent.mkdir(parents=True)
+        sources.write_text(
+            "# keep this comment: URIs: http://commented.example/ubuntu\n"
+            "URIs: http://archive.ubuntu.com/ubuntu/\n"
+            "URIs: http://security.ubuntu.com/ubuntu/\n"
+            "URIs: http://ports.ubuntu.com/ubuntu-ports/\n"
+        )
+        env = dict(os.environ, APT_HTTPS_ROOT=str(root))
+        result = subprocess.run(["bash", str(apt_script)], env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        content = sources.read_text()
+        self.assertIn("# keep this comment: URIs: http://commented.example/ubuntu", content)
+        for host in ("archive.ubuntu.com", "security.ubuntu.com", "ports.ubuntu.com"):
+            self.assertIn(f"URIs: https://{host}/", content)
+        sources.write_text("URIs: http://unknown.example/ubuntu\n")
+        result = subprocess.run(["bash", str(apt_script)], env=env,
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported HTTP source", result.stderr)
 
     def test_fnm_and_node_installer_is_pinned(self):
         script = (ROOT / "worker/fnm-node.sh").read_text()

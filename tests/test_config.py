@@ -281,6 +281,20 @@ class ComposeConfigTests(OfflineTest):
 
 
 class PolicyTests(OfflineTest):
+    def test_security_loader_uses_pinned_ca_and_https_apt(self):
+        loader = (ROOT / "security/loader/Dockerfile").read_text()
+        root = (ROOT / "Dockerfile").read_text()
+        node = next(line.removeprefix("FROM ") for line in root.splitlines()
+                    if line.startswith("FROM node:24-bookworm@"))
+        self.assertIn(f"COPY --from={node} /etc/ssl/certs/ca-certificates.crt "
+                      "/etc/ssl/certs/ca-certificates.crt\n", loader)
+        self.assertIn("sed -i 's#http://deb.debian.org/#https://deb.debian.org/#g' "
+                      "/etc/apt/sources.list.d/debian.sources", loader)
+        self.assertIn("apt-get update", loader)
+        self.assertIn("apt-get install -y --no-install-recommends apparmor", loader)
+        self.assertIn("rm -rf /var/lib/apt/lists/*", loader)
+        self.assertNotIn("http://deb.debian.org/debian ", loader)
+
     def test_provider_inventory_only_relays_versions(self):
         with patch.object(host, "docker", side_effect=[
                 "codex-cli 0.175.0", "2.1.341 (Claude Code)", "1.9.0", "token=1.2.3",
