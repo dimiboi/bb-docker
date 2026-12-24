@@ -1,0 +1,88 @@
+# Spec Delta
+
+## Purpose
+
+Define the intended coverage and limits of the fast and full deployment suites in a Debian guest.
+
+## ADDED Requirements
+
+### Requirement: Clean runs isolate the deployment target
+
+Each clean suite SHALL use a unique guest with its own kernel, Docker daemon and AppArmor policy store. It SHALL ignore deployment host settings, use no shared directories or forwarded SSH agent and require no production credentials. The guest has outbound network access, so operators MUST use trusted inputs.
+
+#### Scenario: Local changes exist at suite start
+
+- **WHEN** a local suite selects the deployment under test
+- **THEN** it uses the committed HEAD archive for deployment and the local checkout for the driver and guest setup
+- **AND** upgrade and failure fixtures leave the operator's branch untouched
+
+#### Scenario: Guest retention depends on the run
+
+- **WHEN** a clean suite exits normally with success or failure
+- **THEN** it deletes the guest, although forced interruption can leave it behind
+- **AND** the separate persistent inspection guest uses the fast fixture and retains state across stops
+
+### Requirement: Both suites exercise deployment and cold boot
+
+Both suites SHALL check required sign-in, worker connectivity, enforced AppArmor, active seccomp, absence of the guest Docker socket in the worker and synthetic credential hiding. They SHALL check rootless engine access, rejection without a client certificate, Compose service communication and isolation of the application from the controller.
+
+#### Scenario: Work is queued before upgrade
+
+- **WHEN** a scheduled thread blocks an upgrade
+- **THEN** each suite checks that containers and the current release remain unchanged before removing the thread and retrying
+
+#### Scenario: Deployment repeats or a build fails
+
+- **WHEN** the same deployment is applied again
+- **THEN** each suite checks that running container identities remain stable
+- **AND** a subsequent deliberate build failure must leave the successful release selected
+
+#### Scenario: Guest starts after shutdown
+
+- **WHEN** the guest cold boots
+- **THEN** each suite checks the same containers return, the worker reconnects, controller and development volume markers survive and worker and application probes still succeed
+
+### Requirement: Fast coverage includes interrupted legacy migration
+
+The fast suite SHALL use a reduced unmanaged worker with a writable-layer home and a compatible plugin throughout. It SHALL exercise controller replacement, stopped-controller recovery and rollback. It cannot establish an upgrade from an incompatible plugin or a full worker image build.
+
+#### Scenario: Adoption encounters a legacy home
+
+- **WHEN** management is enabled and migration is interrupted after verified copy and again after replacement connects
+- **THEN** the suite checks that ordinary deployment refuses both the legacy home and pending migration
+- **AND** retries must preserve the receipt, machine identity, files and engine access
+
+#### Scenario: Migrated worker is stopped
+
+- **WHEN** recovery starts the migrated worker
+- **THEN** the suite checks the same machine identity and data return
+
+### Requirement: Full coverage includes managed replacement and restore
+
+The full suite SHALL start with a fresh managed Ubuntu worker, check replacement on image change and exercise recovery and rollback independently after controller drift and a failed worker build.
+
+#### Scenario: Worker image changes
+
+- **WHEN** the changed image replaces the worker container
+- **THEN** the suite checks continuity of the box, machine and home
+
+#### Scenario: A manual backup predates a live cache file
+
+- **WHEN** the suite restores the selected backup after deploying a changed release
+- **THEN** it checks the narrowed home exclusions and omitted image archives, restored release, controller health, machine identity and files
+- **AND** the excluded live file and pre-restore snapshot must survive
+
+### Requirement: Full worker checks distinguish sandbox evidence from connectivity
+
+The full suite SHALL check installed tools, skills and policies and exercise Codex and Claude Code with temporary homes, synthetic credentials and a deterministic Claude request. Neither suite establishes authenticated provider turns, model inference, BB Connect behavior or host OS upgrade compatibility.
+
+#### Scenario: Provider commands read test files
+
+- **WHEN** the commands attempt to read a control and a protected synthetic credential
+- **THEN** the control must be readable and the credential inaccessible
+
+#### Scenario: Two browser launch paths are exercised
+
+- **WHEN** the suite checks standalone Chrome and a local headless Browser Automation session
+- **THEN** standalone Chrome must run JavaScript with renderer sandboxing
+- **AND** the plugin check covers opening, taking a synthetic page snapshot and closing the session without establishing renderer sandboxing for that session

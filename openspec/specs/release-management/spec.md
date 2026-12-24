@@ -27,7 +27,12 @@ Operators SHALL make deployment changes in the repository first. Plan and deploy
 
 ### Requirement: Adoption preserves the existing installation
 
-Before adopting a healthy installation, the operator MUST make a consistent backup and verify that the private deployment root uses the existing controller data mount and, when enabled, the engine's live TLS material and data volume. Adoption SHALL preserve the existing service project and bridge identities, required sign-in and worker identity. The operator MUST carry over applicable host overrides and resolve differences in mounts, profiles, firewall rules and settings in the plan before applying.
+Before adopting a healthy installation, the operator MUST make a consistent backup and verify that the private deployment root uses the existing controller data mount and any enabled engine's live TLS material and data volume. Adoption SHALL preserve service project and bridge identities, required sign-in and worker identity.
+
+#### Scenario: Adoption plan reveals differences
+
+- **WHEN** the operator prepares the first deployment of an existing installation
+- **THEN** the operator MUST carry over applicable host overrides and resolve planned differences in mounts, profiles, firewall rules and settings before applying
 
 #### Scenario: The deployment root cannot use the existing state paths
 

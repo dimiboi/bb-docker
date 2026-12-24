@@ -8,7 +8,12 @@ Define the state a verified backup preserves and the conditions for restoring it
 
 ### Requirement: Backups preserve essential deployment state
 
-Backups SHALL capture consistent controller data, including database recovery files, attachments, identity, credentials, plugin state and installed plugin sources. They SHALL preserve private deployment configuration, engine TLS material, current and previous release state, and mounted worker home state, including machine identity, credentials, sessions, thread storage and unpushed work. They SHALL include development engine data when the engine volume contains containers or application volumes. They SHALL exclude documented regenerable caches, diagnostics and package directories, along with recursive copies of backup and maintenance data.
+Backups SHALL capture consistent controller data, including database recovery files, attachments, identity, credentials, plugin state and installed sources. They SHALL preserve private configuration, engine TLS material, current and previous release state and essential mounted-home data. They SHALL exclude documented regenerable caches, diagnostics and package directories and avoid recursive capture of backups and maintenance data.
+
+#### Scenario: Worker projects contain unpublished changes
+
+- **WHEN** backup captures the mounted worker home
+- **THEN** it MUST retain machine identity, credentials, sessions, thread storage and unpushed work
 
 #### Scenario: An installed plugin loads from a source cache
 
@@ -23,7 +28,7 @@ Backups SHALL capture consistent controller data, including database recovery fi
 #### Scenario: The engine contains application state
 
 - **WHEN** the engine volume contains containers or application volumes
-- **THEN** backup pauses the engine for capture and restore includes the recorded engine data
+- **THEN** backup SHALL pause the engine and capture its volume, and restore SHALL include the recorded engine data
 
 #### Scenario: The engine holds only unused image layers
 
@@ -41,7 +46,18 @@ Every backup SHALL record the required image IDs and tags. State backups SHALL o
 
 ### Requirement: Backups verify the capture before publication
 
-Backup SHALL check available space and, when the controller is reachable, validate idleness before stopping services. It SHALL report projected size, image inclusion, engine volume inclusion and expected downtime scope before capture. It SHALL capture the included state with writes paused, restart affected services in safe order and keep the backup private on persistent storage. Compression and full verification can run after restart. Publication SHALL require verification of checksums, archive integrity, paths, ownership, permissions and filesystem metadata, including readback of captured volumes. The manifest SHALL describe the captured state without exposing secret values.
+Backup SHALL check space and, when the controller is reachable, idleness before stopping services. It SHALL pause writes for capture, restart affected services in safe order and keep backups private on persistent storage. Compression and full verification may follow restart. Publication MUST wait for verification.
+
+#### Scenario: Operator reviews the capture scope
+
+- **WHEN** backup prepares to stop services
+- **THEN** it SHALL report projected size, image and engine volume inclusion and expected downtime scope
+
+#### Scenario: Backup is ready for publication
+
+- **WHEN** backup verifies captured state
+- **THEN** it MUST check checksums, archive integrity, paths, ownership, permissions and filesystem metadata and read back captured volumes
+- **AND** the manifest MUST describe the captured state without exposing secret values
 
 #### Scenario: Capture fails after services stop
 

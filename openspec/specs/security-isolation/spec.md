@@ -8,7 +8,13 @@ Define the trust boundaries of a single-owner deployment, the protections applie
 
 ### Requirement: Administrative authority stays within the trusted deployment boundary
 
-The operator MUST trust the controller, its plugins, the loaders, the repositories and the agents. The controller and its plugins have host administrative authority through the host Docker socket. Policy loaders have authority to add kernel policy and SHALL run with read-only roots, without network access or the Docker socket. The worker SHALL run without privileged mode, added capabilities, the host Docker socket or host project mounts. Threads share the worker account and containers share the host kernel. The operator MUST use separate infrastructure for mutually untrusted workloads.
+The operator MUST trust the controller, plugins, policy loaders, repositories and agents. The controller and plugins can administer the host through its Docker socket. Threads share a worker account and containers share the host kernel. Mutually untrusted workloads MUST use separate infrastructure.
+
+#### Scenario: Worker and policy loaders start
+
+- **WHEN** deployment starts these containers
+- **THEN** the worker MUST run without privileged mode, added capabilities, the host Docker socket or host project mounts
+- **AND** loaders with authority to add kernel policy MUST use read-only roots and have neither network access nor the Docker socket
 
 #### Scenario: An agent needs Docker
 
@@ -31,7 +37,23 @@ The controller SHALL require sign-in before exposing its bridge listener. Host p
 
 ### Requirement: Agent commands retain their provider-specific boundaries
 
-The worker SHALL enforce its AppArmor and seccomp policies. For the provider versions and sandboxed modes described in the agent guide, Codex and Claude Code SHALL restrict project writes to the checkout and deny reads of selected provider and machine credentials. Codex SHALL use the worker network without provider filtering in workspace mode. Neither provider offers a documented guarantee of LAN or tailnet isolation. Claude Code SHALL use its filtered network, with Auto able to approve additional destinations per command, and SHALL apply its credential read restrictions to both shell and native file access. Codex Full Access disables the command sandbox. Pi has no configured command sandbox. The operator MUST account for wider access by unsandboxed commands and delegated children. Sandboxed commands can see worker processes and their command lines. The operator MUST keep secrets out of command-line arguments.
+The worker SHALL enforce AppArmor and seccomp. In the documented sandboxed versions and modes, Codex and Claude Code SHALL restrict project writes to the checkout and deny reads of selected provider and machine credentials. Claude Code MUST enforce credential restrictions for both shell and native file access.
+
+#### Scenario: A sandboxed command accesses the network
+
+- **WHEN** a provider runs a command in the documented sandbox
+- **THEN** Codex workspace mode SHALL use the worker network without provider filtering and Claude Code SHALL use a filtered network where Auto may approve additional destinations per command
+- **AND** neither provider guarantees LAN or tailnet isolation
+
+#### Scenario: A command can see other worker processes
+
+- **WHEN** agents share a worker
+- **THEN** operators MUST keep secrets out of command-line arguments because sandboxed commands can see worker processes and their command lines
+
+#### Scenario: A task leaves the usual command sandbox
+
+- **WHEN** an operator selects Codex Full Access, uses Pi or delegates a command
+- **THEN** the operator MUST account for wider access because Full Access disables the command sandbox, Pi has no configured command sandbox and delegated children may have broader permissions
 
 #### Scenario: Claude Code uses the BB session relay
 
@@ -50,7 +72,17 @@ The worker SHALL enforce its AppArmor and seccomp policies. For the provider ver
 
 ### Requirement: Credentials stay private and provider access is explicit
 
-The owner MUST sign in to providers interactively on the worker and keep account data, keys, private settings and backups in protected state outside tracked files, images and diagnostic output. GitHub logins MUST use narrowly scoped permissions. The default Codex policy leaves the GitHub CLI token readable to its shell commands, so the operator MUST explicitly deny the login file if command access to the token is unacceptable. Claude Code SHALL mask the token for shell reads, deny native file reads of the login file and limit substitution of the real token to the GitHub API. Both authenticated paths retain the permissions granted by the account.
+The owner MUST sign in interactively on the worker and keep account data, keys, private settings and backups in protected state outside tracked files, images and diagnostic output. GitHub logins MUST use narrowly scoped permissions. Both authenticated provider paths retain the account's granted permissions.
+
+#### Scenario: A GitHub CLI login is present
+
+- **WHEN** Codex shell commands use the default policy
+- **THEN** they can read the token and the operator MUST deny the login file explicitly if that exposure is unacceptable
+
+#### Scenario: Claude Code authenticates to GitHub
+
+- **WHEN** the configured token pattern matches the login file
+- **THEN** Claude Code SHALL mask the token for shell reads, deny native file reads of the login file and limit substitution of the real token to the GitHub API
 
 #### Scenario: Claude Code cannot mask the GitHub login file
 
@@ -78,7 +110,12 @@ The stock local Browser Automation session SHALL be used only for trusted pages 
 
 ### Requirement: Development Docker is a separately confined shared service
 
-When enabled, the development daemon SHALL run rootless in a sibling container under its own AppArmor and seccomp policies, with persistent engine data independent of the worker. Permissions needed for nested containers SHALL remain on the engine. Its relaxed system path masks and shared host kernel leave it unsuitable as a boundary for hostile workloads. The API SHALL require mutual TLS from the configured bridge source range, with no published host port. Development clients with valid credentials share control of all engine containers, images and volumes.
+The optional daemon SHALL run rootless in a sibling container with separate AppArmor and seccomp policies and persistent data independent of the worker. Nested container permissions MUST stay on the engine. Relaxed system path masks and a shared host kernel make it unsuitable for hostile workloads. The API SHALL require mutual TLS from the configured bridge source range and publish no host port.
+
+#### Scenario: Several clients share the daemon
+
+- **WHEN** development clients have valid credentials
+- **THEN** they share control of all engine containers, images and volumes
 
 #### Scenario: An unauthenticated client reaches the engine endpoint
 
@@ -103,7 +140,13 @@ When enabled, the development daemon SHALL run rootless in a sibling container u
 
 ### Requirement: Engine TLS identities have a controlled lifecycle
 
-The operator MUST keep the CA signing key private and outside containers, images and repositories. The daemon SHALL use protected, read-only server credentials and the worker SHALL keep its client key in private persistent state. Provisioning SHALL require exactly one running worker identified by its persistent label and expected name and refuse to overwrite an existing context. The operator MUST verify rootless API access from the worker over mutual TLS after provisioning or replacement. Reissue leaves the previous certificate valid until expiry under the same CA.
+The operator MUST keep the CA signing key private and outside containers, images and repositories. The daemon SHALL use protected read-only server credentials. The worker SHALL keep its client key in private persistent state. Reissue leaves the previous certificate valid until expiry under the same CA.
+
+#### Scenario: Provisioning targets a worker
+
+- **WHEN** provisioning creates a client context
+- **THEN** it MUST require exactly one running worker identified by persistent label and expected name and refuse to overwrite an existing context
+- **AND** the operator MUST verify rootless API access from the worker over mutual TLS after provisioning or replacement
 
 #### Scenario: A client certificate needs ordinary renewal
 
