@@ -8,7 +8,7 @@ Define the intended coverage and limits of the fast and full deployment suites i
 
 ### Requirement: Clean runs isolate the deployment target
 
-Each clean suite SHALL use a unique guest with its own kernel, Docker daemon and AppArmor policy store. It SHALL ignore deployment host settings, use no shared directories or forwarded SSH agent and require no production credentials. The guest has outbound network access, so operators MUST use trusted inputs.
+Each clean suite SHALL use dedicated guests, each with its own kernel, Docker daemon and AppArmor policy store. It SHALL ignore deployment host settings, use no shared directories or forwarded SSH agent and require no production credentials. Guests have outbound network access, so operators MUST use trusted inputs.
 
 #### Scenario: Local changes exist at suite start
 
@@ -19,7 +19,7 @@ Each clean suite SHALL use a unique guest with its own kernel, Docker daemon and
 #### Scenario: Guest retention depends on the run
 
 - **WHEN** a clean suite exits normally with success or failure
-- **THEN** it deletes the guest, although forced interruption can leave it behind
+- **THEN** it deletes its disposable guests, although forced interruption can leave a guest behind
 - **AND** the separate persistent inspection guest uses the fast fixture and retains state across stops
 
 ### Requirement: Both suites exercise deployment and cold boot
@@ -44,7 +44,7 @@ Both suites SHALL check required sign-in, worker connectivity, enforced AppArmor
 
 ### Requirement: Fast coverage includes interrupted legacy migration
 
-The fast suite SHALL use a reduced unmanaged worker with a writable-layer home and a compatible plugin throughout. It SHALL exercise controller replacement, stopped-controller recovery and rollback. It cannot establish an upgrade from an incompatible plugin or a full worker image build.
+The fast suite SHALL exercise controller replacement, stopped-controller recovery, rollback and cold boot with a reduced worker and a compatible plugin. The ordinary lifecycle guest uses a mounted worker home volume. Only the separate legacy migration guest starts with an unmanaged worker whose home is in its writable layer. Neither guest establishes an upgrade from an incompatible plugin or a full worker image build.
 
 #### Scenario: Adoption encounters a legacy home
 
@@ -66,11 +66,13 @@ The full suite SHALL start with a fresh managed Ubuntu worker, check replacement
 - **WHEN** the changed image replaces the worker container
 - **THEN** the suite checks continuity of the box, machine and home
 
-#### Scenario: A manual backup predates a live cache file
+#### Scenario: An excluded cache marker exists before manual backup
 
-- **WHEN** the suite restores the selected backup after deploying a changed release
+- **GIVEN** the suite writes an excluded cache marker before taking the manual backup
+- **WHEN** the suite restores that backup after deploying a changed release
 - **THEN** it checks the narrowed home exclusions and omitted image archives, restored release, controller health, machine identity and files
-- **AND** the excluded live file and pre-restore snapshot must survive
+- **AND** the marker must contain the same bytes after restore and the pre-restore snapshot must survive
+- **AND** the VM leaves the marker unchanged between backup and restore. The separate offline check in `tests/test_backup.py` covers preservation of live content changed after backup.
 
 ### Requirement: Full worker checks distinguish sandbox evidence from connectivity
 

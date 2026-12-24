@@ -13,7 +13,13 @@ Backups SHALL capture consistent controller data, including database recovery fi
 #### Scenario: Worker projects contain unpublished changes
 
 - **WHEN** backup captures the mounted worker home
-- **THEN** it MUST retain machine identity, credentials, sessions, thread storage and unpushed work
+- **THEN** it MUST retain machine identity, credentials, sessions, thread storage and unpushed work in included project directories
+
+#### Scenario: Pending edits are in an excluded linked worktree
+
+- **WHEN** a BB linked worktree resides under the excluded `.bb-machines/*/plugins/` tree
+- **THEN** its pending edits are outside the archive despite the guide's intent to protect unpushed work
+- **AND** the operator must preserve them separately. Restore can merge excluded files from a surviving home volume, but the backup alone cannot recover them after volume loss.
 
 #### Scenario: An installed plugin loads from a source cache
 
@@ -46,7 +52,7 @@ Every backup SHALL record the required image IDs and tags. State backups SHALL o
 
 ### Requirement: Backups verify the capture before publication
 
-Backup SHALL check space and, when the controller is reachable, idleness before stopping services. It SHALL pause writes for capture, restart affected services in safe order and keep backups private on persistent storage. Compression and full verification may follow restart. Publication MUST wait for verification.
+Backup SHALL check space before stopping services. Manual backups and ordinary pre-deploy captures SHALL also check for idle work when the controller is reachable. Backup SHALL pause writes for capture, restart affected services in safe order and keep backups private on persistent storage. Compression and full verification may follow restart. Publication MUST wait for verification.
 
 #### Scenario: Operator reviews the capture scope
 
@@ -78,6 +84,12 @@ Backup SHALL check space and, when the controller is reachable, idleness before 
 ### Requirement: Restore requires an exact verified backup and a verified pre-restore snapshot
 
 Restore MUST require the exact backup ID and validate access permissions, manifest, checksums, archive paths and integrity before overwriting state. It MUST first capture and verify a private snapshot of the current installation, including when that installation is broken.
+
+#### Scenario: Restore can interrupt active work
+
+- **WHEN** the operator prepares for a full restore
+- **THEN** the operator must pause new work and ensure active and queued work has cleared before starting restore
+- **AND** the pre-restore snapshot can stop the worker without an idle check, even when the controller is reachable
 
 #### Scenario: The selected backup cannot be verified
 

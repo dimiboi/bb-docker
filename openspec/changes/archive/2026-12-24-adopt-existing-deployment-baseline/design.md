@@ -17,6 +17,15 @@ Record the rationale and preserve the original guarantees. `ADDED` denotes entry
 - [Security isolation](https://github.com/dimiboi/bb-docker/blob/a9a3a604046a91892e9ae0c22353813a733759bb/openspec/specs/security-isolation/spec.md) owns trust and enforcement across the administrative controller, shared unprivileged worker, provider-specific command sandboxes and separate rootless engine over mutual TLS. Engine network controls cover the engine only. Stock local browser sessions are for trusted pages. Untrusted pages require a verified sandbox in the actual session. [Security model](https://github.com/dimiboi/bb-docker/blob/8dbdd6047ab198744a65b5058337a32310afc6c6/docs/security.md)
 - [VM verification](https://github.com/dimiboi/bb-docker/blob/a9a3a604046a91892e9ae0c22353813a733759bb/openspec/specs/vm-verification/spec.md) owns guest evidence. Fast coverage uses a compatible legacy migration fixture. Full coverage adds managed image replacement, restore and provider and browser probes. The plugin probe checks session operation. Renderer sandbox evidence comes from standalone Chrome. Authenticated provider turns, inference, BB Connect and host OS upgrades sit outside guest coverage. [VM guide](https://github.com/dimiboi/bb-docker/blob/8dbdd6047ab198744a65b5058337a32310afc6c6/docs/vm.md)
 
+## Review clarifications after archival
+
+The linked guides describe the intended baseline. Review of the implementation identified four limits to that description. These corrections apply to the canonical specs and archived deltas. The completed checklist records the original adoption.
+
+- The worker backup excludes the plugin tree, which can contain linked worktrees with pending edits. A separate copy protects those edits if the live volume is lost.
+- Manual and ordinary pre-deploy backups check idleness when possible. Full restore can stop the worker for its pre-restore snapshot without that check. Operators need to pause work first.
+- The fast suite uses a volume-backed home for ordinary lifecycle checks and a separate guest for legacy migration.
+- The full VM checks an unchanged marker created before backup. The offline backup check covers changes made to excluded live content after backup.
+
 ## Risks / Trade-offs
 
 Reviewers could mistake the historical deltas for pending additions. A second merge could duplicate requirements or fail on existing names. Review the editorial changes against the original guarantees, compare each delta with its current canonical spec and skip merging during archival. Preserve the reviewed canonical files byte-for-byte across archival.

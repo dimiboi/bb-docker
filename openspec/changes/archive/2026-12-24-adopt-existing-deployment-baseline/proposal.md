@@ -25,7 +25,7 @@ The following capabilities were new to OpenSpec at baseline adoption.
 
 ### Modified Capabilities
 
-No behavior changes. The editorial revisions cover backup and restore, release management and security isolation. The other three canonical files remain unchanged.
+No runtime behavior changes. The initial editorial revisions covered backup and restore, release management and security isolation. Subsequent review qualified the backup and VM descriptions in both the canonical specs and archived deltas.
 
 ## Impact
 
