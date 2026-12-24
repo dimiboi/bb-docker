@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 import zlib
 
 
@@ -101,6 +102,9 @@ def fake_command(executable, args):
         service = options[-1]
         state["actions"].append(words)
         if action == "build":
+            if state.get("fail_build") == service:
+                state_file.write_text(json.dumps(state))
+                sys.exit(1)
             tags[TAGS[service]] = "sha256:" + str(len(state["actions"])).zfill(64)
         else:
             assert action == "up" and "--no-build" in options and "--no-deps" in options, args
@@ -200,11 +204,13 @@ def fake_command(executable, args):
                 archive.addfile(item, io.BytesIO(data))
             sys.stdout.buffer.write(buffer.getvalue())
     elif args[0] == "stop":
+        state["actions"].append(["stop", args[-1]])
         container = containers.get(args[-1])
         if container:
             container["State"]["Running"] = False
             container["State"]["Status"] = "exited"
     elif args[0] == "start":
+        state["actions"].append(["start", args[-1]])
         container = containers.get(args[-1])
         if container:
             container["State"]["Running"] = True
@@ -541,6 +547,37 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.pointer("current"), SECOND)
         self.assertEqual(self.pointer("previous"), THIRD)
 
+    def test_compose_builds_before_backup_and_failed_build_has_no_backup_or_stop(self):
+        self.revision(FIRST)
+        self.run_action("deploy")
+        baseline = self.state()
+        self.revision(SECOND, change_loader=True)
+        self.run_action("deploy")
+        actions = self.state()["actions"][len(baseline["actions"]):]
+        tag_index = next(i for i, action in enumerate(actions) if action[:2] == ["image", "tag"])
+        build_index = next(i for i, action in enumerate(actions)
+                           if action == ["build", "bb-security"])
+        stop_index = next(i for i, action in enumerate(actions) if action[0] == "stop")
+        self.assertLess(tag_index, build_index)
+        self.assertLess(build_index, stop_index)
+
+        baseline = self.state()
+        backups_before = sorted(path.name for path in (self.host / "backups").iterdir())
+        self.revision(THIRD, change_loader=True)
+        state = self.state()
+        state["fail_build"] = "bb-security"
+        self.set_state(state)
+        self.run_action("deploy", error="failed (1)")
+        after = self.state()
+        self.assertEqual(after["containers"], baseline["containers"])
+        self.assertEqual(sorted(path.name for path in (self.host / "backups").iterdir()),
+                         backups_before)
+        self.assertEqual(self.pointer("current"), SECOND)
+        self.assertFalse((self.host / "releases" / THIRD).exists())
+        failed_actions = after["actions"][len(baseline["actions"]):]
+        self.assertIn(["build", "bb-security"], failed_actions)
+        self.assertFalse(any(action[0] in ("stop", "start", "up") for action in failed_actions))
+
     def test_deploy_backup_gate_noop_manual_and_failure_abort(self):
         self.revision(FIRST)
         self.run_action("plan")
@@ -620,6 +657,83 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.state(), state)
         self.assertEqual(self.pointer("current"), FIRST)
         self.assertFalse((self.host / "releases" / SECOND).exists())
+
+
+class ManagedBuildOrderTests(unittest.TestCase):
+    def deploy(self, *, fail_build):
+        from scripts import host
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        (root / "data").mkdir()
+        events = []
+        revision = "f" * 40
+
+        model = {
+            "setup": {"image": "fixture/bb:1", "volumes": [], "build": {"context": str(root)}},
+            "bb": {"image": "fixture/bb:1", "volumes": [],
+                   "environment": {"BB_APP_URL": "http://bb.local", "BB_BOX_ID": ""}},
+            "bb-security": {"image": "fixture/loader:1", "volumes": []},
+        }
+
+        def docker(*args, **kwargs):
+            events.append(("docker", args))
+            if args[:2] == ("image", "inspect"):
+                return "sha256:" + "b" * 64
+            if args[1:3] == ("-p", "bb") and "config" in args:
+                return json.dumps({"services": model}) if "--format" in args else ""
+            return ""
+
+        def command(*args, **kwargs):
+            events.append(("command", args))
+            if args[:2] == ("bash", "worker/build.sh") and fail_build:
+                raise RuntimeError("worker build failed")
+            return ""
+
+        def backup(*args, **kwargs):
+            events.append(("backup",))
+            raise RuntimeError("backup reached")
+
+        with patch.dict(os.environ), patch.multiple(
+                host, environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
+                worker_id=lambda **kw: (None, ""), bridge=lambda: None,
+                check_state=lambda *a: None, check_auth=lambda: None, idle=lambda: None,
+                recovery_matches=lambda _: True, unpack=lambda dest: None, command=command,
+                browser_profile=lambda _: {}, release_module=lambda *a: types.SimpleNamespace(),
+                worker_options=lambda *a, **kw: (True, None), worker_inputs=lambda _: "e" * 64,
+                inputs=lambda *a, **kw: {"bb-security": "input", "bb": "input"},
+                _create_backup=backup, verify=lambda *a: None):
+            with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new=io.StringIO()):
+                if fail_build:
+                    with self.assertRaisesRegex(RuntimeError, "worker build failed"):
+                        host.deploy(root, "deploy", revision, Path(tmp))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "backup reached"):
+                        host.deploy(root, "deploy", revision, Path(tmp))
+        return events, root
+
+    def test_worker_and_compose_builds_precede_backup(self):
+        events, root = self.deploy(fail_build=False)
+        worker_build = next(i for i, event in enumerate(events)
+                            if event[0] == "command" and event[1][:2] == ("bash", "worker/build.sh"))
+        builds = [i for i, event in enumerate(events) if event[0] == "docker"
+                  and event[1][:2] == ("compose", "-p") and "build" in event[1]]
+        backup = next(i for i, event in enumerate(events) if event[0] == "backup")
+        self.assertTrue(builds)
+        self.assertLess(worker_build, min(builds))
+        self.assertLess(max(builds), backup)
+        self.assertFalse(any(event[0] == "docker" and event[1][0] in ("stop", "up")
+                             for event in events))
+        self.assertTrue((root / "releases" / ("worker-" + "e" * 64 + ".id")).is_file())
+
+    def test_worker_build_failure_stops_before_backup_or_service_change(self):
+        events, root = self.deploy(fail_build=True)
+        self.assertIn(("command", ("bash", "worker/build.sh",
+                                   "bb-deploy/worker:" + "e" * 64)), events)
+        self.assertFalse(any(event[0] == "backup" for event in events))
+        self.assertFalse(any(event[0] == "docker" and (
+            event[1][0] in ("stop", "up") or "build" in event[1]) for event in events))
+        self.assertFalse((root / "releases").exists())
 
 
 if __name__ == "__main__":

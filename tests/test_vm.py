@@ -148,15 +148,18 @@ class VMTests(unittest.TestCase):
         revision = "a" * 40
         run.e2e(revision)
         run.e2e(revision, full=True)
-        first, second = vm_factory.call_args_list
-        self.assertRegex(first.args[0], r"^bb-e2e-[0-9a-f]{8}$")
-        self.assertRegex(second.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
-        self.assertEqual(guest.script.call_args_list, [call("provision", "fast"), call("provision", "full")])
+        fast_guest, legacy_guest, full_guest = vm_factory.call_args_list
+        self.assertRegex(fast_guest.args[0], r"^bb-e2e-[0-9a-f]{8}$")
+        self.assertRegex(legacy_guest.args[0], r"^bb-e2e-[0-9a-f]{8}$")
+        self.assertRegex(full_guest.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
+        self.assertEqual(guest.script.call_args_list,
+                         [call("provision", "fast"), call("provision", "fast"), call("provision", "full")])
         guest.test.assert_called_once_with(revision)
         fast.assert_called_once_with(guest, revision)
         migrate.assert_called_once_with(guest, revision)
         full.assert_called_once_with(guest, revision)
-        self.assertEqual(guest.stop.call_args_list, [call(destroy=True), call(destroy=True)])
+        self.assertEqual(guest.stop.call_args_list,
+                         [call(destroy=True), call(destroy=True), call(destroy=True)])
 
     @patch("vm.run.git", return_value=b"echo committed worker checks")
     @patch.object(run.VM, "worker", return_value="b" * 64)

@@ -270,6 +270,9 @@ def managed_worker(vm, *, legacy=False):
 
 
 def migrate_legacy_worker(vm, revision):
+    vm.deploy(revision)
+    vm.script("worker", "legacy")
+    vm.script("check", "seed-home")
     legacy = managed_worker(vm, legacy=True)
     receipt_path = f"{ROOT}/migrations/{legacy.box}/receipt.json"
     vm.ssh("set -eu; cd /srv/bb; "
@@ -330,17 +333,24 @@ def converge(src, tag, image_id, worker, box_id, machine_id, **kwargs):
                 "Migration did not start a replacement on the receipt's worker image")
         require((replacement.box, replacement.machine) == (legacy.box, legacy.machine),
                 "Migration changed the worker identity")
+        vm.script("check", "seed-engine")
         vm.script("check", "persist")
 
         before = vm.ids()
         result = vm.deploy(migrated, capture=True, check=False)
         require(result.returncode == 1 and b"Unfinished worker migration" in result.stderr,
                 "Ordinary deploy bypassed migration receipt verification")
+        require(vm.ids() == before, "Refused ordinary deploy changed containers")
         vm.deploy(migrated, "migrate-worker")
         current_release(vm, migrated)
+        resumed = vm.ids()
+        require(resumed.get("bb-security") == before.get("bb-security"),
+                "Resumed migration replaced bb-security")
+        require(managed_worker(vm) == replacement, "Resumed migration replaced the worker")
+        before = vm.ids()
         vm.deploy(migrated)
         require(vm.ids() == before and managed_worker(vm) == replacement,
-                "Resumed migration or repeat deploy replaced containers")
+                "Repeat deploy replaced containers")
         require(vm.ssh(f"cat {receipt_path}", capture=True).stdout == raw, "Migration receipt changed on resume")
         vm.ssh(f"docker exec bb bb box stop {replacement.box} --machine")
         vm.deploy(migrated, "recover")
@@ -488,20 +498,23 @@ def full_lifecycle(vm, revision):
 def e2e(revision, *, full=False):
     mode = "full" if full else "fast"
     prefix = "bb-e2e-full-" if full else "bb-e2e-"
-    vm = VM(prefix + secrets.token_hex(4))
-    require(not vm.directory.exists(), "Test VM already exists")
-    try:
-        vm.start()
-        vm.script("provision", mode)
-        if full:
-            full_lifecycle(vm, revision)
-        else:
+    if full:
+        cases = [lambda vm: full_lifecycle(vm, revision)]
+    else:
+        def normal(vm):
             vm.test(revision)
             lifecycle(vm, revision)
-            migrate_legacy_worker(vm, revision)
-    finally:
-        if vm.owned():
-            vm.stop(destroy=True)
+        cases = [normal, lambda vm: migrate_legacy_worker(vm, revision)]
+    for case in cases:
+        vm = VM(prefix + secrets.token_hex(4))
+        require(not vm.directory.exists(), "Test VM already exists")
+        try:
+            vm.start()
+            vm.script("provision", mode)
+            case(vm)
+        finally:
+            if vm.owned():
+                vm.stop(destroy=True)
     print(f"{mode} deployment, rollback and cold boot passed", flush=True)
 
 

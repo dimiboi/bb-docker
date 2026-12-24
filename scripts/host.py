@@ -814,9 +814,41 @@ def deploy(root, action, sha, tmp):
     publication = bool(not target.exists() or current != sha or previous_link != previous)
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
                           or box_or_controller_change or migration)
+    # Build every needed image before the backup stops anything. A failed build
+    # leaves the running release, backups and pointers untouched.
+    if managed and not state["image"]:
+        command("bash", "worker/build.sh", state["tag"], cwd=src, timeout=3600)
+        state["image"] = image_id(state["tag"])
+        releases.mkdir(exist_ok=True)
+        built = tmp / "worker.id"
+        built.write_text(state["image"])
+        built.replace(releases / ("worker-" + key + ".id"))
+    # Keep images reachable even when Compose rebuilds the same local tag.
+    for s, item in live.items():
+        if s in changed:
+            docker("image", "tag", item["Image"], "bb-deploy/" + s + ":" + item["Image"].split(":")[1])
+    for s in changed:
+        if rollback:
+            docker("image", "tag", saved["images"][s], model[s]["image"])
+        else:
+            build = "setup" if s == "bb" else s
+            compose(build, "build", build)
+
+    if changed or (managed and build_pending):
+        require(worker_id(allow_stopped=allow_stopped) == (worker, box),
+                "Worker changed during build")
+        require(not network or bridge() == network, "Network changed during build")
+        before_build = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
+        now = {s: (item["Id"], item["State"]["Running"])
+               for s, item in inventory(engine, restore=restoring or starting).items()}
+        require(before_build == now, "Deployment changed during build")
+
     if action == "deploy" and needs_mutation:
         if not fresh and not offline:
             idle()
+            require(worker_id(allow_stopped=allow_stopped) == (worker, box),
+                    "Worker changed before pre-deploy backup")
+            require(not network or bridge() == network, "Network changed before pre-deploy backup")
         backup_id = _create_backup(
             root, reason="pre-deploy-" + sha[:7], sha=sha, check_healthy=False,
             verify_services=True, automatic=True, include_images=False)
@@ -833,22 +865,6 @@ def deploy(root, action, sha, tmp):
         releases.mkdir(exist_ok=True)
         src.rename(target)
     src = target
-    if managed and not state["image"]:
-        command("bash", "worker/build.sh", state["tag"], cwd=src, timeout=3600)
-        state["image"] = image_id(state["tag"])
-        built = tmp / "worker.id"
-        built.write_text(state["image"])
-        built.replace(releases / ("worker-" + key + ".id"))
-    # Keep images reachable even when Compose rebuilds the same local tag.
-    for s, item in live.items():
-        if s in changed:
-            docker("image", "tag", item["Image"], "bb-deploy/" + s + ":" + item["Image"].split(":")[1])
-    for s in changed:
-        if rollback:
-            docker("image", "tag", saved["images"][s], model[s]["image"])
-        else:
-            build = "setup" if s == "bb" else s
-            compose(build, "build", build)
 
     if changed:
         before = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}

@@ -308,20 +308,6 @@ def _box_size(box_id, name):
     return cores, memory
 
 
-def _restart_required(value):
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if key in ("restartRequired", "requiresRestart") and item is True:
-                return True
-            if key == "restart" and item in (True, "required", "needed"):
-                return True
-            if _restart_required(item):
-                return True
-    elif isinstance(value, list):
-        return any(_restart_required(item) for item in value)
-    return False
-
-
 def _bb_machines():
     return _rows(_bb("List BB machines", "machine", "list"), "BB machines")
 
@@ -518,11 +504,9 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
 
     if original and size_changed:
         print(f"Resize the BB Box worker to {cores} cores, {memory_gib} GiB memory")
-        reply = _object(_bb("Resize BB Box machine", "box", "machines", "resize", box_id,
-                            "--cores", str(cores), "--memory-gib", str(memory_gib), timeout=600),
-                        "BB Box resize")
-        _require(not _restart_required(reply),
-                 "BB Box resize requires a restart. Replace the worker through the normal rebuild path.")
+        _command("Resize BB Box machine", "docker", "exec", "bb", "bb", "box", "machines",
+                 "resize", box_id, "--cores", str(cores), "--memory-gib", str(memory_gib),
+                 timeout=600)
         _require(_box_size(box_id, original.name) == (cores, memory_gib),
                  "BB Box did not resize the worker to the expected size")
 

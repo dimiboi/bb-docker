@@ -4,16 +4,26 @@ set -euo pipefail
 cd /srv/bb
 worker=$(docker ps -q --no-trunc --filter label=bbbox.box)
 [[ $worker =~ ^[0-9a-f]{64}$ ]]
+seed_home() {
+    echo test >data/test-marker
+    docker exec -u box "$worker" sh -ec '
+        umask 077
+        mkdir -p "$HOME/vm-checkout"
+        echo synthetic >"$HOME/vm-checkout/test-marker"
+    '
+}
+
+seed_engine() {
+    docker exec -u box "$worker" docker --context dev-engine run --rm \
+        -v test-state:/state busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d sh -ec 'echo test >/state/test-marker'
+}
+
 case ${1:-check} in
+    seed-home) seed_home; exit ;;
+    seed-engine) seed_engine; exit ;;
     seed)
-        echo test >data/test-marker
-        docker exec -u box "$worker" sh -ec '
-            umask 077
-            mkdir -p "$HOME/vm-checkout"
-            echo synthetic >"$HOME/vm-checkout/test-marker"
-        '
-        docker exec -u box "$worker" docker --context dev-engine run --rm \
-            -v test-state:/state busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d sh -ec 'echo test >/state/test-marker'
+        seed_home
+        seed_engine
         exit
         ;;
     persist)

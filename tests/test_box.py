@@ -61,7 +61,9 @@ class Fixture:
         preset = desired["kinds"]["linux"]["presets"]["small"]
         self.cores = preset["cores"]
         self.memory_gib = preset["memoryMiB"] // 1024
-        self.resize_restart = False
+        self.resize_fail = False
+        self.resize_wrong_size = False
+        self.resize_calls = []
         self.rebuild_resets_size = None
         self.create_wrong_size = False
 
@@ -113,6 +115,20 @@ class Fixture:
                 return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
             self.config = dict(draft, revision=draft["revision"] + 1)
             return ""
+        if args[:7] == ("docker", "exec", "bb", "bb", "box", "machines", "resize"):
+            cli = args[4:]
+            self.reads.append(cli)
+            if "--json" in cli or "--restart" in cli or "--force" in cli:
+                return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
+            assert cli == ("box", "machines", "resize", BOX_ID,
+                           "--cores", "2", "--memory-gib", "3"), args
+            self.resize_calls.append(cli)
+            self.actions.append("resize")
+            if self.resize_fail:
+                return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
+            if not self.resize_wrong_size:
+                self.cores, self.memory_gib = 2, 3
+            return "Resized"
         assert args[:4] == ("docker", "exec", "bb", "bb") and args[-1] == "--json", args
         cli = args[4:-1]
         self.reads.append(cli)
@@ -159,15 +175,6 @@ class Fixture:
             if self.create_wrong_size:
                 self.memory_gib -= 1
             return self.record()
-        if cli[:4] == ("box", "machines", "resize", BOX_ID):
-            self.actions.append("resize")
-            assert "--restart" not in cli and "--force" not in cli
-            assert "--cores" in cli and "--memory-gib" in cli
-            self.cores = int(cli[cli.index("--cores") + 1])
-            self.memory_gib = int(cli[cli.index("--memory-gib") + 1])
-            if self.resize_restart:
-                return {"ok": True, "restartRequired": True}
-            return {"ok": True}
         if cli == ("box", "machines", "rebuild", BOX_ID):
             self.actions.append("rebuild")
             if self.fail_rebuild:
@@ -436,19 +443,35 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.converge(apply=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["resize"])
         self.assertEqual((fake.cores, fake.memory_gib), (2, 3))
+        self.assertEqual(fake.resize_calls, [
+            ("box", "machines", "resize", BOX_ID, "--cores", "2", "--memory-gib", "3")])
         self.assertEqual(self.converge(apply=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual(len(fake.resize_calls), 1)
         self.assertEqual(self.converge(status=True, image_id=IMAGE), (OLD, BOX_ID, MACHINE))
 
-    def test_resize_refuses_required_restart_without_force_or_restart(self):
+    def test_resize_failure_stops_without_restart_or_force(self):
         fake = self.fixture
         fake.image = IMAGE
         fake.memory_gib = 2
-        fake.resize_restart = True
-        self.assert_blocked("requires a restart", apply=True, image_id=IMAGE)
+        fake.resize_fail = True
+        self.assert_blocked("Resize BB Box machine failed", apply=True, image_id=IMAGE)
         self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual(fake.resize_calls, [
+            ("box", "machines", "resize", BOX_ID, "--cores", "2", "--memory-gib", "3")])
         self.assertEqual((fake.container, fake.image), (OLD, IMAGE))
         self.assertNotIn("--force", self.output.getvalue())
+        self.assertNotIn("--restart", self.output.getvalue())
+
+    def test_resize_readback_mismatch_is_rejected(self):
+        fake = self.fixture
+        fake.image = IMAGE
+        fake.memory_gib = 2
+        fake.resize_wrong_size = True
+        self.assert_blocked("did not resize the worker to the expected size",
+                            apply=True, image_id=IMAGE)
+        self.assertEqual(fake.actions, ["resize"])
+        self.assertEqual((fake.cores, fake.memory_gib), (2, 2))
 
     def test_resize_happens_before_rebuild_and_rebuild_verifies_size(self):
         fake = self.fixture
