@@ -32,6 +32,14 @@ class ClaudeGoalTests(unittest.TestCase):
             self.assertFalse(policy.get("allowManagedHooksOnly"))
             self.assertFalse(policy.get("disableAllHooks"))
 
+    def test_docker_failure_stops_probe_without_relaying_diagnostics(self):
+        error = subprocess.CompletedProcess(["docker"], 1, stderr=b"x509: synthetic private details")
+        with patch.object(claude_probe.subprocess, "run", return_value=error) as run, patch.dict(
+                os.environ, BB_THREAD_ID="thr_test"), patch("sys.stdin", io.StringIO(
+                    '{"thread":{"id":"thr_test"}}')), patch.object(Path, "read_bytes", side_effect=PermissionError):
+            self.assertEqual(claude_probe.probe(True), "missing-engine-tls")
+        run.assert_called_once()
+
     def test_rejection_executes_git_once_and_returns_one_blocker(self):
         calls = []
         run = subprocess.run

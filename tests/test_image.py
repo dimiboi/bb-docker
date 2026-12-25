@@ -130,6 +130,12 @@ class WorkerImageTests(unittest.TestCase):
             b"    --mount=type=cache,id=bb-box-apt,target=/var/cache/bb-box-apt,sharing=locked \\\n"
             b"    bash /mnt/customize.sh linux\n"
         )
+        tools = [
+            dict(name="claude-code", arch=arch, version="2.1.341",
+                 url=f"https://example.org/2.1.341/linux-{platform}/claude")
+            for arch, platform in (("x86_64", "x64"), ("arm64", "arm64"))
+        ]
+        tools.append(dict(name="codex", version="other"))
         upstream_files = {
             "docker/Dockerfile": upstream_dockerfile,
             "docker/customize.sh": b"",
@@ -137,6 +143,7 @@ class WorkerImageTests(unittest.TestCase):
             "docker/fork-hold": b"",
             "proxmox-lxc/host/common.sh": b"",
             "proxmox-lxc/template/baseline-packages.txt": b"unzip\n",
+            "proxmox-lxc/template/pins.json": json.dumps({"tools": tools}).encode(),
             "proxmox-lxc/template/guest/apt.sh": b"#!/bin/bash\nexit 0\n",
             "proxmox-lxc/template/guest/baseline.sh": b"URIs: http://gb.archive.ubuntu.com/ubuntu\n",
             "unrelated": b"outside the selected setup paths",
@@ -208,6 +215,7 @@ class WorkerImageTests(unittest.TestCase):
             "Dockerfile", "docker/Dockerfile", "docker/customize.sh", "docker/start",
             "docker/fork-hold", "proxmox-lxc/host/common.sh",
             "proxmox-lxc/template/baseline-packages.txt",
+            "proxmox-lxc/template/pins.json",
             "proxmox-lxc/template/guest/apt.sh",
             "proxmox-lxc/template/guest/baseline.sh",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
@@ -215,6 +223,14 @@ class WorkerImageTests(unittest.TestCase):
             "worker/apt-https.sh", "worker/link-tools.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
             "worker/package-lock.json", "worker/package.json", "worker/start",
         })
+        pins = json.loads((self.context / "proxmox-lxc/template/pins.json").read_text())
+        x64, arm64, codex = pins["tools"]
+        self.assertEqual(codex, dict(name="codex", version="other"))
+        for tool, platform in ((x64, "x64"), (arm64, "arm64")):
+            self.assertEqual(tool["version"], "2.1.353")
+            self.assertTrue(tool["url"].endswith(f"/2.1.353/linux-{platform}/claude"))
+            self.assertRegex(tool["sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(x64["sha256"], arm64["sha256"])
         dockerfile = (self.context / "Dockerfile").read_text()
         self.assertIn("FROM ${UBUNTU} AS fetch\n", dockerfile)
         self.assertIn("FROM ${UBUNTU} AS linux\n", dockerfile)

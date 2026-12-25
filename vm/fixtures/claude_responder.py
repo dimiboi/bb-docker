@@ -23,7 +23,7 @@ def reply(messages):
         for block in message["content"]:
             if block.get("type") == "tool_result":
                 result = re.search(r"(?:verified|blocked)-thr_[a-zA-Z0-9_-]+|missing-relay|wrong-thread|"
-                                   r"readable-canary|missing-engine|unexpected-push", str(block.get("content")))
+                                   r"readable-canary|missing-engine(?:-tls)?|unexpected-push", str(block.get("content")))
                 return "text", result[0] if result and not block.get("is_error") else "tool-failed"
     return "tool_use", phase
 

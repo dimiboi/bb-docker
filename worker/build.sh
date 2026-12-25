@@ -34,7 +34,7 @@ cp security/claude-policy/{managed-settings,candidate}.json "$context/worker/"
 cp security/bb-cli/claude-bb engine/docker "$context/worker/"
 cat worker/chrome-packages.txt >>"$context/proxmox-lxc/template/baseline-packages.txt"
 
-python3 -I worker/prepare_build.py "$context/docker/Dockerfile" "$context/proxmox-lxc/template/guest/baseline.sh"
+python3 -I worker/prepare_build.py "$context/docker/Dockerfile" "$context/proxmox-lxc/template"
 
 # One build lets BuildKit use the upstream linux stage directly and avoids a
 # shared mutable base tag. Give the worker its own tag for BB Box to select.

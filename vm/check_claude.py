@@ -36,7 +36,7 @@ def verify_turn(events, thread, phase):
     if blocked:
         messages = [m for m in messages if not m.startswith("Goal set:")]
     if len(commands) != 1 or messages != [expected]:
-        known = {"missing-relay", "wrong-thread", "readable-canary", "missing-engine",
+        known = {"missing-relay", "wrong-thread", "readable-canary", "missing-engine", "missing-engine-tls",
                  "tool-failed", "unexpected-push", "no-fixture"}
         reason = next((msg for msg in messages if msg in known), "unexpected tool or message count")
         raise SystemExit(f"Claude {phase} failed ({reason}, {len(commands)} commands, {len(messages)} messages)")
@@ -102,14 +102,10 @@ def main(worker, machine):
         assert resumed == session, "Claude replaced the session on resume"
         checks = box("curl", "-fsS", "http://127.0.0.1:39761/checks")
         assert checks == b"1", "Expected one successful native Goal evaluation"
-        print("Claude verified native Goal completion, BB relay, sandbox, isolation and resume", flush=True)
+        print("Claude verified native Goal completion, BB relay, rootless Docker, sandbox, isolation and resume", flush=True)
     finally:
         box("/usr/bin/docker", "context", "use", original)
         bb("project", "delete", project, "--yes")
-        failure = box("find", PROJECT, "-name", "engine-check-failed", "-print", "-quit")
-        if failure:
-            signals = box("cat", PROJECT + "/engine-check-failed").decode()
-            raise SystemExit("Claude engine check failed: " + signals)
 
 
 if __name__ == "__main__":
