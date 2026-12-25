@@ -141,4 +141,25 @@ class ClientTests(unittest.TestCase):
     def test_codex_policy(self):
         import tomllib
         policy = tomllib.loads((ROOT / "security/codex-policy/requirements.toml").read_text())
-        self.assertIn("/home/box/.codex/auth.json", policy["permissions"]["filesystem"]["deny_read"])
+        deny = policy["permissions"]["filesystem"]["deny_read"]
+        self.assertIn("/home/box/.codex/auth.json", deny)
+        # Codex's Linux sandbox expands a glob by walking the tree under it.
+        # Under ~/.bb-machines that walk races other agents' sandbox
+        # placeholders and aborts the turn, so list exact paths only.
+        self.assertEqual([path for path in deny if any(c in path for c in "*?[")], [])
+        from urllib.parse import urlsplit
+        url = urlsplit(json.loads((ROOT / "config/controller.json").read_text())
+                       ["generalSettings"]["machineServerUrl"])
+        self.assertIn(f"/home/box/.bb-machines/{url.hostname}-{url.port}/auth.json", deny)
+
+    def test_status_reports_uncovered_machine_credentials(self):
+        from scripts import host
+        policy = (ROOT / host.CODEX_POLICY).read_text()
+        covered = "/home/box/.bb-machines/bb.local-38886/auth.json"
+        other = "/home/box/.bb-machines/nas.example-443/auth.json"
+        self.assertEqual(host.uncovered_credentials([covered], policy), [])
+        self.assertEqual(host.uncovered_credentials([covered, other], policy), [other])
+        with patch.object(host, "docker", return_value=covered + "\n") as docker:
+            self.assertEqual(host.machine_credentials("w"), [covered])
+        args = docker.call_args.args
+        self.assertEqual(args[args.index("-maxdepth") + 1], "2")

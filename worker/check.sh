@@ -110,7 +110,9 @@ claude = Path("/etc/claude-code/managed-settings.json")
 for policy in (codex, claude):
     assert policy.stat().st_uid == 0 and not policy.stat().st_mode & 0o022, policy
 codex_policy = tomllib.loads(codex.read_text())
-assert "/home/box/.codex/auth.json" in codex_policy["permissions"]["filesystem"]["deny_read"]
+codex_deny = codex_policy["permissions"]["filesystem"]["deny_read"]
+assert "/home/box/.codex/auth.json" in codex_deny
+assert not any(c in path for path in codex_deny for c in "*?["), "Codex deny globs walk the tree"
 claude_policy = json.loads(claude.read_text())
 sandbox = claude_policy["sandbox"]
 assert sandbox["enabled"] is True and sandbox["failIfUnavailable"] is True

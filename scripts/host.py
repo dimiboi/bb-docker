@@ -578,6 +578,23 @@ def worker_image(releases, key, machine):
     return dict(inputs=key, tag="bb-deploy/worker:" + key, image=image, machine=machine)
 
 
+CODEX_POLICY = "security/codex-policy/requirements.toml"
+
+
+def uncovered_credentials(found, policy_text):
+    # Codex's Linux sandbox expands deny globs by walking the tree, which
+    # fails when another sandbox removes a placeholder mid-walk. The policy
+    # lists exact paths, so report any machine credential it does not name.
+    deny = set(re.findall(r'"([^"]+)"', policy_text))
+    return sorted(path for path in found if path not in deny)
+
+
+def machine_credentials(worker):
+    output = docker("exec", "-u", "box", worker, "find", "/home/box/.bb-machines",
+                    "-mindepth", "2", "-maxdepth", "2", "-name", "auth.json")
+    return output.splitlines()
+
+
 def provider_version(worker, tool):
     # These update independently in the home. Only relay known version formats.
     try:
@@ -795,6 +812,9 @@ def deploy(root, action, sha, tmp):
         verify(worker, engine)
         if managed:
             print("BB Box", boxes.PIN[:12], "worker", state["image"])
+            missing = uncovered_credentials(machine_credentials(worker),
+                                            (src / CODEX_POLICY).read_text())
+            require(not missing, "Add to the Codex deny list: " + ", ".join(missing))
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
                                            for tool in ("codex", "claude", "pi")))
         print("Health checks passed")
