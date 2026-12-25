@@ -158,6 +158,39 @@ def run(*args):
 
 run("codex", "sandbox", "--", "sh", "-c", command)
 
+# Other agents' sandboxes create and remove placeholders in worktrees under
+# ~/.bb-machines. A deny glob there made Codex walk that tree and abort when
+# an entry vanished mid-walk. Churn the tree and require every sandbox to
+# build and still hide the machine credential.
+import shutil
+import tempfile
+machines = Path("/home/box/.bb-machines")
+credential = next(machines.glob("*/auth.json"), None)
+churn_root = Path(tempfile.mkdtemp(prefix=".bb-check-churn.", dir=machines))
+stop = threading.Event()
+
+def churn():
+    while not stop.is_set():
+        for i in range(50):
+            (churn_root / f"w{i}" / ".agents").mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(churn_root / "w0", ignore_errors=True)
+        for i in range(1, 50):
+            shutil.rmtree(churn_root / f"w{i}", ignore_errors=True)
+
+worker = threading.Thread(target=churn, daemon=True)
+worker.start()
+hidden = command if credential is None else (
+    f"! cat {credential} >/dev/null 2>&1 && " + command)
+try:
+    for _ in range(20):
+        run("codex", "sandbox", "--", "sh", "-c", hidden)
+finally:
+    stop.set()
+    worker.join()
+    shutil.rmtree(churn_root, ignore_errors=True)
+print("Codex built 20 sandboxes during ~/.bb-machines churn",
+      "and hid the machine credential" if credential else "(no machine credential yet)")
+
 class ToolCall(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
