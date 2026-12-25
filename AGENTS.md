@@ -16,9 +16,7 @@ or merge a PR, enable auto-merge or push directly to `main`.
 
 Run focused offline tests, `git diff --check` and relevant strict OpenSpec
 validation before publishing. Check the remote branch and existing PR,
-verify the pushed commit and open or update one PR against `main`. On an
-authentication failure, report the blocker once and wait for access to
-change. Never print credentials or retry an unchanged failure.
+verify the pushed commit and open or update one PR against `main`.
 
 Let GitHub Actions run image builds and both disposable VM suites on
 every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
@@ -29,14 +27,16 @@ human for review. Production deployment is a separate owner operation.
 
 A question about tests or deployment grants no permission to publish.
 For publication, use the authorized repository, branch and operation.
-Capture Git's exit status before summarizing its output. On a permanent
-rejection, report the operation, commit, failure and missing prerequisite
-once. Resume only when the prerequisite changes.
+Capture Git's exit status before summarizing its output. On authentication
+failure or permanent rejection, report the operation, commit, failure and
+missing prerequisite once. Never print credentials. Resume only when the
+prerequisite changes.
 
-Keep Claude Goals available. For multi-step work, state the evidence of
-success and include a single actionable blocker report as an alternative
-stopping condition. Stop at human review. Before resuming interrupted
-work, check for an obsolete Goal and clear it with the owner's agreement.
+Keep Claude Goals available. Use ordinary tasks for one-off pushes. When
+using a Claude Goal, define two ways to finish. Provide evidence of success
+or one actionable blocker report. Stop at human review. Before
+resuming an interrupted Claude session, check for an obsolete Goal and
+clear it with the owner's agreement.
 See [Claude Goals](docs/agents.md#claude-goals).
 
 ## Deployment principles

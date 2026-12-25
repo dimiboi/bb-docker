@@ -71,7 +71,7 @@ The experimental Codex credential broker stayed disabled. It masked synthetic en
 
 Keep native [Claude Goals](https://code.claude.com/docs/en/goal) available. For a one-off push, an ordinary request is enough. For a longer Goal, name the authorized operation and define what ends the task. For example, after authorizing a specific branch and commit, use the following condition.
 
-> /goal Open the authorized PR and report its link, head SHA and check results. If publication is refused, one report of the failed operation, commit, reason and missing prerequisite also completes this Goal. Stop at human review. Do not retry an unchanged failure, merge or deploy.
+> /goal Open the authorized PR and report its link, head SHA and check results. On authentication failure or permanent rejection, one report of the failed operation, commit, reason and missing prerequisite also completes this Goal. Stop at human review. Do not retry an unchanged failure, merge or deploy.
 
 A Goal like “go ahead with the plan” leaves completion ambiguous. Claude evaluates the condition at the end of a turn. A rejection can keep the Goal active, and another tool call resets the [consecutive Stop-hook counter](https://code.claude.com/docs/en/hooks#stop). Preserve Git's actual exit status before shortening its output. A successful `tail` can hide a failed push. Verify the remote SHA before opening a PR. Retain the sandbox and credential protections when reporting an authentication failure.
 
