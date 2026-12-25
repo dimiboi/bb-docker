@@ -23,6 +23,9 @@ baseline.write_text(baseline_text.replace(fallback_old, "URIs: https://gb.archiv
 
 # Claude 2.1.341 ignores tlsTerminate.excludeDomains. Seed new homes with
 # a compatible release using BB Box's normal fetch and checksum verification.
+# Remove this override once the pinned BB Box seeds a Claude version that
+# honors the exclusion and the disposable VM Claude Docker mTLS check passes
+# with the upstream seed.
 version = "2.1.353"
 checksums = {
     "x86_64": "6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399",

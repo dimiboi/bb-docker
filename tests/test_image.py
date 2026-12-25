@@ -130,29 +130,24 @@ class WorkerImageTests(unittest.TestCase):
             b"    --mount=type=cache,id=bb-box-apt,target=/var/cache/bb-box-apt,sharing=locked \\\n"
             b"    bash /mnt/customize.sh linux\n"
         )
-        tools = [
+        self.upstream_tools = [
             dict(name="claude-code", arch=arch, version="2.1.341",
                  url=f"https://example.org/2.1.341/linux-{platform}/claude")
             for arch, platform in (("x86_64", "x64"), ("arm64", "arm64"))
         ]
-        tools.append(dict(name="codex", version="other"))
-        upstream_files = {
+        self.upstream_tools.append(dict(name="codex", version="other"))
+        self.upstream_files = {
             "docker/Dockerfile": upstream_dockerfile,
             "docker/customize.sh": b"",
             "docker/start": b"",
             "docker/fork-hold": b"",
             "proxmox-lxc/host/common.sh": b"",
             "proxmox-lxc/template/baseline-packages.txt": b"unzip\n",
-            "proxmox-lxc/template/pins.json": json.dumps({"tools": tools}).encode(),
             "proxmox-lxc/template/guest/apt.sh": b"#!/bin/bash\nexit 0\n",
             "proxmox-lxc/template/guest/baseline.sh": b"URIs: http://gb.archive.ubuntu.com/ubuntu\n",
             "unrelated": b"outside the selected setup paths",
         }
-        with tarfile.open(self.archive, "w:gz") as archive:
-            for name, contents in upstream_files.items():
-                entry = tarfile.TarInfo(f"bb-box-{REVISION}/setup/{name}")
-                entry.size = len(contents)
-                archive.addfile(entry, io.BytesIO(contents))
+        self.write_archive(self.upstream_tools)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.context = self.root / "submitted"
@@ -178,6 +173,25 @@ class WorkerImageTests(unittest.TestCase):
             cp -R "$context" "$CONTEXT"
         """)
 
+    def write_archive(self, tools):
+        files = {
+            **self.upstream_files,
+            "proxmox-lxc/template/pins.json": json.dumps({"tools": tools}).encode(),
+        }
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for name, contents in files.items():
+                entry = tarfile.TarInfo(f"bb-box-{REVISION}/setup/{name}")
+                entry.size = len(contents)
+                archive.addfile(entry, io.BytesIO(contents))
+
+    def trust_archive(self):
+        # Trust the small fixture and exercise the real archive checksum check.
+        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        source = (ROOT / "worker/build.sh").read_text()
+        self.assertIn(ARCHIVE_HASH, source)
+        (self.release / "worker/build.sh").write_text(source.replace(ARCHIVE_HASH, checksum))
+        return checksum
+
     def stub(self, name, script):
         path = self.bin / name
         path.write_text("#!/bin/sh\nset -eu\n" + script)
@@ -194,12 +208,7 @@ class WorkerImageTests(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
     def test_build_uses_allowlisted_context_and_one_final_tag(self):
-        # Trust the small fixture for this test and exercise the real checksum check.
-        path = self.release / "worker/build.sh"
-        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        source = path.read_text()
-        self.assertIn(ARCHIVE_HASH, source)
-        path.write_text(source.replace(ARCHIVE_HASH, checksum))
+        checksum = self.trust_archive()
         result = self.build("local/worker:r1")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = self.calls.read_text().splitlines()
@@ -229,8 +238,11 @@ class WorkerImageTests(unittest.TestCase):
         for tool, platform in ((x64, "x64"), (arm64, "arm64")):
             self.assertEqual(tool["version"], "2.1.353")
             self.assertTrue(tool["url"].endswith(f"/2.1.353/linux-{platform}/claude"))
-            self.assertRegex(tool["sha256"], r"^[0-9a-f]{64}$")
-        self.assertNotEqual(x64["sha256"], arm64["sha256"])
+        # Anthropic's signed manifest for Claude Code 2.1.353.
+        self.assertEqual({tool["arch"]: tool["sha256"] for tool in (x64, arm64)}, {
+            "x86_64": "6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399",
+            "arm64": "c0a351036fc325af165946ea617f801764388bfa24adf211f778fcbcefb5b75c",
+        })
         dockerfile = (self.context / "Dockerfile").read_text()
         self.assertIn("FROM ${UBUNTU} AS fetch\n", dockerfile)
         self.assertIn("FROM ${UBUNTU} AS linux\n", dockerfile)
@@ -260,10 +272,27 @@ class WorkerImageTests(unittest.TestCase):
         self.assertEqual((self.context / "worker/docker").read_bytes(),
                          (ROOT / "engine/docker").read_bytes())
 
+    def test_build_rejects_claude_seed_drift(self):
+        x64, arm64, codex = self.upstream_tools
+        cases = (
+            ("version", [x64, {**arm64, "version": "2.1.342"}, codex], "version"),
+            ("version in URL", [
+                x64, {**arm64, "url": "https://example.org/2.1.342/linux-arm64/claude"}, codex,
+            ], "version"),
+            ("missing architecture", [x64, codex], "architectures"),
+            ("duplicate architecture", [x64, arm64, x64, codex], "architectures"),
+        )
+        for drift, tools, diagnostic in cases:
+            with self.subTest(drift=drift):
+                self.write_archive(tools)
+                self.trust_archive()
+                result = self.build("local/worker:r1")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"BB Box Claude {diagnostic} changed", result.stderr)
+                self.assertFalse(self.calls.exists())
+
     def test_apt_https_rewrites_known_and_rejects_unknown_http(self):
-        path = self.release / "worker/build.sh"
-        checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        path.write_text(path.read_text().replace(ARCHIVE_HASH, checksum))
+        self.trust_archive()
         result = self.build("local/worker:r1")
         self.assertEqual(result.returncode, 0, result.stderr)
         apt_script = self.context / "worker/apt-https.sh"
