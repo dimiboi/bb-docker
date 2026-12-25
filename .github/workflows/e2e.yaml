@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
       - id: select
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ github.event.before }}
         run: python3 vm/suites.py >> "$GITHUB_OUTPUT"
 
   deployment:
