@@ -143,7 +143,15 @@ def fixture_checkout(revision):
         try:
             git("-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", revision)
 
-            def fixture(path, change, *, replace=False):
+            def fixture(path, change, *, replace=False, wrap=False):
+                paths = [path]
+                if wrap:
+                    # Preserve the original beside the wrapper in this temporary release.
+                    original_module = Path(path).with_suffix(".original.py")
+                    shutil.copyfile(path, original_module)
+                    git("add", "--force", "--", str(original_module))
+                    paths.append(str(original_module))
+                    replace = True
                 with open(path, "w" if replace else "a") as out:
                     if not replace:
                         out.write("\n")
@@ -153,7 +161,7 @@ def fixture_checkout(revision):
                     else:
                         out.write(change + "\n")
                 git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
-                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", path)
+                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", *paths)
                 return git("rev-parse", "HEAD").decode().strip()
 
             yield fixture
@@ -292,8 +300,8 @@ def migrate_legacy_worker(vm, revision):
         fixture("worker/build.sh", fixtures / "migration-build.sh", replace=True)
         # Interrupt once after the verified copy, then after reconnection.
         # The third attempt must adopt the replacement.
-        fixture("scripts/migrate.py", fixtures / "after_receipt.py")
-        migrated = fixture("scripts/box.py", fixtures / "after_replacement.py")
+        fixture("scripts/migrate.py", fixtures / "after_receipt.py", wrap=True)
+        migrated = fixture("scripts/box.py", fixtures / "after_replacement.py", wrap=True)
         result = vm.deploy(migrated, capture=True, check=False)
         require(result.returncode == 1 and b"Worker home is in its container" in result.stderr,
                 "Expected normal deploy to refuse the legacy worker")
@@ -442,7 +450,10 @@ def full_lifecycle(vm, revision):
         return url
 
     with fixture_checkout(revision) as fixture:
-        upgraded = fixture("worker/Dockerfile", 'LABEL bb-docker.vm-fixture="upgrade"')
+        future_home = "/home/box/.bb-machines/vm-future.invalid-38886"
+        policy = Path("security/codex-policy/requirements.toml")
+        entries, closing = policy.read_text().rsplit("]", 1)
+        upgraded = fixture(str(policy), f'{entries}  "{future_home}/auth.json",\n]{closing.rstrip()}', replace=True)
         vm.deploy(upgraded, "plan")
         current_release(vm, revision)
         require(vm.ids() == before and managed_worker(vm) == base, "Upgrade plan changed running services")
@@ -453,9 +464,7 @@ def full_lifecycle(vm, revision):
         require(running.container != base.container and running.image != base.image,
                 "Upgrade did not replace the worker with a new image")
         require((running.box, running.machine) == (base.box, base.machine), "Upgrade changed worker identity")
-        label = '{{index .Config.Labels "bb-docker.vm-fixture"}}'
-        value = vm.ssh(f"docker inspect --format {shlex.quote(label)} {running.container}", capture=True)
-        require(value.stdout.strip() == b"upgrade", "Upgrade image is missing the fixture label")
+        vm.ssh(f"docker exec -u box {running.container} test ! -e {shlex.quote(future_home)}")
         vm.script("check", "persist")
         vm.worker_check(upgraded)
 

@@ -178,6 +178,7 @@ class CodexPolicyTests(unittest.TestCase):
                      self.original.replace('"/etc', '# "/etc'), self.original.replace('"/home/box/.bb-machines/bb.', '# "/home/box/.bb-machines/bb.'),
                      self.original.replace("127.0.0.1-38886", "*"),
                      self.original.replace("127.0.0.1-38886", "a[b]"),
+                     self.original.replace("127.0.0.1-38886", "another.example-38886"),
                      self.original.replace("127.0.0.1-38886", "x/y"),
                      self.original.replace('"/etc/bb-sandbox-canary"', '123')]:
             with self.subTest(text=text), self.assertRaises(SystemExit):
@@ -256,13 +257,69 @@ class CodexPolicyTests(unittest.TestCase):
             inventory(root)
 
     def test_stopped_worker_uses_read_only_volume(self):
-        item = {"State": {"Running": False}, "Image": "sha256:" + "a" * 64}
+        image = "sha256:" + "a" * 64
+        item = {"State": {"Running": False, "Status": "exited"}, "Image": image,
+                "Mounts": [{"Destination": "/home/box", "Type": "volume", "Name": "bbbox-example-home"}]}
         with patch.object(self.host, "inspect", return_value=item), patch.object(
-                self.host, "docker", return_value=json.dumps(self.live)) as docker:
-            self.assertEqual(self.host.codex_inventory("worker", "example"), self.live)
+                self.host, "docker", return_value=json.dumps(self.live)) as docker, patch.object(
+                self.host.subprocess, "run", return_value=self.policy_archive(self.original)) as copy:
+            self.host.check_codex(self.target, "worker", "example", replacement_image=image)
             args = docker.call_args.args
             self.assertIn("type=volume,source=bbbox-example-home,target=/home/box,volume-nocopy,readonly", args)
             self.assertIn("--read-only", args)
             self.assertEqual(args[-3:], ("-I", "-", "inspect"))
             self.assertEqual(docker.call_args.kwargs["input_bytes"], (ROOT / "worker/codex_guard.py").read_bytes())
             self.assertNotIn("exec", args)
+            self.assertEqual(copy.call_args.args[0],
+                             ["docker", "cp", "worker:/etc/codex/requirements.toml", "-"])
+            self.assertEqual(copy.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
+            copy.return_value = self.policy_archive(self.original + "\n# changed in container\n")
+            with patch("sys.stdout", new=io.StringIO()), self.assertRaisesRegex(SystemExit, "policy drift"):
+                self.host.check_codex(self.target, "worker", "example", replacement_image=image)
+            copy.side_effect = subprocess.CalledProcessError(1, "docker cp", stderr=b"private fixture")
+            with self.assertRaisesRegex(SystemExit, r"^Cannot verify Codex policy or BB machine homes\."):
+                self.host.check_codex(self.target, "worker", "example", replacement_image=image)
+
+    def test_stopped_worker_without_policy_can_be_replaced(self):
+        image = "sha256:" + "a" * 64
+        item = {"State": {"Running": False, "Status": "exited"}, "Image": image, "Mounts": []}
+        with patch.object(self.host, "inspect", return_value=item), patch.object(
+                self.host, "docker", return_value=json.dumps(self.live)) as docker, patch.object(
+                self.host.subprocess, "run") as copy:
+            self.host.check_codex(self.target, "worker", "example", replacement_image=image, migrating=True)
+            item["Mounts"] = [{"Destination": "/home/box", "Type": "volume", "Name": "bbbox-example-home"}]
+            self.host.check_codex(self.target, "worker", "example", replacement_image="sha256:" + "b" * 64)
+            self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"] * 2)
+            copy.assert_not_called()
+
+    def test_restore_refuses_stopped_policy_drift_before_compose(self):
+        image = "sha256:" + "a" * 64
+        item = {"State": {"Running": False, "Status": "exited"}, "Image": image, "Mounts": []}
+        revision = "a" * 40
+        release = self.root / "releases" / revision
+        (release / "config").mkdir(parents=True)
+        shutil.copyfile(self.controller, release / "config/controller.json")
+        (release / self.host.CODEX_POLICY).parent.mkdir(parents=True)
+        (release / self.host.CODEX_POLICY).write_text(self.original)
+        (release / "docker-compose.yaml").touch()
+        manifest = {"releases": {"current": revision},
+                    "worker": {"present": True, "box": "example", "image": image}}
+        with patch.object(self.host, "environment", return_value={}), patch.object(
+                self.host, "inspect", return_value=item), patch.object(
+                self.host, "docker", return_value=json.dumps(self.live)) as docker, patch.object(
+                self.host.subprocess, "run", return_value=self.policy_archive("changed")), patch(
+                "sys.stdout", new=io.StringIO()), self.assertRaisesRegex(SystemExit, "policy drift"):
+            self.host._restore_release_containers(self.root, manifest, {"container": "c" * 64})
+        self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"])
+
+    @staticmethod
+    def policy_archive(policy):
+        raw = policy.encode()
+        stream = io.BytesIO()
+        with tarfile.open(fileobj=stream, mode="w") as archive:
+            member = tarfile.TarInfo("requirements.toml")
+            member.mode = 0o644
+            member.size = len(raw)
+            archive.addfile(member, io.BytesIO(raw))
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout=stream.getvalue())

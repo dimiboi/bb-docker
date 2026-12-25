@@ -1,9 +1,20 @@
-# Appended to the deployment module in the temporary migration checkout only.
-_vm_prepare = prepare
+"""Wrap the original migration module in the disposable test release."""
+from functools import wraps
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+
+spec = spec_from_file_location("vm_original_migrate", Path(__file__).with_suffix(".original.py"))
+original = module_from_spec(spec)
+spec.loader.exec_module(original)
 
 
-def prepare(root, worker, box_id, *args, **kwargs):
+def __getattr__(name):
+    return getattr(original, name)
+
+
+@wraps(original.prepare)
+def prepare(root, worker, box_id, image_id, machine_id):
     first = not (root / "migrations" / box_id / "receipt.json").exists()
-    _vm_prepare(root, worker, box_id, *args, **kwargs)
+    original.prepare(root, worker, box_id, image_id, machine_id)
     if first:
         raise RuntimeError("VM interruption after migration receipt")

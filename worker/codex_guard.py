@@ -10,6 +10,9 @@ import sys
 
 MACHINES = Path("/home/box/.bb-machines")
 POLICY = Path("/etc/codex/requirements.toml")
+# These are the controller and package-cache homes used by BB Box bootstrap.
+BOOTSTRAP_HOMES = ("bb.local-38886", "127.0.0.1-38886")
+DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
 LEGACY = str(MACHINES / "*" / "auth.json")
 REQUIRED = {
     "/etc/bb-sandbox-canary",
@@ -53,28 +56,41 @@ def endpoints(raw, *, retained=False):
     return names
 
 
+def inspect_homes(fd):
+    found = {}
+    for name in os.listdir(fd):
+        require(not name.startswith("."), "Unexpected BB machine directory or set-aside identity")
+        try:
+            home = os.open(name, DIRECTORY, dir_fd=fd)
+        except NotADirectoryError:
+            raise SystemExit("Unexpected BB machine directory or set-aside identity") from None
+        try:
+            require(not any(entry.startswith("auth.json.") for entry in os.listdir(home)),
+                    "Unfinished BB credential write")
+            try:
+                auth = os.stat("auth.json", dir_fd=home, follow_symlinks=False)
+            except FileNotFoundError:
+                found[name] = False
+            else:
+                require(stat.S_ISREG(auth.st_mode) and auth.st_nlink == 1, "Unsafe BB machine credential")
+                found[name] = True
+        finally:
+            os.close(home)
+    return found
+
+
 def inventory(root):
-    # lstat every level. In particular reject set-aside identities, aliases and
-    # unfinished enrollment writes, even when auth.json itself is absent.
     try:
-        info = root.lstat()
+        fd = os.open(root, DIRECTORY)
     except FileNotFoundError:
         return {}, False
-    require(stat.S_ISDIR(info.st_mode), "Unsafe BB machine root")
-    found = {}
-    for folder in root.iterdir():
-        require(stat.S_ISDIR(folder.lstat().st_mode) and not folder.name.startswith("."),
-                "Unexpected BB machine directory or set-aside identity")
-        require(not any(p.name.startswith("auth.json.") for p in folder.iterdir()),
-                "Unfinished BB credential write")
-        try:
-            auth = (folder / "auth.json").lstat()
-        except FileNotFoundError:
-            found[folder.name] = False
-        else:
-            require(stat.S_ISREG(auth.st_mode) and auth.st_nlink == 1, "Unsafe BB machine credential")
-            found[folder.name] = True
-    return found, info.st_uid == 0 and not info.st_mode & 0o022
+    except NotADirectoryError:
+        raise SystemExit("Unsafe BB machine root") from None
+    try:
+        info = os.fstat(fd)
+        return inspect_homes(fd), info.st_uid == 0 and not info.st_mode & 0o022
+    finally:
+        os.close(fd)
 
 
 def installed():
@@ -87,23 +103,35 @@ def installed():
     return POLICY.read_bytes()
 
 
-def prepare():
+def prepare(root=MACHINES):
     box = pwd.getpwnam("box")
     raw = installed()
     require(raw is not None, "Missing installed Codex policy")
     allowed = endpoints(raw)
-    found, _ = inventory(MACHINES)
-    require(allowed.issuperset(found), "Undeclared BB machine directory")
-    # Run before BB Box signals readiness. Only the endpoint directories
-    # belong to box. Ordinary bootstrap writes inside an existing directory.
-    MACHINES.mkdir(exist_ok=True)
-    fd = os.open(MACHINES, os.O_DIRECTORY | os.O_NOFOLLOW)
+    require(allowed.issuperset(BOOTSTRAP_HOMES), "Missing Codex denial for a BB bootstrap home")
+    root.mkdir(exist_ok=True)
+    fd = os.open(root, DIRECTORY)
     try:
         os.fchown(fd, 0, box.pw_gid)
         os.fchmod(fd, 0o750)
-        for name in allowed - found.keys():
-            os.mkdir(name, mode=0o700, dir_fd=fd)
-            os.chown(name, box.pw_uid, box.pw_gid, dir_fd=fd, follow_symlinks=False)
+        found = inspect_homes(fd)
+        require(allowed.issuperset(found), "Undeclared BB machine directory")
+        for name in BOOTSTRAP_HOMES:
+            if name not in found:
+                os.mkdir(name, mode=0o700, dir_fd=fd)
+            home = os.open(name, DIRECTORY, dir_fd=fd)
+            try:
+                info = os.fstat(home)
+                # Retry a mkdir interrupted before fchown. Check and change
+                # ownership through the same descriptor.
+                if (info.st_uid == 0 and info.st_gid == os.getegid()
+                        and stat.S_IMODE(info.st_mode) == 0o700 and not os.listdir(home)):
+                    os.fchown(home, box.pw_uid, box.pw_gid)
+                    info = os.fstat(home)
+                require(info.st_uid == box.pw_uid and info.st_mode & 0o700 == 0o700,
+                        "BB bootstrap home must be owned and writable by box")
+            finally:
+                os.close(home)
     finally:
         os.close(fd)
 

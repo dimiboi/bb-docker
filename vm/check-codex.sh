@@ -19,6 +19,7 @@ docker exec bb cat /etc/bb-box/browser-seccomp.json > "$profile"
 container=$(docker create --pull never --network none --user box --workdir /home/box \
     --security-opt apparmor=bb-box-nested-v1 --security-opt "seccomp=$profile" \
     --entrypoint /usr/bin/python3 "$image" -I -u /tmp/codex.py)
+docker container inspect "$container" | python3 -I codex.py "$profile"
 docker cp codex.py "$container:/tmp/codex.py"
 docker cp codex-denials.sh "$container:/tmp/codex-denials.sh"
 docker start --attach "$container"

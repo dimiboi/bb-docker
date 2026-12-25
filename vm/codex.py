@@ -5,9 +5,23 @@ import json
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
+
+
+def check_isolation(container, profile):
+    host = container["HostConfig"]
+    assert host["NetworkMode"] == "none", "Codex probe needs an isolated network"
+    assert container["Config"]["User"] == "box" and not host["Privileged"], \
+        "Codex probe must run as an unprivileged box user"
+    assert not container["Mounts"], "Codex probe must use only the image filesystem"
+    options = host["SecurityOpt"] or []
+    assert "apparmor=bb-box-nested-v1" in options, "Codex probe needs the worker AppArmor profile"
+    seccomp = [opt.removeprefix("seccomp=") for opt in options if opt.startswith("seccomp=")]
+    assert len(seccomp) == 1 and seccomp[0] != "unconfined" and json.loads(seccomp[0]) == profile, \
+        "Codex probe needs the worker seccomp profile"
 
 
 def rpc_timeout(*_):
@@ -149,5 +163,8 @@ def check_codex():
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGALRM, rpc_timeout)
-    check_codex()
+    if len(sys.argv) == 2:
+        check_isolation(json.load(sys.stdin)[0], json.loads(Path(sys.argv[1]).read_text()))
+    else:
+        signal.signal(signal.SIGALRM, rpc_timeout)
+        check_codex()
