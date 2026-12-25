@@ -117,9 +117,12 @@ class VM:
                  git("show", revision + ":worker/check.sh"))
         self.ssh(shlex.join(["bash", f"{ROOT}/releases/{revision}/vm/check-codex.sh", worker]))
 
-    def claude_check(self, revision):
-        self.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_claude.py",
-                             self.worker(), self.connected_machine()]))
+    def claude_check(self, revision, *, ordinary_only=False):
+        args = ["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_claude.py",
+                self.worker(), self.connected_machine()]
+        if ordinary_only:
+            args.append("ordinary")
+        self.ssh(shlex.join(args))
 
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
@@ -472,6 +475,7 @@ def full_lifecycle(vm, revision):
         vm.ssh(f"docker exec -u box {running.container} test ! -e {shlex.quote(future_home)}")
         vm.script("check", "persist")
         vm.worker_check(upgraded)
+        vm.claude_check(upgraded, ordinary_only=True)
 
         drift_url = drift(running)
         result = vm.deploy(upgraded, "status", capture=True, check=False)

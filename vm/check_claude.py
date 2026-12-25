@@ -1,4 +1,5 @@
 """Exercise BB's real Claude provider against a local responder in the test VM."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import re
@@ -9,6 +10,8 @@ import time
 PROJECT = "/home/box/claude-check"
 FIXTURES = Path(__file__).parent / "fixtures"
 LAUNCHER = "BB_CLAUDE_CODE_EXECUTABLE"
+RESPONDER = "http://127.0.0.1:39761"
+ERROR_EVENTS = {"error", "turn/failed", "provider/error", "system/error", "client/turn/rejected"}
 
 
 def command(*args, data=None):
@@ -25,8 +28,11 @@ def bb(*args, data=None):
 
 
 def verify_turn(events, thread, phase):
+    if any(e["type"] in ERROR_EVENTS for e in events):
+        raise SystemExit(f"Claude {phase} failed in the provider")
     turns = [e for e in events if e["type"] == "turn/completed"]
-    if len(turns) != 1 or turns[0]["data"]["status"] != "completed":
+    if (len(turns) != 1 or turns[0]["data"]["status"] != "completed"
+            or sum(e["type"] == "turn/started" for e in events) > 1):
         raise SystemExit(f"Claude {phase} did not complete exactly one turn")
     items = [e["data"]["item"] for e in events if e["type"] == "item/completed"]
     commands = [i for i in items if i["type"] == "commandExecution"]
@@ -40,72 +46,88 @@ def verify_turn(events, thread, phase):
                  "tool-failed", "unexpected-push", "no-fixture"}
         reason = next((msg for msg in messages if msg in known), "unexpected tool or message count")
         raise SystemExit(f"Claude {phase} failed ({reason}, {len(commands)} commands, {len(messages)} messages)")
-    return turns[0]["data"]["providerThreadId"]
+    session = turns[0]["data"].get("providerThreadId")
+    if not session:
+        raise SystemExit(f"Claude {phase} reported no provider session")
+    return session
 
 
-def turn(project, phase, thread=None):
+def turn(project, phase, thread=None, *, after=0):
     print(f"Testing Claude {phase}", flush=True)
     prompt = "fixture-" + phase
     if phase == "blocked":
         prompt = "/goal fixture-blocked ends after one rejected local push and one blocker report. Do not retry."
-    after = 0
     if thread:
-        previous = bb("thread", "log", thread, "--all")
-        after = previous[-1]["seq"]
         bb("thread", "tell", thread, prompt)
     else:
         thread = bb("thread", "spawn", "--project", project, "--provider", "claude-code",
                     "--title", "VM " + phase, "--model", "claude-opus-5-5",
                     "--permission-mode", "accept-edits", "--prompt", prompt)["id"]
+    history = ("thread", "log", thread, "--after-seq", str(after), "--all")
     for _ in range(45):
-        rows = bb("thread", "log", thread, "--after-seq", str(after), "--limit", "500")
+        rows = bb(*history)
+        if any(e["type"] in ERROR_EVENTS for e in rows):
+            raise SystemExit(f"Claude {phase} failed in the provider")
         if any(e["type"] == "turn/completed" for e in rows):
             bb("thread", "wait", thread, "--timeout", "30s")
-            return thread, verify_turn(rows, thread, phase)
-        if any(e["type"] in ("turn/failed", "error") for e in rows):
-            raise SystemExit(f"Claude {phase} failed in the provider")
+            # Include any retries and errors added while the provider settled.
+            settled = bb(*history)
+            return thread, verify_turn(settled, thread, phase), settled[-1]["seq"]
         time.sleep(2)
     raise SystemExit(f"Claude {phase} timed out")
 
 
-def main(worker, machine):
+def main(worker, machine, mode="full"):
     if (Path("/etc/bb-docker-test").read_text().strip() != "bb-docker-test-v1"
             or not re.fullmatch("[a-f0-9]{64}", worker)):
         raise SystemExit("Expected the disposable VM and one BB worker")
+    if mode not in ("full", "ordinary"):
+        raise SystemExit("Expected Claude check mode full or ordinary")
 
     def box(*args):
         return command("docker", "exec", "-u", "box", worker, *args)
 
-    box("mkdir", PROJECT)
-    for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py"):
-        command("docker", "cp", str(FIXTURES / name), f"{worker}:{PROJECT}/{name}")
-    box("test", "-x", PROJECT + "/claude-launch.sh")
-    assert box("cat", "/etc/bb-sandbox-canary").strip() == b"synthetic"
-    settings = json.loads(box("cat", "/etc/claude-code/managed-settings.json"))
-    assert not settings.get("allowManagedHooksOnly") and not settings.get("disableAllHooks")
-    project = bb("project", "create", "--root", PROJECT, "--machine", machine,
-                 "--name", "Claude relay check")["id"]
-    original = box("/usr/bin/docker", "context", "show").decode().strip()
-    try:
+    def responder(path, *args):
+        return box("curl", "-fsS", "--max-time", "5", *args, RESPONDER + path)
+
+    with ExitStack() as cleanup:
+        box("mkdir", PROJECT)
+        cleanup.callback(box, "rm", "-rf", "--", PROJECT)
+        for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py"):
+            command("docker", "cp", str(FIXTURES / name), f"{worker}:{PROJECT}/{name}")
+        box("test", "-x", PROJECT + "/claude-launch.sh")
+        assert box("cat", "/etc/bb-sandbox-canary").strip() == b"synthetic"
+        settings = json.loads(box("cat", "/etc/claude-code/managed-settings.json"))
+        assert not settings.get("allowManagedHooksOnly") and not settings.get("disableAllHooks")
+        original = box("/usr/bin/docker", "context", "show").decode().strip()
+        cleanup.callback(box, "/usr/bin/docker", "context", "use", original)
         box("/usr/bin/docker", "context", "use", "dev-engine")
         assert b"rootless" in box("docker", "info", "--format", "{{json .SecurityOptions}}")
         command("docker", "exec", "-d", "-u", "box", worker, "python3", "-I",
                 PROJECT + "/claude_responder.py")
-        box("curl", "--retry", "5", "--retry-connrefused", "-fsS", "http://127.0.0.1:39761/")
+        cleanup.callback(responder, "/shutdown", "-X", "POST", "--retry", "5", "--retry-connrefused")
+        assert responder("/checks", "--retry", "5", "--retry-connrefused") == b"0", (
+            "Expected a fresh Claude responder")
+        project = bb("project", "create", "--root", PROJECT, "--machine", machine,
+                     "--name", "Claude relay check")["id"]
+        cleanup.callback(bb, "project", "delete", project, "--yes")
         bb("machine", "env", "set", LAUNCHER, "--project", project,
            data=(PROJECT + "/claude-launch.sh").encode())
-        first, session = turn(project, "ordinary")
-        second, other = turn(project, "blocked")
-        assert first != second and session and other and session != other
-        bb("thread", "stop", first)
-        _, resumed = turn(project, "resumed", first)
-        assert resumed == session, "Claude replaced the session on resume"
-        checks = box("curl", "-fsS", "http://127.0.0.1:39761/checks")
-        assert checks == b"1", "Expected one successful native Goal evaluation"
+        first, ordinary_session, _ = turn(project, "ordinary")
+        assert responder("/checks") == b"0", "Ordinary turn triggered a native Goal evaluation"
+        if mode == "full":
+            second, blocked_session, blocked_end = turn(project, "blocked")
+            assert first != second and ordinary_session != blocked_session, "Claude threads shared a provider session"
+            assert responder("/checks") == b"1", "Expected one successful native Goal evaluation"
+            bb("thread", "stop", second)
+            # Begin at the last verified event so intervening work is visible too.
+            _, resumed, _ = turn(project, "resumed", second, after=blocked_end)
+            assert resumed == blocked_session, "Claude replaced the session on resume"
+            assert responder("/checks") == b"1", "Resuming Claude triggered another native Goal evaluation"
+    if mode == "ordinary":
+        print("Claude verified BB relay, rootless Docker and sandbox", flush=True)
+    else:
         print("Claude verified native Goal completion, BB relay, rootless Docker, sandbox, isolation and resume", flush=True)
-    finally:
-        box("/usr/bin/docker", "context", "use", original)
-        bb("project", "delete", project, "--yes")
 
 
 if __name__ == "__main__":
