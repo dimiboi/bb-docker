@@ -65,6 +65,18 @@ The experimental Codex credential broker stayed disabled. It masked synthetic en
 
 ## Claude Code
 
+### Claude Goals
+
+Keep native [Claude Goals](https://code.claude.com/docs/en/goal) available. For a one-off push, an ordinary request is enough. For a longer Goal, name the authorized operation and define what ends the task. For example, after authorizing a specific branch and commit, use the following condition.
+
+> /goal Open the authorized PR and report its link, head SHA and check results. If publication is refused, one report of the failed operation, commit, reason and missing prerequisite also completes this Goal. Stop at human review. Do not retry an unchanged failure, merge or deploy.
+
+A Goal like “go ahead with the plan” leaves completion ambiguous. Claude evaluates the condition at the end of a turn. A rejection can keep the Goal active, and another tool call resets the [consecutive Stop-hook counter](https://code.claude.com/docs/en/hooks#stop). Preserve Git's actual exit status before shortening its output. A successful `tail` can hide a failed push. Verify the remote SHA before opening a PR. Retain the sandbox and credential protections when reporting an authentication failure.
+
+Interrupting a turn can leave its Goal active. Check `/goal` in the affected Claude session. If the owner has withdrawn or replaced it, use `/goal clear` and confirm it is gone before resuming. If the client cannot clear it, start a fresh session with the bounded task. A global managed-only hook policy would also disable user and project hooks and suppress the inline BB relay setup. This deployment leaves those settings unchanged. The instructions guide agent behavior. Enforcing a retry limit across tool calls requires support in BB or Claude.
+
+### Sandbox settings
+
 [User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. GitHub token masking targets `api.github.com`. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Managed settings take precedence over the settings BB passes to each session, which can otherwise relax that fallback. Review `autoAllowBashIfSandboxed` before using this policy.
 
 The example [reuses the worker's procfs](security.md#worker). Its shell read restrictions and native file tool rules are separate. Keep both lists in sync when login paths change.

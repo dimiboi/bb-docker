@@ -94,3 +94,8 @@
 !/vm/fixtures/migration-build.sh
 !/vm/fixtures/migration-start.sh
 !/vm/fixtures/migration.Dockerfile
+!/tests/test_claude_vm.py
+!/vm/check_claude.py
+!/vm/fixtures/claude-launch.sh
+!/vm/fixtures/claude_probe.py
+!/vm/fixtures/claude_responder.py

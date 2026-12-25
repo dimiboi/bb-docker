@@ -32,3 +32,12 @@ Actions run image builds and both VM suites. Fix CI failures on the branch
 and report the PR link, latest commit and check results. A human must
 approve and manually merge every PR. Never approve, merge, enable auto-merge,
 push directly to `main` or deploy to production.
+
+For bb-docker, a question about testing or deployment grants no authority
+to publish. Use ordinary tasks for one-off pushes. When using Claude Goals,
+define the success evidence and a single blocker report as alternative
+stopping conditions. Capture Git's status before filtering output. On a
+permanent rejection, report the operation, commit, failure and missing
+prerequisite once. Stop until that prerequisite changes. Keep credential
+protections in place. Check for an obsolete Goal after an interruption
+and clear it with the owner's agreement before resuming.

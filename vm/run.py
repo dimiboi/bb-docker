@@ -117,6 +117,10 @@ class VM:
                  git("show", revision + ":worker/check.sh"))
         self.ssh(shlex.join(["bash", f"{ROOT}/releases/{revision}/vm/check-codex.sh", worker]))
 
+    def claude_check(self, revision):
+        self.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_claude.py",
+                             self.worker(), self.connected_machine()]))
+
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
         return json.loads(value.stdout)["generalSettings"]["machineServerUrl"]
@@ -417,6 +421,7 @@ def full_lifecycle(vm, revision):
     require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
+    vm.claude_check(revision)
     # The normal enrollment user can update the existing machine but
     # cannot create a directory for another controller.
     attempt = vm.ssh(f"docker exec -u box {base.container} mkdir /home/box/.bb-machines/unknown-1234",

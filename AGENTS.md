@@ -25,6 +25,20 @@ every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
 link, latest commit and results for Validate, `e2e` and `e2e-full` to a
 human for review. Production deployment is a separate owner operation.
 
+## Scope and stopping conditions
+
+A question about tests or deployment grants no permission to publish.
+For publication, use the authorized repository, branch and operation.
+Capture Git's exit status before summarizing its output. On a permanent
+rejection, report the operation, commit, failure and missing prerequisite
+once. Resume only when the prerequisite changes.
+
+Keep Claude Goals available. For multi-step work, state the evidence of
+success and include a single actionable blocker report as an alternative
+stopping condition. Stop at human review. Before resuming interrupted
+work, check for an obsolete Goal and clear it with the owner's agreement.
+See [Claude Goals](docs/agents.md#claude-goals).
+
 ## Deployment principles
 
 1. **Build immutable images.** Install worker tools, launchers and sandbox
