@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -111,8 +112,10 @@ class VM:
         raise SystemExit("Expected one connected dev-box machine")
 
     def worker_check(self, revision):
-        self.ssh(f"docker exec -i -u box {self.worker()} bash -s",
+        worker = self.worker()
+        self.ssh(f"docker exec -i -u box {worker} bash -s",
                  git("show", revision + ":worker/check.sh"))
+        self.ssh(shlex.join(["bash", f"{ROOT}/releases/{revision}/vm/check-codex.sh", worker]))
 
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
@@ -140,11 +143,25 @@ def fixture_checkout(revision):
         try:
             git("-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", revision)
 
-            def fixture(path, change, *, replace=False):
+            def fixture(path, change, *, replace=False, wrap=False):
+                paths = [path]
+                if wrap:
+                    # Preserve the original beside the wrapper in this temporary release.
+                    original_module = Path(path).with_suffix(".original.py")
+                    shutil.copyfile(path, original_module)
+                    git("add", "--force", "--", str(original_module))
+                    paths.append(str(original_module))
+                    replace = True
                 with open(path, "w" if replace else "a") as out:
-                    out.write(change + "\n" if replace else "\n" + change + "\n")
+                    if not replace:
+                        out.write("\n")
+                    if isinstance(change, Path):
+                        with change.open() as source:
+                            shutil.copyfileobj(source, out)
+                    else:
+                        out.write(change + "\n")
                 git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
-                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", path)
+                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", *paths)
                 return git("rev-parse", "HEAD").decode().strip()
 
             yield fixture
@@ -279,32 +296,12 @@ def migrate_legacy_worker(vm, revision):
            "sed -i 's/^BB_MANAGE_WORKER=0$/BB_MANAGE_WORKER=1/' config/bb.env; "
            "printf '%s\\n' BB_WORKER_RESERVE_MIB=1024 >> config/bb.env")
     with fixture_checkout(revision) as fixture:
-        fixture("worker/build.sh", """#!/bin/bash
-set -euo pipefail
-docker build --tag "$1" - <<'DOCKERFILE'
-FROM bb-test/worker:1
-LABEL bb-docker.vm-fixture="migration"
-DOCKERFILE
-""".strip(), replace=True)
-        # A first attempt leaves the original stopped with a verified home copy.
-        fixture("scripts/migrate.py", """
-_vm_prepare = prepare
-def prepare(root, worker, box_id, *args, **kwargs):
-    first = not (root / "migrations" / box_id / "receipt.json").exists()
-    _vm_prepare(root, worker, box_id, *args, **kwargs)
-    if first:
-        raise RuntimeError("VM interruption after migration receipt")
-""")
-        # A second attempt replaces and reconnects the worker before failing
-        # ahead of release publication. The third must adopt that replacement.
-        migrated = fixture("scripts/box.py", """
-_vm_converge = converge
-def converge(src, tag, image_id, worker, box_id, machine_id, **kwargs):
-    current = _vm_converge(src, tag, image_id, worker, box_id, machine_id, **kwargs)
-    if kwargs.get("migrating") and current[0] != worker:
-        raise RuntimeError("VM interruption after migration replacement")
-    return current
-""")
+        fixtures = Path("vm/fixtures")
+        fixture("worker/build.sh", fixtures / "migration-build.sh", replace=True)
+        # Interrupt once after the verified copy, then after reconnection.
+        # The third attempt must adopt the replacement.
+        fixture("scripts/migrate.py", fixtures / "after_receipt.py", wrap=True)
+        migrated = fixture("scripts/box.py", fixtures / "after_replacement.py", wrap=True)
         result = vm.deploy(migrated, capture=True, check=False)
         require(result.returncode == 1 and b"Worker home is in its container" in result.stderr,
                 "Expected normal deploy to refuse the legacy worker")
@@ -420,6 +417,22 @@ def full_lifecycle(vm, revision):
     require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
+    # The normal enrollment user can update the existing machine but
+    # cannot create a directory for another controller.
+    attempt = vm.ssh(f"docker exec -u box {base.container} mkdir /home/box/.bb-machines/unknown-1234",
+                     capture=True, check=False)
+    require(attempt.returncode != 0 and b"Permission denied" in attempt.stderr,
+            "Worker allowed an undeclared machine directory")
+    with fixture_checkout(revision) as fixture:
+        config = Path("config/controller.json")
+        candidate = fixture(str(config), config.read_text().replace("bb.local", "new.example"), replace=True)
+        for action in ("plan", "deploy"):
+            result = vm.deploy(candidate, action, capture=True, check=False)
+            require(result.returncode == 1 and b"Missing exact Codex deny_read" in result.stderr,
+                    "Expected rejection before changing the enrollment endpoint")
+        current_release(vm, revision)
+        require(managed_worker(vm) == base and vm.machine_url() == MACHINE_URL,
+                "Uncovered endpoint changed the worker or controller")
     vm.script("check", "seed")
     backup_restore(vm, revision)
 
@@ -437,7 +450,10 @@ def full_lifecycle(vm, revision):
         return url
 
     with fixture_checkout(revision) as fixture:
-        upgraded = fixture("worker/Dockerfile", 'LABEL bb-docker.vm-fixture="upgrade"')
+        future_home = "/home/box/.bb-machines/vm-future.invalid-38886"
+        policy = Path("security/codex-policy/requirements.toml")
+        entries, closing = policy.read_text().rsplit("]", 1)
+        upgraded = fixture(str(policy), f'{entries}  "{future_home}/auth.json",\n]{closing.rstrip()}', replace=True)
         vm.deploy(upgraded, "plan")
         current_release(vm, revision)
         require(vm.ids() == before and managed_worker(vm) == base, "Upgrade plan changed running services")
@@ -448,9 +464,7 @@ def full_lifecycle(vm, revision):
         require(running.container != base.container and running.image != base.image,
                 "Upgrade did not replace the worker with a new image")
         require((running.box, running.machine) == (base.box, base.machine), "Upgrade changed worker identity")
-        label = '{{index .Config.Labels "bb-docker.vm-fixture"}}'
-        value = vm.ssh(f"docker inspect --format {shlex.quote(label)} {running.container}", capture=True)
-        require(value.stdout.strip() == b"upgrade", "Upgrade image is missing the fixture label")
+        vm.ssh(f"docker exec -u box {running.container} test ! -e {shlex.quote(future_home)}")
         vm.script("check", "persist")
         vm.worker_check(upgraded)
 

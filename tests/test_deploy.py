@@ -1,6 +1,5 @@
 """Offline deployment lifecycle through the client and the streamed host script."""
 
-import base64
 import hashlib
 import io
 import json
@@ -16,7 +15,6 @@ import tempfile
 import types
 import unittest
 from unittest.mock import patch
-import zlib
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -45,21 +43,9 @@ def fake_command(executable, args):
             assert args[0] in ("status", "ls-tree"), args
         return
     if executable == "ssh":
-        python, flag, program, *remote = shlex.split(args[-1])
-        assert (python, flag) == ("python3", "-c"), args[:-1]
-        # Substitute the host-only socket path. Everything else runs in a new interpreter.
-        match = re.search(r"b64decode\('([^']+)'\)", program)
-        if match:
-            source = zlib.decompress(base64.b64decode(match.group(1))).decode()
-            source = source.replace('SOCKET = "/var/run/docker.sock"',
-                                    f'SOCKET = {str(work / "docker.sock")!r}')
-            encoded = base64.b64encode(zlib.compress(source.encode(), 9)).decode()
-            program = ("import base64,zlib;exec(zlib.decompress("
-                       f"base64.b64decode({encoded!r})))")
-        else:
-            program = program.replace('SOCKET = "/var/run/docker.sock"',
-                                      f'SOCKET = {str(work / "docker.sock")!r}')
-        os.execv(sys.executable, [sys.executable, "-c", program, *remote])
+        python, *remote = shlex.split(args[-1])
+        assert python == "python3" and remote[:2] == ["-I", "-c"]
+        os.execv(sys.executable, [sys.executable, *remote])
 
     assert executable == "docker", executable
     state_file = work / "docker.json"
@@ -283,8 +269,12 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
-        for name in ("deploy.py", "archive.py", "host.py"):
+        (self.work / "worker").mkdir()
+        shutil.copyfile(REPO / "worker/codex_guard.py", self.work / "worker/codex_guard.py")
+        for name in ("deploy.py", "archive.py", "host.py", "ssh.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
+        driver = scripts / "host.py"
+        driver.write_text(driver.read_text().replace("/var/run/docker.sock", str(self.work / "docker.sock"), 1))
         for name in ("git", "ssh", "docker"):
             stub = self.work / name
             stub.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
@@ -660,7 +650,7 @@ class DeploymentTests(unittest.TestCase):
 
 
 class ManagedBuildOrderTests(unittest.TestCase):
-    def deploy(self, *, fail_build):
+    def deploy(self, *, fail_build, invalid=False):
         from scripts import host
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -690,6 +680,13 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 raise RuntimeError("worker build failed")
             return ""
 
+        def unpack(dest):
+            shutil.copytree(REPO / "security/codex-policy", dest / "security/codex-policy")
+            (dest / "config").mkdir()
+            shutil.copyfile(REPO / "config/controller.json", dest / "config/controller.json")
+            if invalid:
+                (dest / host.CODEX_POLICY).write_text("deny_read = []")
+
         def backup(*args, **kwargs):
             events.append(("backup",))
             raise RuntimeError("backup reached")
@@ -698,19 +695,38 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 host, environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
                 worker_id=lambda **kw: (None, ""), bridge=lambda: None,
                 check_state=lambda *a: None, check_auth=lambda: None, idle=lambda: None,
-                recovery_matches=lambda _: True, unpack=lambda dest: None, command=command,
+                recovery_matches=lambda _: True, unpack=unpack, command=command,
                 browser_profile=lambda _: {}, release_module=lambda *a: types.SimpleNamespace(),
                 worker_options=lambda *a, **kw: (True, None), worker_inputs=lambda _: "e" * 64,
                 inputs=lambda *a, **kw: {"bb-security": "input", "bb": "input"},
                 _create_backup=backup, verify=lambda *a: None):
             with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new=io.StringIO()):
-                if fail_build:
+                if invalid:
+                    with self.assertRaisesRegex(SystemExit, "deny_read"):
+                        host.deploy(root, "deploy", revision, Path(tmp))
+                elif fail_build:
                     with self.assertRaisesRegex(RuntimeError, "worker build failed"):
                         host.deploy(root, "deploy", revision, Path(tmp))
                 else:
                     with self.assertRaisesRegex(RuntimeError, "backup reached"):
                         host.deploy(root, "deploy", revision, Path(tmp))
         return events, root
+
+    def test_controller_restart_waits_for_box_cli(self):
+        from scripts import host
+        with patch.object(host.time, "sleep"), patch.object(
+                host, "docker", side_effect=[RuntimeError("not loaded"), "{}", "[]"]) as docker:
+            host._wait_box_cli()
+            self.assertEqual(docker.call_count, 3)
+            docker.assert_called_with("exec", "bb", "bb", "box", "machines", "--json")
+        with patch.object(host.time, "sleep"), patch.object(host, "docker", return_value="{}"):
+            with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                host._wait_box_cli()
+
+    def test_invalid_policy_blocks_before_build_or_backup(self):
+        events, root = self.deploy(fail_build=False, invalid=True)
+        self.assertEqual(events, [("docker", ("compose", "version"))])
+        self.assertFalse((root / "releases").exists())
 
     def test_worker_and_compose_builds_precede_backup(self):
         events, root = self.deploy(fail_build=False)

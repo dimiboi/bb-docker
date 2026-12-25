@@ -7,7 +7,7 @@ test:
 
 # Check shell scripts with ShellCheck.
 lint:
-    shellcheck -S warning vm/*.sh worker/*.sh worker/start entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
+    shellcheck -S warning vm/*.sh vm/fixtures/*.sh worker/*.sh worker/start entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
 
 # Preview the committed revision on the configured host.
 plan:

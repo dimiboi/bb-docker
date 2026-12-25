@@ -4,6 +4,8 @@ Make the deployment reproducible from a reviewed commit and explicitly
 preserved state. Change this repository first. Never configure the NAS by
 hand to make a deployment work.
 
+Keep scripts and Dockerfiles in their own files and limit inline code to simple commands.
+
 Use these principles both when designing changes and when reviewing them.
 
 ## Pull requests

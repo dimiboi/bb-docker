@@ -2,12 +2,13 @@
 
 import argparse
 import base64
+import io
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
-import zlib
+import zipfile
 
 
 BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
@@ -52,14 +53,18 @@ def release(revision):
 
 
 def payload(action, root, revision, *extra):
-    # Use the same commit for the remote program and the input tar stream.
-    program = (git("show", revision + ":scripts/archive.py").decode()
-               + "\n" + git("show", revision + ":scripts/host.py").decode())
-    # Linux limits one exec argument to 128 KiB; keep the remote program compact.
-    encoded = base64.b64encode(zlib.compress(program.encode(), 9)).decode()
-    bootstrap = ("import base64,zlib;"
-                 f"exec(zlib.decompress(base64.b64decode({encoded!r})))")
-    command = shlex.join(["python3", "-c", bootstrap, action, root, revision, *extra])
+    # Send importable modules from the same commit as the release. Compress
+    # the application to stay below Linux's 128 KiB per-argument limit.
+    app = io.BytesIO()
+    with zipfile.ZipFile(app, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as bundle:
+        bundle.writestr("__main__.py", git("show", revision + ":scripts/host.py"))
+        for package in ("scripts", "worker"):
+            bundle.writestr(package + "/__init__.py", b"")
+        for module in ("scripts/archive.py", "worker/codex_guard.py"):
+            bundle.writestr(module, git("show", revision + ":" + module))
+    encoded = base64.b64encode(app.getvalue()).decode()
+    launcher = git("show", revision + ":scripts/ssh.py").decode()
+    command = shlex.join(["python3", "-I", "-c", launcher, encoded, action, root, revision, *extra])
     return command, release(revision) if action in ("plan", "deploy", "migrate-worker") else b""
 
 

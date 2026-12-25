@@ -1,12 +1,17 @@
 """Offline checks for the test VM's targeting and cleanup boundaries."""
+from inspect import signature
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import call, patch
 
-from vm import run, suites
+from scripts.host import release_module
+from vm import codex, run, suites
 
 
 class VMTests(unittest.TestCase):
@@ -173,5 +178,84 @@ class VMTests(unittest.TestCase):
         self.vm.worker_check(revision)
         worker.assert_called_once_with()
         git.assert_called_once_with("show", revision + ":worker/check.sh")
-        ssh.assert_called_once_with("docker exec -i -u box " + "b" * 64 + " bash -s",
-                                    b"echo committed worker checks")
+        self.assertEqual(ssh.call_args_list, [
+            call("docker exec -i -u box " + "b" * 64 + " bash -s", b"echo committed worker checks"),
+            call(f"bash /srv/bb/releases/{revision}/vm/check-codex.sh " + "b" * 64),
+        ])
+
+    def test_codex_probe_rejects_nonisolated_container(self):
+        profile = {"defaultAction": "SCMP_ACT_ERRNO"}
+        host = dict(NetworkMode="none", Privileged=False, SecurityOpt=[
+            "seccomp=" + json.dumps(profile), "apparmor=bb-box-nested-v1",
+        ])
+        container = dict(HostConfig=host, Config=dict(User="box"), Mounts=[])
+        codex.check_isolation(container, profile)
+        for fields, key, value in (
+            (host, "NetworkMode", "bridge"),
+            (host, "Privileged", True),
+            (container["Config"], "User", "root"),
+            (container, "Mounts", [{"Type": "bind", "Destination": "/tmp/input"}]),
+            (container, "Mounts", [{"Type": "volume", "Destination": "/home/box"}]),
+            (host, "SecurityOpt", ["apparmor=bb-box-nested-v1", "seccomp=unconfined"]),
+            (host, "SecurityOpt", ["seccomp=" + json.dumps(profile)]),
+        ):
+            with self.subTest(field=key, value=value), patch.dict(fields, {key: value}):
+                with self.assertRaises(AssertionError):
+                    codex.check_isolation(container, profile)
+
+    def test_migration_wrappers_interrupt_only_after_original_operation(self):
+        root = self.vm.directory
+        scripts = root / "scripts"
+        scripts.mkdir()
+        for module, fixture in (("migrate", "after_receipt"), ("box", "after_replacement")):
+            shutil.copyfile(run.HERE.parent / "scripts" / f"{module}.py",
+                            scripts / f"{module}.original.py")
+            shutil.copyfile(run.HERE / "fixtures" / f"{fixture}.py", scripts / f"{module}.py")
+        with patch.object(sys, "dont_write_bytecode", True):
+            migrate = release_module(root, "migrate")
+            box = release_module(root, "box")
+
+        receipt = root / "migrations" / "box" / "receipt.json"
+        receipt.parent.mkdir(parents=True)
+
+        def copy_home(*args):
+            receipt.touch()
+
+        with patch.object(migrate.original, "prepare", side_effect=copy_home) as prepare:
+            with self.assertRaisesRegex(RuntimeError, "after migration receipt"):
+                migrate.prepare(root, "worker", "box", "image", "machine")
+            self.assertTrue(receipt.is_file())
+            migrate.prepare(root, "worker", "box", "image", "machine")
+            self.assertEqual(prepare.call_count, 2)
+        self.assertIs(migrate.verify_resume, migrate.original.verify_resume)
+
+        args = (root, "tag", "image", "worker", "box", "machine")
+        self.assertEqual(signature(box.converge), signature(box.original.converge))
+        with patch.object(box.original, "converge", return_value=("new", "box", "machine")) as converge:
+            self.assertEqual(box.converge(*args, apply=True), converge.return_value)
+            with self.assertRaisesRegex(RuntimeError, "after migration replacement"):
+                box.converge(*args, apply=True, migrating=True)
+            converge.assert_called_with(*args, apply=True, migrating=True)
+            self.assertEqual(box.converge(root, "tag", "image", "new", "box", "machine",
+                                          apply=True, migrating=True), converge.return_value)
+
+    def test_codex_denials_require_control_and_check_every_path(self):
+        def probe(*paths):
+            return subprocess.run(["sh", run.HERE / "codex-denials.sh", *paths],
+                                  cwd=self.vm.directory, capture_output=True, text=True)
+
+        control = self.vm.directory / "control"
+        control.write_text("wrong")
+        self.assertEqual(probe("hidden").returncode, 10)
+        control.write_text("visible\n")
+        self.assertEqual(probe().returncode, 12)
+        result = probe("hidden", "also hidden")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "policy-enforced")
+
+        exposed = self.vm.directory / "readable fixture"
+        exposed.write_text("synthetic contents")
+        result = probe("hidden", exposed)
+        self.assertEqual(result.returncode, 11)
+        self.assertNotIn("synthetic contents", result.stdout + result.stderr)
+        self.assertNotIn("policy-enforced", result.stdout)

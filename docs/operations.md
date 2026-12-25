@@ -6,7 +6,7 @@
 
 On the operator computer, use Git, OpenSSH, Python 3.9 or newer and `just`. Copy [`.deploy.env.example`](../.deploy.env.example) to the ignored `.deploy.env` and keep it private. Set `DEPLOY_HOST` to an SSH alias or `user@hostname`. Set `DEPLOY_ROOT` to a canonical absolute host path without spaces or symlinks. The file uses plain `KEY=value` lines without shell expansion. Exported values take precedence. Configure SSH host verification and noninteractive authentication in advance.
 
-The host needs Python 3.9 or newer, Bash, curl, tar, gzip, sha256sum, access to the local Docker socket and the [Linux Compose prerequisites](installation.md#1-check-the-host). Git and `just` are needed only on the operator computer for SSH deployments. Prepare a persistent deployment root owned by the SSH user with mode 0700. Allow at least 2 GiB free there plus room for Docker builds and data. For a fresh install, prepare an empty `data/` writable by container UID 1000. Leave the engine disabled until the worker is ready.
+The host needs Python 3.11 or newer for managed workers (3.9 for controller-only installations), Bash, curl, tar, gzip, sha256sum, access to the local Docker socket and the [Linux Compose prerequisites](installation.md#1-check-the-host). Git and `just` are needed only on the operator computer for SSH deployments. Prepare a persistent deployment root owned by the SSH user with mode 0700. Allow at least 2 GiB free there plus room for Docker builds and data. For a fresh install, prepare an empty `data/` writable by container UID 1000. Leave the engine disabled until the worker is ready.
 
 Store host overrides in mode-0600 files under `config/` in that root. [`bb.env`](../config/bb.env.example) is optional and accepts the worker label, app URL and resource settings. [`engine.env`](../config/engine.env.example) enables the [optional development engine](development-engine.md#enable-the-engine-with-ssh-deployment). Deployment supplies the absolute data and server TLS mount paths, the Docker socket group and the bridge subnet.
 
@@ -53,6 +53,14 @@ If adopting a reviewed launcher row, use the following command on the host. This
 printf '%s' /usr/local/bin/claude-bb | docker exec -i bb bb machine env set BB_CLAUDE_CODE_EXECUTABLE \
   --note 'Managed by bb-docker. Expected value: /usr/local/bin/claude-bb'
 ```
+
+### Worker enrollment
+
+Use one active enrollment per managed worker. BB Box can seed a second folder for the loopback package cache. The [image policy](../security/codex-policy/requirements.toml) reserves both exact credential paths. Before BB Box signals readiness, [the guard](../worker/codex_guard.py) locks the machine directory to root ownership with mode 0750 and group `box`. It provisions only the controller and loopback homes listed in `BOOTSTRAP_HOMES` and verifies that `box` can write to them. On retry it can finish provisioning an empty directory left by an interrupted startup. It preserves populated identities and rejects unknown homes or `.set-aside` identities.
+
+Use a canonical lower-case server name or IPv4 address with an explicit non-default port. Before onboarding another endpoint, review and deploy its exact denial in a separate image release. This reserves policy coverage without creating a directory in the worker home, so the reservation alone does not block rollback. Review bootstrap provisioning separately when the controller endpoint changes. Keep agent work paused throughout enrollment and re-enrollment. A sandbox started before a file exists may miss the new credential or its temporary sibling. Use a separate worker for another server. Never enroll live, use custom bootstrap paths or override `BB_DATA_DIR`. The shared account owns its home and can have sudo access. The directory guard protects the ordinary BB lifecycle and cannot confine an administrator or arbitrary code with those privileges. **Block rollout** where other enrollment paths are enabled or maintenance isolation cannot be guaranteed.
+
+`just plan` and apply check the real TOML deny list against the endpoint and existing homes. Unknown homes, set-aside identities, aliases or temporary credentials require private review. Preserve the home and backup. A URL change also needs prior policy coverage and an enrolled identity at the destination. Apply verifies the installed policy digest before publishing. `just status` compares it against the deployed release. A verified upgrade from the previous wildcard is supported. Restoring that older release reintroduces the enumeration race and lacks the startup guard. After deployment verify a real Auto-mode resume on the installed provider version.
 
 ## Worker home migration
 

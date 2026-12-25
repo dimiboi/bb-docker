@@ -5,14 +5,100 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+from scripts import host
+from worker import codex_guard
 
 ROOT = Path(__file__).resolve().parents[1]
 REVISION = "35585411761f25219d5031abb72f880705bbaea2"
 ARCHIVE_HASH = "41840fdb72f9d0783da018fe3b8a373efa2c29adc92bca81a48cd8d7d6a4c573"
+
+
+class BootstrapTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.machines = Path(scratch.name) / "machines"
+        self.policy = (ROOT / host.CODEX_POLICY).read_bytes()
+        self.box = SimpleNamespace(pw_uid=1000, pw_gid=1000)
+        self.owners = {}
+        self.fstat = os.fstat
+        self.chown = self.enterContext(patch.object(os, "fchown", side_effect=self.chown_fd))
+        self.enterContext(patch.object(os, "fstat", side_effect=self.stat_fd))
+        self.enterContext(patch.object(codex_guard.pwd, "getpwnam", return_value=self.box))
+        self.enterContext(patch.object(codex_guard, "installed", side_effect=lambda: self.policy))
+
+    def chown_fd(self, fd, uid, gid):
+        self.owners[self.fstat(fd).st_ino] = (uid, gid)
+
+    def stat_fd(self, fd):
+        info = self.fstat(fd)
+        # Model ownership on real directories without requiring root.
+        uid, gid = self.owners.get(info.st_ino, (0, os.getegid()))
+        return os.stat_result((*info[:4], uid, gid, *info[6:]))
+
+    def test_denial_only_upgrade_and_rollback_on_same_home(self):
+        original = self.policy
+        target = host.codex_target(ROOT)
+        codex_guard.prepare(self.machines)
+        active = self.machines / target["endpoint"]
+        credential = active / "auth.json"
+        credential.touch(mode=0o600)
+        self.chown.reset_mock()
+        self.policy = original.replace(b"\n]", b'\n  "/home/box/.bb-machines/future.example-1234/auth.json",\n]')
+        self.assertIn("future.example-1234", codex_guard.endpoints(self.policy))
+        codex_guard.prepare(self.machines)
+
+        def live_inventory(*args, **kwargs):
+            homes, locked = codex_guard.inventory(self.machines)
+            return dict(homes=homes, locked=locked, policy=hashlib.sha256(self.policy).hexdigest())
+
+        with patch.object(host, "codex_inventory", side_effect=live_inventory):
+            host.check_codex(target, "worker", "box")
+            self.policy = original
+            codex_guard.prepare(self.machines)
+            host.check_codex(target, "worker", "box", final=True)
+        self.assertEqual(self.chown.call_count, 2, "only the machine root should be chowned on restart")
+        self.assertTrue(credential.exists())
+
+    def test_restart_finishes_interrupted_mkdir(self):
+        def interrupt(fd, uid, gid):
+            if uid == self.box.pw_uid:
+                raise InterruptedError("before bootstrap chown")
+            self.chown_fd(fd, uid, gid)
+
+        self.chown.side_effect = interrupt
+        with self.assertRaisesRegex(InterruptedError, "before bootstrap chown"):
+            codex_guard.prepare(self.machines)
+        interrupted, = self.machines.iterdir()
+        self.assertEqual(list(interrupted.iterdir()), [])
+        self.assertEqual(stat.S_IMODE(interrupted.stat().st_mode), 0o700)
+
+        self.chown.side_effect = self.chown_fd
+        codex_guard.prepare(self.machines)
+        self.assertEqual(self.owners[interrupted.stat().st_ino], (self.box.pw_uid, self.box.pw_gid))
+
+    def test_rejects_populated_root_owned_bootstrap_home_without_chown(self):
+        active = self.machines / host.codex_target(ROOT)["endpoint"]
+        active.mkdir(mode=0o700, parents=True)
+        (active / "auth.json").touch(mode=0o600)
+        with self.assertRaisesRegex(SystemExit, "owned and writable by box"):
+            codex_guard.prepare(self.machines)
+        self.assertNotIn(active.stat().st_ino, self.owners)
+
+    def test_rejects_unknown_home_even_when_empty(self):
+        unknown = self.machines / "unknown-1234"
+        unknown.mkdir(parents=True)
+        with self.assertRaisesRegex(SystemExit, "Undeclared BB machine directory"):
+            codex_guard.prepare(self.machines)
+        self.assertEqual(list(self.machines.iterdir()), [unknown])
 
 
 class WorkerImageTests(unittest.TestCase):
@@ -125,8 +211,8 @@ class WorkerImageTests(unittest.TestCase):
             "proxmox-lxc/template/guest/apt.sh",
             "proxmox-lxc/template/guest/baseline.sh",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
-            "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
-            "worker/apt-https.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
+            "worker/codex_guard.py", "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
+            "worker/apt-https.sh", "worker/link-tools.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
             "worker/package-lock.json", "worker/package.json", "worker/start",
         })
         dockerfile = (self.context / "Dockerfile").read_text()
@@ -204,8 +290,10 @@ class WorkerImageTests(unittest.TestCase):
             self.assertIn(value, script)
         self.assertIn("sha256sum --check --status", script)
         start = (ROOT / "worker/start").read_text()
-        self.assertIn("/opt/fnm/aliases/default/bin/$tool", start)
-        self.assertIn("Preserving existing", start)
+        self.assertIn("runuser -u box -- /usr/local/libexec/bb-worker/link-tools.sh", start)
+        links = (ROOT / "worker/link-tools.sh").read_text()
+        self.assertIn("/opt/fnm/aliases/default/bin/$tool", links)
+        self.assertIn("Preserving existing", links)
 
     def test_build_requires_one_tag(self):
         for args in [(), ("",), ("--help",), ("first", "second")]:

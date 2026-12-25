@@ -27,42 +27,14 @@ setup=bb-box-$box_revision/setup
 tar -xzf "$scratch/bb-box.tar.gz" -C "$context" --strip-components=2 \
     "$setup/docker/Dockerfile" "$setup/docker/customize.sh" "$setup/docker/start" "$setup/docker/fork-hold" \
     "$setup/proxmox-lxc/host/common.sh" "$setup/proxmox-lxc/template"
-cp worker/{package.json,package-lock.json,openspec-skills.sh,chrome.sh,fnm-node.sh,apt-https.sh,start} "$context/worker/"
+cp worker/{package.json,package-lock.json,openspec-skills.sh,chrome.sh,fnm-node.sh,apt-https.sh,link-tools.sh,start} "$context/worker/"
+cp worker/codex_guard.py "$context/worker/"
 cp security/codex-policy/requirements.toml "$context/worker/codex-requirements.toml"
 cp security/claude-policy/{managed-settings,candidate}.json "$context/worker/"
 cp security/bb-cli/claude-bb engine/docker "$context/worker/"
 cat worker/chrome-packages.txt >>"$context/proxmox-lxc/template/baseline-packages.txt"
 
-# The pinned upstream fetch/linux stages use plain HTTP for Ubuntu apt sources.
-# Copy a CA bundle from the digest-pinned Node base and run a short source
-# rewrite once per stage, without rewriting the upstream RUN commands.
-python3 - "$context/docker/Dockerfile" "$context/proxmox-lxc/template/guest/baseline.sh" <<'PYDOCKER'
-import pathlib
-import sys
-
-dockerfile = pathlib.Path(sys.argv[1])
-baseline = pathlib.Path(sys.argv[2])
-ca_image = "node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f"
-text = dockerfile.read_text()
-inject = (
-    f"COPY --from={ca_image} /etc/ssl/certs/ca-certificates.crt "
-    "/etc/ssl/certs/ca-certificates.crt\n"
-    "RUN --mount=type=bind,source=worker/apt-https.sh,target=/mnt/apt-https.sh "
-    "bash /mnt/apt-https.sh\n"
-)
-for stage in ("fetch", "linux"):
-    anchor = f"FROM ${{UBUNTU}} AS {stage}\n"
-    if text.count(anchor) != 1:
-        raise SystemExit("Pinned upstream Dockerfile stages changed; update worker/build.sh")
-    text = text.replace(anchor, anchor + inject)
-dockerfile.write_text(text)
-
-baseline_text = baseline.read_text()
-fallback_old = "URIs: http://gb.archive.ubuntu.com/ubuntu"
-if baseline_text.count(fallback_old) != 1:
-    raise SystemExit("Pinned upstream guest/baseline.sh fallback changed; update worker/build.sh")
-baseline.write_text(baseline_text.replace(fallback_old, "URIs: https://gb.archive.ubuntu.com/ubuntu"))
-PYDOCKER
+python3 -I worker/prepare_build.py "$context/docker/Dockerfile" "$context/proxmox-lxc/template/guest/baseline.sh"
 
 # One build lets BuildKit use the upstream linux stage directly and avoids a
 # shared mutable base tag. Give the worker its own tag for BB Box to select.

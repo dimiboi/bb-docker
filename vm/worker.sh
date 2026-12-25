@@ -21,34 +21,9 @@ provision_worker() (
             context=$(mktemp -d)
             trap 'rm -rf "$context"' EXIT
             cp "data/.bb/plugins/cache/git/github.com/dimiboi/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
-            docker build -q -t bb-test/worker:1 -f - "$context" <<'EOF'
-FROM docker:29.6.2-cli@sha256:be132a9f282288de4afaf63379dff75711fda0147c6b72a9df44e51841402144 AS cli
-FROM bb-controller-local:0.52.0
-USER root
-WORKDIR /
-RUN groupmod -n box node && usermod -l box -m -d /home/box node \
-    && apt-get update && apt-get install -y --no-install-recommends bubblewrap socat sudo dbus-bin \
-    && ln -s /usr/local/bin/docker /usr/bin/docker
-ENV HOME=/home/box
-COPY --from=cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
-COPY --chmod=0755 start /usr/local/sbin/bb-box-start
-COPY --chmod=0755 fork-hold /usr/local/libexec/bb-box/fork-hold
-LABEL bbbox.image-version="1" bbbox.fork-hold="1"
-CMD ["/usr/local/sbin/bb-box-start"]
-EOF
+            docker build -q -t bb-test/worker:1 -f current/vm/fixtures/legacy.Dockerfile "$context"
         fi
-        python3 -c 'import json,sys
-cfg = json.load(sys.stdin)
-fields = cfg["backends"][0]["fields"]
-fields["linux-image"] = "bb-test/worker:1"
-fields["home-volume"] = sys.argv[1] == "true"
-# Leave room for the worker if the example reserve exceeds the guest capacity.
-with open("/proc/meminfo") as info:
-    memory_mib = int(info.readline().split()[1]) // 1024
-preset_memory = cfg["kinds"]["linux"]["presets"]["small"]["memoryMiB"]
-if memory_mib < fields["reserve-memory-mib"] + preset_memory:
-    fields["reserve-memory-mib"] = min(1024, max(0, memory_mib - preset_memory))
-json.dump(cfg, sys.stdout)' "$home_volume" <current/docs/box.example.json |
+        python3 -I current/vm/fixtures/box_config.py "$home_volume" <current/docs/box.example.json |
             docker exec -i bb sh -ec 'cat >/tmp/box.json'
         bb box config check /tmp/box.json
         bb box config apply /tmp/box.json
