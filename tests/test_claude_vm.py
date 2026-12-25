@@ -16,6 +16,15 @@ def item(kind, **fields):
 
 
 class ClaudeGoalTests(unittest.TestCase):
+    def test_only_the_mutual_tls_engine_uses_end_to_end_tls(self):
+        path = Path(__file__).resolve().parents[1] / "security/claude-policy/candidate.json"
+        sandbox = json.loads(path.read_text())["sandbox"]
+        self.assertEqual(sandbox["network"]["tlsTerminate"]["excludeDomains"], ["bb-engine"])
+        self.assertEqual(sandbox["network"]["allowedDomains"], ["api.github.com"])
+        rule, = sandbox["credentials"]["files"]
+        self.assertEqual(rule["mode"], "mask")
+        self.assertEqual(rule["injectHosts"], ["api.github.com"])
+
     def test_native_goals_remain_available(self):
         path = Path(__file__).resolve().parents[1] / "security/claude-policy"
         for name in ("managed-settings.json", "candidate.json"):

@@ -25,7 +25,8 @@ def engine_failure(result):
     errors = result.stderr.lower()
     for word in (b"127.0.0.1", b"bb-engine", b"lookup", b"proxy", b"tunnel", b"403", b"407",
                  b"tls", b"x509", b"certificate", b"permission denied", b"refused", b"read-only",
-                 b"reset", b"timeout", b"eof", b"cannot connect", b"invalid", b"traceback"):
+                 b"unknown authority", b"ip sans", b"valid for", b"reset", b"timeout", b"eof",
+                 b"cannot connect", b"invalid", b"traceback"):
         if word in errors:
             signals["error-" + word.decode().replace(" ", "-")] = True
     Path(__file__).with_name("engine-check-failed").write_text(" ".join(key for key, value in signals.items() if value))
