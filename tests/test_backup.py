@@ -534,7 +534,7 @@ class BackupTest(unittest.TestCase):
             for name in ("docker-compose.yaml", "engine/docker-compose.yaml",
                          "scripts/box.py", "config/box.json", "security/seccomp.json",
                          "config/controller.json", "security/codex-policy/requirements.toml",
-                         "security/codex-policy/guard.py", "security/browser-clone.json"):
+                         "worker/codex_guard.py", "security/browser-clone.json"):
                 target = directory / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO / name, target)

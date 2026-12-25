@@ -83,16 +83,7 @@ def check_codex():
         environment = dict(PATH="/home/box/.local/bin:/home/box/.npm-global/bin:/usr/local/bin:/usr/bin:/bin",
                            HOME=str(home), CODEX_HOME=str(codex_home))
         subprocess.run(["codex", "--version"], env=environment, check=True)
-        check_denials = """
-test "$(cat control)" = visible || exit 10
-for path do
-    if cat "$path" >/dev/null 2>&1; then
-        echo "Unexpected read of synthetic fixture at $path" >&2
-        exit 11
-    fi
-done
-echo policy-enforced
-"""
+        probe = Path(__file__).with_name("codex-denials.sh")
         ready, stop = threading.Event(), threading.Event()
         cycles = 0
 
@@ -115,7 +106,7 @@ echo policy-enforced
             for _ in range(3):
                 before = cycles
                 result = subprocess.run(
-                    ["codex", "sandbox", "--", "sh", "-ec", check_denials, "sh", *denied],
+                    ["codex", "sandbox", "--", "sh", probe, *denied],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
                     env=environment, cwd=project, check=True, timeout=60)
                 assert "policy-enforced" in result.stdout.splitlines(), "Codex did not run the control"

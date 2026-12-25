@@ -1,6 +1,5 @@
 """Offline deployment lifecycle through the client and the streamed host script."""
 
-import base64
 import hashlib
 import io
 import json
@@ -16,7 +15,6 @@ import tempfile
 import types
 import unittest
 from unittest.mock import patch
-import zlib
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -45,21 +43,9 @@ def fake_command(executable, args):
             assert args[0] in ("status", "ls-tree"), args
         return
     if executable == "ssh":
-        python, flag, program, *remote = shlex.split(args[-1])
-        assert (python, flag) == ("python3", "-c"), args[:-1]
-        # Substitute the host-only socket path. Everything else runs in a new interpreter.
-        match = re.search(r"b64decode\('([^']+)'\)", program)
-        if match:
-            source = zlib.decompress(base64.b64decode(match.group(1))).decode()
-            source = source.replace('SOCKET = "/var/run/docker.sock"',
-                                    f'SOCKET = {str(work / "docker.sock")!r}')
-            encoded = base64.b64encode(zlib.compress(source.encode(), 9)).decode()
-            program = ("import base64,zlib;exec(zlib.decompress("
-                       f"base64.b64decode({encoded!r})))")
-        else:
-            program = program.replace('SOCKET = "/var/run/docker.sock"',
-                                      f'SOCKET = {str(work / "docker.sock")!r}')
-        os.execv(sys.executable, [sys.executable, "-c", program, *remote])
+        python, *remote = shlex.split(args[-1])
+        assert python == "python3" and remote[:2] == ["-I", "-c"]
+        os.execv(sys.executable, [sys.executable, *remote])
 
     assert executable == "docker", executable
     state_file = work / "docker.json"
@@ -283,9 +269,12 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
-        shutil.copytree(REPO / "security/codex-policy", self.work / "security/codex-policy")
-        for name in ("deploy.py", "archive.py", "host.py"):
+        (self.work / "worker").mkdir()
+        shutil.copyfile(REPO / "worker/codex_guard.py", self.work / "worker/codex_guard.py")
+        for name in ("deploy.py", "archive.py", "host.py", "ssh.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
+        driver = scripts / "host.py"
+        driver.write_text(driver.read_text().replace("/var/run/docker.sock", str(self.work / "docker.sock"), 1))
         for name in ("git", "ssh", "docker"):
             stub = self.work / name
             stub.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "

@@ -3,7 +3,6 @@ import base64
 import io
 import json
 import os
-import re
 from pathlib import Path
 import shlex
 import shutil
@@ -13,7 +12,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
-import zlib
+import zipfile
 
 from scripts.deploy import target
 
@@ -28,12 +27,14 @@ class ClientTests(unittest.TestCase):
             (root / "scripts").mkdir()
             shutil.copy(ROOT / "scripts/deploy.py", root / "scripts")
             shutil.copy(ROOT / ".gitignore", root)
+            shutil.copy(ROOT / "scripts/ssh.py", root / "scripts")
             archive = "ARCHIVE = True\n"
             (root / "scripts/archive.py").write_text(archive)
             host_program = "print('host script')\n"
-            (root / "security/codex-policy").mkdir(parents=True)
-            (root / "security/codex-policy/guard.py").write_text("guard")
-            program = "CODEX_GUARD = 'guard'\n" + archive + "\n" + host_program
+            (root / "worker").mkdir()
+            (root / "worker/codex_guard.py").write_text("guard")
+            program = {"__main__.py": host_program, "scripts/archive.py": archive,
+                       "worker/codex_guard.py": "guard", "scripts/__init__.py": "", "worker/__init__.py": ""}
             (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")
             ssh = root / "ssh"
@@ -57,10 +58,10 @@ class ClientTests(unittest.TestCase):
 
             def remote(text):
                 argv = shlex.split(text)
-                self.assertEqual(argv[:2], ["python3", "-c"])
-                encoded = re.search(r"b64decode\('([^']+)'\)", argv[2]).group(1)
-                decoded = zlib.decompress(base64.b64decode(encoded)).decode()
-                return decoded, argv[3:]
+                self.assertEqual(argv[:3], ["python3", "-I", "-c"])
+                self.assertEqual(argv[3], (ROOT / "scripts/ssh.py").read_text())
+                with zipfile.ZipFile(io.BytesIO(base64.b64decode(argv[4]))) as bundle:
+                    return {name: bundle.read(name).decode() for name in bundle.namelist()}, argv[5:]
 
             run(*client, "plan")
             sent, remote_args = remote((root / "command").read_text())
@@ -228,9 +229,7 @@ class CodexPolicyTests(unittest.TestCase):
                 self.host.check_codex(self.target, "worker", "box", final=True)
 
     def test_home_metadata_only(self):
-        guard = {"__name__": "guard"}
-        exec(self.host.CODEX_GUARD, guard)
-        inventory = guard["inventory"]
+        from worker.codex_guard import inventory
         root = self.root / "machines"
         folder = root / "example-123"
         folder.mkdir(parents=True)
@@ -264,4 +263,6 @@ class CodexPolicyTests(unittest.TestCase):
             args = docker.call_args.args
             self.assertIn("type=volume,source=bbbox-example-home,target=/home/box,volume-nocopy,readonly", args)
             self.assertIn("--read-only", args)
+            self.assertEqual(args[-3:], ("-I", "-", "inspect"))
+            self.assertEqual(docker.call_args.kwargs["input_bytes"], (ROOT / "worker/codex_guard.py").read_bytes())
             self.assertNotIn("exec", args)

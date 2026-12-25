@@ -172,14 +172,39 @@ class VMTests(unittest.TestCase):
         revision = "a" * 40
         self.vm.worker_check(revision)
         worker.assert_called_once_with()
-        self.assertEqual(git.call_args_list, [call("show", revision + ":worker/check.sh"),
-                                              call("show", revision + ":vm/codex.py")])
-        self.assertEqual(ssh.call_args_list[0], call("docker exec -i -u box " + "b" * 64 + " bash -s",
-                                                    b"echo committed worker checks"))
-        command, script = ssh.call_args.args
-        self.assertIn("--network none --user box", command)
-        self.assertIn("apparmor=bb-box-nested-v1", command)
-        self.assertIn("seccomp=$profile", command)
-        self.assertNotIn("--mount", command)
-        self.assertNotIn("--volume", command)
-        self.assertEqual(script, b"echo committed worker checks")
+        git.assert_called_once_with("show", revision + ":worker/check.sh")
+        self.assertEqual(ssh.call_args_list, [
+            call("docker exec -i -u box " + "b" * 64 + " bash -s", b"echo committed worker checks"),
+            call(f"bash /srv/bb/releases/{revision}/vm/check-codex.sh " + "b" * 64),
+        ])
+
+    def test_codex_probe_uses_isolated_worker_image(self):
+        launcher = (run.HERE / "check-codex.sh").read_text()
+        self.assertIn("--network none --user box", launcher)
+        self.assertIn("apparmor=bb-box-nested-v1", launcher)
+        self.assertIn("seccomp=$profile", launcher)
+        self.assertNotIn("--mount", launcher)
+        self.assertNotIn("--volume", launcher)
+        for name in ("codex.py", "codex-denials.sh"):
+            self.assertIn(f'docker cp {name} "$container:/tmp/{name}"', launcher)
+
+    def test_codex_denials_require_control_and_check_every_path(self):
+        def probe(*paths):
+            return subprocess.run(["sh", run.HERE / "codex-denials.sh", *paths],
+                                  cwd=self.vm.directory, capture_output=True, text=True)
+
+        control = self.vm.directory / "control"
+        control.write_text("wrong")
+        self.assertEqual(probe("hidden").returncode, 10)
+        control.write_text("visible\n")
+        self.assertEqual(probe().returncode, 12)
+        result = probe("hidden", "also hidden")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "policy-enforced")
+
+        exposed = self.vm.directory / "readable fixture"
+        exposed.write_text("synthetic contents")
+        result = probe("hidden", exposed)
+        self.assertEqual(result.returncode, 11)
+        self.assertNotIn("synthetic contents", result.stdout + result.stderr)
+        self.assertNotIn("policy-enforced", result.stdout)

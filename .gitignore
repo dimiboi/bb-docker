@@ -15,6 +15,9 @@
 !/config/engine.env.example
 !/justfile
 !/scripts/deploy.py
+!/scripts/ssh.py
+!/scripts/check_scripts.py
+!/tests/test_scripts.py
 !/scripts/host.py
 !/scripts/archive.py
 !/config/box.json
@@ -39,6 +42,9 @@
 !/worker/package-lock.json
 !/worker/package.json
 !/worker/start
+!/worker/link-tools.sh
+!/worker/prepare_build.py
+!/worker/apt-https.Dockerfile
 !/tests/test_client.py
 !/tests/test_config.py
 !/tests/test_deploy.py
@@ -50,6 +56,8 @@
 !/vm/worker.sh
 !/vm/check.sh
 !/vm/codex.py
+!/vm/check-codex.sh
+!/vm/codex-denials.sh
 !/docs/vm.md
 !/docs/agents.md
 !/docs/box.example.json
@@ -72,7 +80,7 @@
 !/security/claude-policy/candidate.json
 !/security/claude-policy/managed-settings.json
 !/security/codex-policy/requirements.toml
-!/security/codex-policy/guard.py
+!/worker/codex_guard.py
 !/security/loader/Dockerfile
 !/security/loader/entrypoint.sh
 !/security/loader/policy
@@ -81,3 +89,10 @@
 !/security/browser-clone.json
 !/controller/package.json
 !/controller/package-lock.json
+!/vm/fixtures/after_receipt.py
+!/vm/fixtures/after_replacement.py
+!/vm/fixtures/box_config.py
+!/vm/fixtures/legacy.Dockerfile
+!/vm/fixtures/migration-build.sh
+!/vm/fixtures/migration-start.sh
+!/vm/fixtures/migration.Dockerfile

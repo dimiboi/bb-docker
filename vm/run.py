@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -114,17 +115,7 @@ class VM:
         worker = self.worker()
         self.ssh(f"docker exec -i -u box {worker} bash -s",
                  git("show", revision + ":worker/check.sh"))
-        # Codex needs to create its own user/mount namespaces. Run with
-        # the worker's actual profiles, no shared home and no outer bwrap.
-        self.ssh("""set -eu
-profile=$(mktemp)
-trap 'rm -f "$profile"' EXIT
-docker exec bb cat /etc/bb-box/browser-seccomp.json > "$profile"
-image=$(docker inspect --format '{{.Image}}' """ + worker + """)
-docker run -i --rm --pull never --network none --user box --workdir /home/box \
-  --security-opt apparmor=bb-box-nested-v1 --security-opt "seccomp=$profile" \
-  --entrypoint /usr/bin/python3 "$image" -I -u -
-""", git("show", revision + ":vm/codex.py"))
+        self.ssh(shlex.join(["bash", f"{ROOT}/releases/{revision}/vm/check-codex.sh", worker]))
 
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
@@ -154,7 +145,13 @@ def fixture_checkout(revision):
 
             def fixture(path, change, *, replace=False):
                 with open(path, "w" if replace else "a") as out:
-                    out.write(change + "\n" if replace else "\n" + change + "\n")
+                    if not replace:
+                        out.write("\n")
+                    if isinstance(change, Path):
+                        with change.open() as source:
+                            shutil.copyfileobj(source, out)
+                    else:
+                        out.write(change + "\n")
                 git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
                     "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", path)
                 return git("rev-parse", "HEAD").decode().strip()
@@ -291,37 +288,12 @@ def migrate_legacy_worker(vm, revision):
            "sed -i 's/^BB_MANAGE_WORKER=0$/BB_MANAGE_WORKER=1/' config/bb.env; "
            "printf '%s\\n' BB_WORKER_RESERVE_MIB=1024 >> config/bb.env")
     with fixture_checkout(revision) as fixture:
-        fixture("worker/build.sh", """#!/bin/bash
-set -euo pipefail
-docker build --tag "$1" -f - security/codex-policy <<'DOCKERFILE'
-FROM bb-test/worker:1
-COPY guard.py requirements.toml /etc/codex/
-RUN mv /usr/local/sbin/bb-box-start /usr/local/sbin/bb-box-start.upstream \
- && printf '%s\\n' '#!/bin/sh' 'set -e' 'python3 -I /etc/codex/guard.py prepare' \
-    'exec /usr/local/sbin/bb-box-start.upstream "$@"' > /usr/local/sbin/bb-box-start \
- && chmod 755 /usr/local/sbin/bb-box-start
-LABEL bb-docker.vm-fixture="migration"
-DOCKERFILE
-""".strip(), replace=True)
-        # A first attempt leaves the original stopped with a verified home copy.
-        fixture("scripts/migrate.py", """
-_vm_prepare = prepare
-def prepare(root, worker, box_id, *args, **kwargs):
-    first = not (root / "migrations" / box_id / "receipt.json").exists()
-    _vm_prepare(root, worker, box_id, *args, **kwargs)
-    if first:
-        raise RuntimeError("VM interruption after migration receipt")
-""")
-        # A second attempt replaces and reconnects the worker before failing
-        # ahead of release publication. The third must adopt that replacement.
-        migrated = fixture("scripts/box.py", """
-_vm_converge = converge
-def converge(src, tag, image_id, worker, box_id, machine_id, **kwargs):
-    current = _vm_converge(src, tag, image_id, worker, box_id, machine_id, **kwargs)
-    if kwargs.get("migrating") and current[0] != worker:
-        raise RuntimeError("VM interruption after migration replacement")
-    return current
-""")
+        fixtures = Path("vm/fixtures")
+        fixture("worker/build.sh", fixtures / "migration-build.sh", replace=True)
+        # Interrupt once after the verified copy, then after reconnection.
+        # The third attempt must adopt the replacement.
+        fixture("scripts/migrate.py", fixtures / "after_receipt.py")
+        migrated = fixture("scripts/box.py", fixtures / "after_replacement.py")
         result = vm.deploy(migrated, capture=True, check=False)
         require(result.returncode == 1 and b"Worker home is in its container" in result.stderr,
                 "Expected normal deploy to refuse the legacy worker")

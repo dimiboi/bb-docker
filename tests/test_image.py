@@ -125,8 +125,8 @@ class WorkerImageTests(unittest.TestCase):
             "proxmox-lxc/template/guest/apt.sh",
             "proxmox-lxc/template/guest/baseline.sh",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
-            "worker/guard.py", "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
-            "worker/apt-https.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
+            "worker/codex_guard.py", "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
+            "worker/apt-https.sh", "worker/link-tools.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
             "worker/package-lock.json", "worker/package.json", "worker/start",
         })
         dockerfile = (self.context / "Dockerfile").read_text()
@@ -204,8 +204,10 @@ class WorkerImageTests(unittest.TestCase):
             self.assertIn(value, script)
         self.assertIn("sha256sum --check --status", script)
         start = (ROOT / "worker/start").read_text()
-        self.assertIn("/opt/fnm/aliases/default/bin/$tool", start)
-        self.assertIn("Preserving existing", start)
+        self.assertIn("runuser -u box -- /usr/local/libexec/bb-worker/link-tools.sh", start)
+        links = (ROOT / "worker/link-tools.sh").read_text()
+        self.assertIn("/opt/fnm/aliases/default/bin/$tool", links)
+        self.assertIn("Preserving existing", links)
 
     def test_build_requires_one_tag(self):
         for args in [(), ("",), ("--help",), ("first", "second")]:

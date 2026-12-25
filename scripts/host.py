@@ -1,10 +1,11 @@
-"""Remote half of deploy.py. Sent over SSH as python3 -c, no checkout needed."""
+"""Remote half of deploy.py. Runs from a zip application without a host checkout."""
 
 import fcntl
 import fnmatch
 import gzip
 import hashlib
 import importlib.util
+from importlib.resources import files as package_files
 from inspect import signature
 import ipaddress
 import json
@@ -20,17 +21,15 @@ import tarfile
 import tempfile
 import time
 
+from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
+                             open_archive_stream)
+from worker import codex_guard
+
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
          "policy": "bb-engine-policy", "engine": "bb-engine"}
 SHA = r"[0-9a-f]{40}"
 NETWORK = "bb_default"
 SOCKET = "/var/run/docker.sock"
-
-try:
-    from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
-                             open_archive_stream)
-except ImportError:
-    pass
 
 
 def require(ok, message):
@@ -38,9 +37,10 @@ def require(ok, message):
         raise SystemExit(message)
 
 
-def command(*args, cwd=None, timeout=60):
+def command(*args, cwd=None, timeout=60, input_bytes=None):
     # Never relay inspect data, thread details, build logs or interpolated env.
-    result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL,
+    result = subprocess.run(args, cwd=cwd, input=input_bytes,
+                            stdin=subprocess.DEVNULL if input_bytes is None else None,
                             capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"{' '.join(map(str, args[:3]))} failed ({result.returncode})")
@@ -499,7 +499,7 @@ def inputs(src, model, *, rendered_at=None):
 
 
 def release_module(src, name):
-    # SSH sends only this driver. Load helpers from the checked release,
+    # Load release-specific helpers from the checked release,
     # including on recovery, without modifying its file inventory.
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location(name, src / "scripts" / (name + ".py"))
@@ -579,16 +579,12 @@ def worker_image(releases, key, machine):
 
 
 CODEX_POLICY = "security/codex-policy/requirements.toml"
-if "CODEX_GUARD" not in globals():  # Local tests. SSH embeds the committed source.
-    CODEX_GUARD = (Path(__file__).resolve().parents[1] / "security/codex-policy/guard.py").read_text()
 
 
 def codex_target(src, *, retained=False):
-    guard = {"__name__": "codex_guard"}
-    exec(CODEX_GUARD, guard)
     raw = (src / CODEX_POLICY).read_bytes()
-    legacy = retained and not (src / "security/codex-policy/guard.py").exists()
-    names = guard["endpoints"](raw, retained=legacy)
+    legacy = retained and not (src / "worker/codex_guard.py").exists()
+    names = codex_guard.endpoints(raw, retained=legacy)
     url = json.loads((src / "config/controller.json").read_bytes())["generalSettings"]["machineServerUrl"]
     # BB Box uses JavaScript URL.host, which strips default ports and
     # normalizes numeric addresses. Accept canonical hostnames and IPv4.
@@ -610,18 +606,20 @@ def codex_inventory(worker, box):
     require(not any(value.startswith("BB_DATA_DIR=") for value in item.get("Config", {}).get("Env", [])),
             "Managed BB enrollment requires the default machine directory")
     if item["State"]["Running"]:
-        args = ("exec", "-u", "box", worker, "/usr/bin/python3")
+        args = ("exec", "-i", "-u", "box", worker, "/usr/bin/python3")
     else:
         # Migration retries have a verified copy on the named volume, even
         # while the original container still has its writable-layer home.
         volume = f"bbbox-{box}-home"
         docker("volume", "inspect", volume, "--format", "{{.Name}}")
-        args = ("run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+        args = ("run", "-i", "--rm", "--pull", "never", "--network", "none", "--read-only",
                 "--cap-drop", "ALL", "--user", "box", "--mount",
                 f"type=volume,source={volume},target=/home/box,volume-nocopy,readonly",
                 "--entrypoint", "/usr/bin/python3", item["Image"])
     try:
-        return json.loads(docker(*args, "-I", "-c", CODEX_GUARD, "inspect"))
+        # Stream the reviewed file even when inspecting a pre-guard worker.
+        probe = package_files("worker").joinpath("codex_guard.py").read_bytes()
+        return json.loads(docker(*args, "-I", "-", "inspect", input_bytes=probe))
     except (RuntimeError, ValueError):
         raise SystemExit("Cannot verify Codex policy or BB machine homes. Check aliases and set-aside identities.") from None
 

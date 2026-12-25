@@ -23,6 +23,17 @@ every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
 link, latest commit and results for Validate, `e2e` and `e2e-full` to a
 human for review. Production deployment is a separate owner operation.
 
+## Scripts
+
+Keep control flow, assertions and independently testable logic in standalone
+scripts so their own linters and tests can check them. Pass arguments directly
+from the caller. Short, straightforward inline commands are fine.
+
+Stage new files and run `python3 scripts/check_scripts.py origin/main` before
+publishing. Validate checks new and changed embedded programs against the PR
+base. Review the diff for cases the syntax checks miss, including generated
+scripts and commands assembled from fragments.
+
 ## Deployment principles
 
 1. **Build immutable images.** Install worker tools, launchers and sandbox
