@@ -965,6 +965,8 @@ def deploy(root, action, sha, tmp):
             if not fresh and not offline and (s == changed[0] or s in ("bb", "engine")):
                 idle()
             compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
+            if s == "bb" and managed and worker:
+                _wait_box_cli()
             if s == "bb" and offline and not fresh:
                 verify(None, False)
                 idle()
@@ -1004,6 +1006,8 @@ def deploy(root, action, sha, tmp):
             wanted = inputs(src, model, rendered_at=rendered_at)
             compose("bb", "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", "bb")
             verify(None, False)
+            # HTTP health precedes plugin activation on a cold controller.
+            _wait_box_cli()
             boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
                            apply=True, reserve=reserve, expected_seccomp=expected_policy)
         controller.converge(src, status=True)

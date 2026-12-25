@@ -723,6 +723,17 @@ class ManagedBuildOrderTests(unittest.TestCase):
                         host.deploy(root, "deploy", revision, Path(tmp))
         return events, root
 
+    def test_controller_restart_waits_for_box_cli(self):
+        from scripts import host
+        with patch.object(host.time, "sleep"), patch.object(
+                host, "docker", side_effect=[RuntimeError("not loaded"), "{}", "[]"]) as docker:
+            host._wait_box_cli()
+            self.assertEqual(docker.call_count, 3)
+            docker.assert_called_with("exec", "bb", "bb", "box", "machines", "--json")
+        with patch.object(host.time, "sleep"), patch.object(host, "docker", return_value="{}"):
+            with self.assertRaisesRegex(RuntimeError, "Timed out"):
+                host._wait_box_cli()
+
     def test_invalid_policy_blocks_before_build_or_backup(self):
         events, root = self.deploy(fail_build=False, invalid=True)
         self.assertEqual(events, [("docker", ("compose", "version"))])
