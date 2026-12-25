@@ -6,6 +6,23 @@ hand to make a deployment work.
 
 Use these principles both when designing changes and when reviewing them.
 
+## Pull requests
+
+A human must approve and manually merge every pull request. Agents may
+open and update PRs, address review feedback and monitor CI. Never approve
+or merge a PR, enable auto-merge or push directly to `main`.
+
+Run focused offline tests, `git diff --check` and relevant strict OpenSpec
+validation before publishing. Check the remote branch and existing PR,
+verify the pushed commit and open or update one PR against `main`. On an
+authentication failure, report the blocker once and wait for access to
+change. Never print credentials or retry an unchanged failure.
+
+Let GitHub Actions run image builds and both disposable VM suites on
+every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
+link, latest commit and results for Validate, `e2e` and `e2e-full` to a
+human for review. Production deployment is a separate owner operation.
+
 ## Deployment principles
 
 1. **Build immutable images.** Install worker tools, launchers and sandbox

@@ -1,12 +1,12 @@
-"""Select deployment suites from a PR merge diff or the complete push range."""
+"""Test every PR in both guests. Only main pushes use path selection."""
 import json
 import os
 import subprocess
 
 
-def suites(base):
-    # Manual dispatch, initial pushes and unavailable force-push bases run both.
-    if base:
+def suites(event, base):
+    # Missing and unavailable push bases also run both suites.
+    if event == "push" and base:
         result = subprocess.run([
             "git", "diff", "--quiet", "--no-renames", base, "--",
             "worker", "security", "engine", "controller", "config", "scripts", "vm",
@@ -19,4 +19,4 @@ def suites(base):
 
 
 if __name__ == "__main__":
-    print("suites=" + json.dumps(suites(os.environ.get("BASE"))))
+    print("suites=" + json.dumps(suites(os.environ["GITHUB_EVENT_NAME"], os.environ.get("BASE"))))

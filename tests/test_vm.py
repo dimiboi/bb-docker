@@ -36,15 +36,19 @@ class VMTests(unittest.TestCase):
             Path(name).touch()
         subprocess.run(["git", "add", "--", *paths], check=True)
         base = subprocess.check_output(["git", "write-tree"], text=True).strip()
-        self.assertIn("e2e-full", suites.suites(""))
+        both = ["e2e", "e2e-full"]
+        self.assertEqual(suites.suites("push", ""), both)
+        self.assertEqual(suites.suites("workflow_dispatch", base), both)
+        self.assertEqual(suites.suites("pull_request", None), both)
         for name in paths:
             with self.subTest(path=name):
                 Path(name).write_text("changed")
-                expected = ["e2e"] if name in paths[:2] else ["e2e", "e2e-full"]
-                self.assertEqual(suites.suites(base), expected)
+                self.assertEqual(suites.suites("pull_request", base), both)
+                expected = ["e2e"] if name in paths[:2] else both
+                self.assertEqual(suites.suites("push", base), expected)
                 Path(name).write_text("")
         Path("worker/check.sh").unlink()
-        self.assertIn("e2e-full", suites.suites(base))
+        self.assertEqual(suites.suites("push", base), both)
 
     def test_native_browser_uses_worker_and_closes_on_failed_snapshot(self):
         calls = []
