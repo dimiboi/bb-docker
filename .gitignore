@@ -16,8 +16,6 @@
 !/justfile
 !/scripts/deploy.py
 !/scripts/ssh.py
-!/scripts/check_scripts.py
-!/tests/test_scripts.py
 !/scripts/host.py
 !/scripts/archive.py
 !/config/box.json

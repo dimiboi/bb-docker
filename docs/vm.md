@@ -8,8 +8,6 @@ Use a Debian 12 VM to try a release before deploying it to your Docker host. Lim
 
 [Validate](../.github/workflows/validate.yaml) runs offline tests, repeats the backup tests with an unrelated worker ID, checks shell scripts, validates OpenSpec specs and active changes with the locked worker CLI, scans for credentials and builds images.
 
-On PRs, Validate also compares scripts with the base commit. It flags common multiline executable strings in Python, shell commands containing multiline programs and executable heredocs. Keep fixtures in [vm/fixtures](../vm/fixtures) and pass filenames and arguments to the runner. ShellCheck covers the shell fixtures. The [syntax check](../scripts/check_scripts.py) cannot detect every generated command, so review new execution paths as well.
-
 Before submitting a PR, run focused offline tests, `git diff --check` and relevant strict OpenSpec validation. GitHub Actions handles image builds and VM tests. You can open a PR without a local VM or access to the deployment host.
 
 Check **Validate** and both **Debian 12 / amd64** jobs on the latest PR revision. Fix any failures on the branch and wait for fresh results. A cancelled, skipped or missing run leaves that revision unverified. Agents hand the PR link, commit and results to a human for approval and manual merge. Production deployment is a separate step.
