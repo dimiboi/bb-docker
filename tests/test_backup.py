@@ -499,6 +499,11 @@ class FakeDocker:
 
 class BackupTest(unittest.TestCase):
     def setUp(self):
+        # A BB worker running the tests may select a box outside FakeDocker.
+        environment = patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("BB_BOX_ID", None)
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()

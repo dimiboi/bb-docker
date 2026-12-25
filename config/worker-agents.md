@@ -22,3 +22,13 @@ The worker provisions the OpenSpec CLI and ten global OpenSpec skills for
 Claude Code, Codex, and Pi at startup. Use the existing skills and repository
 instructions for OpenSpec work. Choose the skill that matches the requested
 stage, such as explore, propose, apply, verify, or archive.
+
+## bb-docker pull requests
+
+When working on bb-docker, run focused offline checks and strict OpenSpec
+validation for affected specs or changes. When authorized to publish, verify
+the remote commit and open or update one PR against `main`. Let GitHub
+Actions run image builds and both VM suites. Fix CI failures on the branch
+and report the PR link, latest commit and check results. A human must
+approve and manually merge every PR. Never approve, merge, enable auto-merge,
+push directly to `main` or deploy to production.

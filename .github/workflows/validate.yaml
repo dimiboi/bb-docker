@@ -15,7 +15,21 @@ jobs:
         with:
           just-version: '1.46.0'
       - run: just test
+      - name: Check backup fixtures inside a BB worker environment
+        env:
+          BB_BOX_ID: unrelated-worker
+        run: python3 -m unittest discover -s tests -p test_backup.py
       - run: just lint
+      - name: Validate OpenSpec specs and active changes with the worker CLI
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src -e OPENSPEC_TELEMETRY=0 \
+            node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f \
+            sh -ec '
+              mkdir /tools
+              cp worker/package.json worker/package-lock.json /tools/
+              npm ci --prefix /tools --ignore-scripts --no-fund --no-audit
+              /tools/node_modules/.bin/openspec validate --all --strict --no-interactive
+            '
       - name: Scan the checked-out tree for credentials
         run: |
           docker run --rm --network none -v "$PWD:/src:ro" \

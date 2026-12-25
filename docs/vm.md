@@ -4,7 +4,13 @@ Use a Debian 12 VM to try a release before deploying it to your Docker host. Lim
 
 ## GitHub Actions
 
-[Deployment E2E](../.github/workflows/e2e.yaml) runs `just e2e` on every pull request and push to `main`. The [suite selector](../vm/suites.py) adds `just e2e-full` for worker, controller, engine, security, configuration, deployment, VM and workflow inputs. A documentation-only diff skips the full job. Manual dispatch and missing comparison bases run both suites. The separate **Validate** workflow still runs the fast checks and image builds.
+[Deployment E2E](../.github/workflows/e2e.yaml) runs both `just e2e` and `just e2e-full` on every pull request, including documentation and spec changes. Each suite gets its own disposable Debian guest. Manual dispatch also runs both. Only pushes to `main` use the [suite selector](../vm/suites.py) to skip the full suite when deployment inputs are unchanged. A missing comparison base runs both.
+
+[Validate](../.github/workflows/validate.yaml) runs offline tests, repeats the backup tests with an unrelated worker ID, checks shell scripts, validates OpenSpec specs and active changes with the locked worker CLI, scans for credentials and builds images.
+
+Before submitting a PR, run focused offline tests, `git diff --check` and relevant strict OpenSpec validation. GitHub Actions handles image builds and VM tests. You can open a PR without a local VM or access to the deployment host.
+
+Check **Validate** and both **Debian 12 / amd64** jobs on the latest PR revision. Fix any failures on the branch and wait for fresh results. A cancelled, skipped or missing run leaves that revision unverified. Agents hand the PR link, commit and results to a human for approval and manual merge. Production deployment is a separate step.
 
 The job uses [Lima on an Ubuntu 24.04 runner](https://lima-vm.io/docs/examples/gha/) with QEMU and KVM. The VM gets two CPUs and 6 GiB of RAM. The test sets the controller memory limit to 1536 MiB and reduces BB Box’s memory reserve to 1024 MiB inside this guest so the 3 GiB worker fits. Production settings stay unchanged. The fast job has a 30-minute timeout and the full job has 75 minutes. A newer run for the same event and ref cancels the previous one.
 
