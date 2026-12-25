@@ -172,6 +172,14 @@ class VMTests(unittest.TestCase):
         revision = "a" * 40
         self.vm.worker_check(revision)
         worker.assert_called_once_with()
-        git.assert_called_once_with("show", revision + ":worker/check.sh")
-        ssh.assert_called_once_with("docker exec -i -u box " + "b" * 64 + " bash -s",
-                                    b"echo committed worker checks")
+        self.assertEqual(git.call_args_list, [call("show", revision + ":worker/check.sh"),
+                                              call("show", revision + ":vm/codex.py")])
+        self.assertEqual(ssh.call_args_list[0], call("docker exec -i -u box " + "b" * 64 + " bash -s",
+                                                    b"echo committed worker checks"))
+        command, script = ssh.call_args.args
+        self.assertIn("--network none --user box", command)
+        self.assertIn("apparmor=bb-box-nested-v1", command)
+        self.assertIn("seccomp=$profile", command)
+        self.assertNotIn("--mount", command)
+        self.assertNotIn("--volume", command)
+        self.assertEqual(script, b"echo committed worker checks")

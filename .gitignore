@@ -49,6 +49,7 @@
 !/vm/suites.py
 !/vm/worker.sh
 !/vm/check.sh
+!/vm/codex.py
 !/docs/vm.md
 !/docs/agents.md
 !/docs/box.example.json

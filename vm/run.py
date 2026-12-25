@@ -111,8 +111,20 @@ class VM:
         raise SystemExit("Expected one connected dev-box machine")
 
     def worker_check(self, revision):
-        self.ssh(f"docker exec -i -u box {self.worker()} bash -s",
+        worker = self.worker()
+        self.ssh(f"docker exec -i -u box {worker} bash -s",
                  git("show", revision + ":worker/check.sh"))
+        # Codex needs to create its own user/mount namespaces. Run with
+        # the worker's actual profiles, no shared home and no outer bwrap.
+        self.ssh("""set -eu
+profile=$(mktemp)
+trap 'rm -f "$profile"' EXIT
+docker exec bb cat /etc/bb-box/browser-seccomp.json > "$profile"
+image=$(docker inspect --format '{{.Image}}' """ + worker + """)
+docker run -i --rm --pull never --network none --user box --workdir /home/box \
+  --security-opt apparmor=bb-box-nested-v1 --security-opt "seccomp=$profile" \
+  --entrypoint /usr/bin/python3 "$image" -I -u -
+""", git("show", revision + ":vm/codex.py"))
 
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
