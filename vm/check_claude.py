@@ -76,7 +76,7 @@ def main(worker, machine):
     def box(*args):
         return command("docker", "exec", "-u", "box", worker, *args)
 
-    box("mkdir", "-p", PROJECT)
+    box("mkdir", PROJECT)
     for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py"):
         command("docker", "cp", str(FIXTURES / name), f"{worker}:{PROJECT}/{name}")
     box("test", "-x", PROJECT + "/claude-launch.sh")
@@ -85,9 +85,10 @@ def main(worker, machine):
     assert not settings.get("allowManagedHooksOnly") and not settings.get("disableAllHooks")
     project = bb("project", "create", "--root", PROJECT, "--machine", machine,
                  "--name", "Claude relay check")["id"]
-    original = box("docker", "context", "show").decode().strip()
+    original = box("/usr/bin/docker", "context", "show").decode().strip()
     try:
-        box("docker", "context", "use", "dev-engine")
+        box("/usr/bin/docker", "context", "use", "dev-engine")
+        assert b"rootless" in box("docker", "info", "--format", "{{json .SecurityOptions}}")
         command("docker", "exec", "-d", "-u", "box", worker, "python3", "-I",
                 PROJECT + "/claude_responder.py")
         box("curl", "--retry", "5", "--retry-connrefused", "-fsS", "http://127.0.0.1:39761/")
@@ -101,10 +102,14 @@ def main(worker, machine):
         assert resumed == session, "Claude replaced the session on resume"
         checks = box("curl", "-fsS", "http://127.0.0.1:39761/checks")
         assert checks == b"1", "Expected one successful native Goal evaluation"
-        print("Claude verified native Goal completion, BB relay, sandbox, Docker, isolation and resume", flush=True)
+        print("Claude verified native Goal completion, BB relay, sandbox, isolation and resume", flush=True)
     finally:
-        box("docker", "context", "use", original)
+        box("/usr/bin/docker", "context", "use", original)
         bb("project", "delete", project, "--yes")
+        failure = box("find", PROJECT, "-name", "engine-check-failed", "-print", "-quit")
+        if failure:
+            signals = box("cat", PROJECT + "/engine-check-failed").decode()
+            raise SystemExit("Claude engine check failed: " + signals)
 
 
 if __name__ == "__main__":
