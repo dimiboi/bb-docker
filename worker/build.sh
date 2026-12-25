@@ -28,6 +28,7 @@ tar -xzf "$scratch/bb-box.tar.gz" -C "$context" --strip-components=2 \
     "$setup/docker/Dockerfile" "$setup/docker/customize.sh" "$setup/docker/start" "$setup/docker/fork-hold" \
     "$setup/proxmox-lxc/host/common.sh" "$setup/proxmox-lxc/template"
 cp worker/{package.json,package-lock.json,openspec-skills.sh,chrome.sh,fnm-node.sh,apt-https.sh,start} "$context/worker/"
+cp security/codex-policy/guard.py "$context/worker/"
 cp security/codex-policy/requirements.toml "$context/worker/codex-requirements.toml"
 cp security/claude-policy/{managed-settings,candidate}.json "$context/worker/"
 cp security/bb-cli/claude-bb engine/docker "$context/worker/"

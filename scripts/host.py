@@ -579,20 +579,77 @@ def worker_image(releases, key, machine):
 
 
 CODEX_POLICY = "security/codex-policy/requirements.toml"
+if "CODEX_GUARD" not in globals():  # Local tests. SSH embeds the committed source.
+    CODEX_GUARD = (Path(__file__).resolve().parents[1] / "security/codex-policy/guard.py").read_text()
 
 
-def uncovered_credentials(found, policy_text):
-    # Codex's Linux sandbox expands deny globs by walking the tree, which
-    # fails when another sandbox removes a placeholder mid-walk. The policy
-    # lists exact paths, so report any machine credential it does not name.
-    deny = set(re.findall(r'"([^"]+)"', policy_text))
-    return sorted(path for path in found if path not in deny)
+def codex_target(src, *, retained=False):
+    guard = {"__name__": "codex_guard"}
+    exec(CODEX_GUARD, guard)
+    raw = (src / CODEX_POLICY).read_bytes()
+    legacy = retained and not (src / "security/codex-policy/guard.py").exists()
+    names = guard["endpoints"](raw, retained=legacy)
+    url = json.loads((src / "config/controller.json").read_bytes())["generalSettings"]["machineServerUrl"]
+    # BB Box uses JavaScript URL.host, which strips default ports and
+    # normalizes numeric addresses. Accept canonical hostnames and IPv4.
+    match = re.fullmatch(r"(https?)://([a-z0-9][a-z0-9.-]*):([1-9][0-9]{0,4})", url)
+    require(match and int(match[3]) <= 65535 and match[3] != {"http": "80", "https": "443"}[match[1]],
+            "Expected a canonical BB machine URL with an explicit non-default port")
+    hostname = match[2]
+    if re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", hostname.rstrip(".").split(".")[-1]):
+        require(str(ipaddress.IPv4Address(hostname)) == hostname, "Expected canonical BB IPv4 address")
+    endpoint = f"{hostname}-{match[3]}"
+    require(endpoint in names, "Missing exact Codex deny_read entry for machineServerUrl")
+    if legacy:
+        print("Retained worker predates the enrollment guard. Restoring a deny glob restores the sandbox race.")
+    return dict(names=names, endpoint=endpoint, policy=hashlib.sha256(raw).hexdigest(), legacy=legacy)
 
 
-def machine_credentials(worker):
-    output = docker("exec", "-u", "box", worker, "find", "/home/box/.bb-machines",
-                    "-mindepth", "2", "-maxdepth", "2", "-name", "auth.json")
-    return output.splitlines()
+def codex_inventory(worker, box):
+    item = inspect(worker)
+    require(not any(value.startswith("BB_DATA_DIR=") for value in item.get("Config", {}).get("Env", [])),
+            "Managed BB enrollment requires the default machine directory")
+    if item["State"]["Running"]:
+        args = ("exec", "-u", "box", worker, "/usr/bin/python3")
+    else:
+        # Migration retries have a verified copy on the named volume, even
+        # while the original container still has its writable-layer home.
+        volume = f"bbbox-{box}-home"
+        docker("volume", "inspect", volume, "--format", "{{.Name}}")
+        args = ("run", "--rm", "--pull", "never", "--network", "none", "--read-only",
+                "--cap-drop", "ALL", "--user", "box", "--mount",
+                f"type=volume,source={volume},target=/home/box,volume-nocopy,readonly",
+                "--entrypoint", "/usr/bin/python3", item["Image"])
+    try:
+        return json.loads(docker(*args, "-I", "-c", CODEX_GUARD, "inspect"))
+    except (RuntimeError, ValueError):
+        raise SystemExit("Cannot verify Codex policy or BB machine homes. Check aliases and set-aside identities.") from None
+
+
+def check_codex(target, worker, box, *, final=False, prior=None):
+    if not worker:
+        require(not final, "Missing managed worker")
+        return
+    live = codex_inventory(worker, box)
+    homes = live["homes"]
+    # The upstream image also seeds an unenrolled loopback package cache.
+    # Older retained releases only have an exact rule for the active endpoint.
+    extra = homes.keys() - target["names"]
+    if target["legacy"] and homes.get("127.0.0.1-38886") is False:
+        extra.discard("127.0.0.1-38886")
+    require(not extra, "Missing exact Codex denial for an existing BB machine home")
+    if live["policy"] != target["policy"]:
+        print("Installed Codex policy differs from target release", flush=True)
+        require(not final, "Codex policy drift on managed worker")
+        if prior:
+            require(live["policy"] == prior["policy"] and prior["policy"] != target["policy"],
+                    "Installed Codex policy differs from the deployed release")
+            require(target["endpoint"] in prior["names"],
+                    "Deploy exact Codex enrollment coverage before changing machineServerUrl")
+    if final or prior:
+        require(homes.get(target["endpoint"]), "Missing configured BB machine credential")
+    if final or prior and live["policy"] == target["policy"]:
+        require(target["legacy"] or live["locked"], "BB enrollment directory is writable or missing")
 
 
 def provider_version(worker, tool):
@@ -730,6 +787,9 @@ def deploy(root, action, sha, tmp):
         if not prior and worker and not migration:
             require(not (root / "migrations" / box / "receipt.json").exists(),
                     "Unfinished worker migration. Resume with migrate-worker to verify machine identity.")
+        codex = codex_target(src, retained=rollback)
+        deployed = codex_target(releases / current, retained=True) if prior and action not in ("status", "recover") else None
+        check_codex(codex, worker, box, final=status, prior=deployed)
         expected_policy = browser_profile(src)
         boxes = release_module(src, "box")
         controller = release_module(src, "controller")
@@ -812,9 +872,6 @@ def deploy(root, action, sha, tmp):
         verify(worker, engine)
         if managed:
             print("BB Box", boxes.PIN[:12], "worker", state["image"])
-            missing = uncovered_credentials(machine_credentials(worker),
-                                            (src / CODEX_POLICY).read_text())
-            require(not missing, "Add to the Codex deny list: " + ", ".join(missing))
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
                                            for tool in ("codex", "claude", "pi")))
         print("Health checks passed")
@@ -863,6 +920,8 @@ def deploy(root, action, sha, tmp):
                for s, item in inventory(engine, restore=restoring or starting).items()}
         require(before_build == now, "Deployment changed during build")
 
+    if managed and needs_mutation:
+        check_codex(codex, worker, box, prior=deployed)
     if action == "deploy" and needs_mutation:
         if not fresh and not offline:
             idle()
@@ -917,6 +976,7 @@ def deploy(root, action, sha, tmp):
         verify(None, False)
         idle()
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
+        check_codex(codex, worker, box, prior=deployed)
         controller.converge(src, apply=True)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
@@ -947,6 +1007,7 @@ def deploy(root, action, sha, tmp):
             boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
                            apply=True, reserve=reserve, expected_seccomp=expected_policy)
         controller.converge(src, status=True)
+        check_codex(codex, worker, box, final=True)
     verify(worker, engine)
     require(recovery_matches(src), "Recovery script differs after apply")
     after = inventory(engine)
@@ -2558,6 +2619,8 @@ def _restore_release_containers(root, manifest, worker_record):
             machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
             if not machine:
                 machine = boxes.machine_identity(worker_id_value, manifest["worker"]["box"])
+            codex = codex_target(target, retained=True)
+            check_codex(codex, worker_id_value, manifest["worker"]["box"])
             new_worker, new_box, new_machine = boxes.converge(
                 target, tag, image, worker_id_value, manifest["worker"]["box"], machine,
                 apply=True, reserve=reserve, status=False, recovering=True,
@@ -2565,6 +2628,7 @@ def _restore_release_containers(root, manifest, worker_record):
             require(new_box == manifest["worker"]["box"]
                     and new_machine == manifest["worker"]["machine"],
                     "Restored worker identity differs from the backup")
+            check_codex(codex, new_worker, new_box, final=True)
             worker.update(container=new_worker, box=new_box, machine=new_machine, present=True)
 
         if engine_enabled and manifest["engine"].get("present"):

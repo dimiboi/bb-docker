@@ -71,6 +71,7 @@
 !/security/claude-policy/candidate.json
 !/security/claude-policy/managed-settings.json
 !/security/codex-policy/requirements.toml
+!/security/codex-policy/guard.py
 !/security/loader/Dockerfile
 !/security/loader/entrypoint.sh
 !/security/loader/policy

@@ -533,7 +533,8 @@ class BackupTest(unittest.TestCase):
             (directory / "Dockerfile").write_text("FROM fixture\n")
             for name in ("docker-compose.yaml", "engine/docker-compose.yaml",
                          "scripts/box.py", "config/box.json", "security/seccomp.json",
-                         "security/browser-clone.json"):
+                         "config/controller.json", "security/codex-policy/requirements.toml",
+                         "security/codex-policy/guard.py", "security/browser-clone.json"):
                 target = directory / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(REPO / name, target)
@@ -562,6 +563,9 @@ class BackupTest(unittest.TestCase):
         patches = [
             patch.object(host.subprocess, "run", side_effect=run),
             patch.object(host, "_gnu_tar", return_value=False),
+            patch.object(host, "codex_inventory", return_value={
+                "homes": {"bb.local-38886": True}, "locked": True,
+                "policy": host.codex_target(REPO)["policy"]}),
             patch.object(host, "SOCKET", str(self.root / "docker.sock")),
             patch.object(host.time, "sleep"),
             patch("sys.stdout", self.output),

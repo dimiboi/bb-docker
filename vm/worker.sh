@@ -27,7 +27,7 @@ FROM bb-controller-local:0.52.0
 USER root
 WORKDIR /
 RUN groupmod -n box node && usermod -l box -m -d /home/box node \
-    && apt-get update && apt-get install -y --no-install-recommends bubblewrap socat sudo dbus-bin \
+    && apt-get update && apt-get install -y --no-install-recommends bubblewrap socat sudo dbus-bin python3 \
     && ln -s /usr/local/bin/docker /usr/bin/docker
 ENV HOME=/home/box
 COPY --from=cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose

@@ -57,19 +57,11 @@ Replace the ID placeholders before running the commands. Outside a thread, pass 
 
 Use Auto or Accept Edits in BB. Full Access turns off the command sandbox. Set `sandbox_mode = "workspace-write"` in the top-level section of the worker's `~/.codex/config.toml`. BB also supplies a policy on each turn. The tested provider enabled network access in workspace mode.
 
-Review [requirements.toml](../security/codex-policy/requirements.toml). It denies reads of known Codex, Claude, Pi and BB machine authentication files. Check the actual enrollment paths on your machine. List exact paths only. Codex's Linux sandbox expands a deny glob by walking the tree beneath it, and under `~/.bb-machines` that walk aborts the turn when another agent's sandbox removes a placeholder mid-walk. Tests require the machine folder for the managed `machineServerUrl`, and `just status` fails if the worker holds a machine `auth.json` that the list does not name. In Auto tests, five protected files stayed unreadable while Codex sign-in, workspace writes, `bb status` and child-thread creation worked. Leaving the [GitHub CLI token readable](security.md#credential-exposure) restored authenticated `gh` and Git access. Add `/home/box/.config/gh/hosts.yml` to the deny list if file secrecy matters more than direct GitHub CLI access.
+The managed [Codex policy](../security/codex-policy/requirements.toml) denies reads of the Codex, Claude, Pi and BB machine credentials. Use exact paths. On Linux, Codex 0.180.0 expanded the former BB wildcard through unrelated live worktrees. A disappearing `.agents` entry aborted sandbox construction during instruction discovery. A concurrent Codex command finished in that directory within a millisecond of the error. The logs do not identify which process removed the entry. A retry used a new session with the wildcard still installed. See [Codex issue 55621](https://github.com/openai/codex/issues/55621).
+
+The reference image reserves the active `bb.local-38886` endpoint and the loopback directory seeded by BB Box. Follow the [enrollment checks](operations.md#worker-enrollment) before changing either. In Auto tests, Codex sign-in, workspace writes, `bb status` and child-thread creation worked with credential denials. Leaving the [GitHub CLI token readable](security.md#credential-exposure) restored authenticated `gh` and Git access. Add `/home/box/.config/gh/hosts.yml` to the deny list if file secrecy matters more than direct GitHub CLI access.
 
 The experimental Codex credential broker stayed disabled. It masked synthetic environment tokens in controlled tests, but automatic file masking failed and BB's per-turn workspace policy overrode the profile that added the authorization header. A forced shell snapshot failure and a live BB test each exposed a synthetic token.
-
-SSH deployment bakes the policy into the worker. **Legacy workers only** can install the file as root. The command refuses to overwrite an existing policy. Merge existing requirements manually.
-
-```sh
-docker exec -i -u root "$worker" sh -ec '
-  mkdir -p /etc/codex
-  test ! -e /etc/codex/requirements.toml
-  install -m 0644 /dev/stdin /etc/codex/requirements.toml
-' < security/codex-policy/requirements.toml
-```
 
 ## Claude Code
 

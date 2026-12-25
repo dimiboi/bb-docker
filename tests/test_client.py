@@ -31,7 +31,9 @@ class ClientTests(unittest.TestCase):
             archive = "ARCHIVE = True\n"
             (root / "scripts/archive.py").write_text(archive)
             host_program = "print('host script')\n"
-            program = archive + "\n" + host_program
+            (root / "security/codex-policy").mkdir(parents=True)
+            (root / "security/codex-policy/guard.py").write_text("guard")
+            program = "CODEX_GUARD = 'guard'\n" + archive + "\n" + host_program
             (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")
             ssh = root / "ssh"
@@ -152,14 +154,114 @@ class ClientTests(unittest.TestCase):
                        ["generalSettings"]["machineServerUrl"])
         self.assertIn(f"/home/box/.bb-machines/{url.hostname}-{url.port}/auth.json", deny)
 
-    def test_status_reports_uncovered_machine_credentials(self):
+
+class CodexPolicyTests(unittest.TestCase):
+    def setUp(self):
         from scripts import host
-        policy = (ROOT / host.CODEX_POLICY).read_text()
-        covered = "/home/box/.bb-machines/bb.local-38886/auth.json"
-        other = "/home/box/.bb-machines/nas.example-443/auth.json"
-        self.assertEqual(host.uncovered_credentials([covered], policy), [])
-        self.assertEqual(host.uncovered_credentials([covered, other], policy), [other])
-        with patch.object(host, "docker", return_value=covered + "\n") as docker:
-            self.assertEqual(host.machine_credentials("w"), [covered])
-        args = docker.call_args.args
-        self.assertEqual(args[args.index("-maxdepth") + 1], "2")
+        self.host = host
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.policy = self.root / host.CODEX_POLICY
+        self.policy.parent.mkdir(parents=True)
+        self.original = (ROOT / host.CODEX_POLICY).read_text()
+        self.policy.write_text(self.original)
+        self.controller = self.root / "config/controller.json"
+        self.controller.parent.mkdir()
+        shutil.copy(ROOT / "config/controller.json", self.controller)
+        self.target = host.codex_target(self.root)
+        self.live = dict(homes={self.target["endpoint"]: True}, policy=self.target["policy"], locked=True)
+
+    def test_malformed_missing_nonliteral_or_comment_only_coverage(self):
+        for text in ["[invalid", "deny_read = []", self.original.replace("deny_read", "ignored"),
+                     self.original.replace('"/etc', '# "/etc'), self.original.replace('"/home/box/.bb-machines/bb.', '# "/home/box/.bb-machines/bb.'),
+                     self.original.replace("127.0.0.1-38886", "*"),
+                     self.original.replace("127.0.0.1-38886", "a[b]"),
+                     self.original.replace("127.0.0.1-38886", "x/y"),
+                     self.original.replace('"/etc/bb-sandbox-canary"', '123')]:
+            with self.subTest(text=text), self.assertRaises(SystemExit):
+                self.policy.write_text(text)
+                self.host.codex_target(self.root)
+
+    def test_url_change_needs_prior_image_coverage(self):
+        self.controller.write_text(self.controller.read_text().replace("bb.local", "new.example"))
+        with self.assertRaisesRegex(SystemExit, "machineServerUrl"):
+            self.host.codex_target(self.root)
+        self.policy.write_text(self.original.replace(
+            '  "/etc', '  "/home/box/.bb-machines/new.example-38886/auth.json",\n  "/etc'))
+        new = self.host.codex_target(self.root)
+        with patch.object(self.host, "codex_inventory", return_value=self.live):
+            with self.assertRaisesRegex(SystemExit, "before changing"):
+                self.host.check_codex(new, "worker", "box", prior=self.target)
+            self.live["policy"] = new["policy"]
+            with self.assertRaisesRegex(SystemExit, "Missing configured"):
+                self.host.check_codex(new, "worker", "box", prior=new)
+            self.live["homes"][new["endpoint"]] = True
+            self.host.check_codex(new, "worker", "box", prior=new)
+
+    def test_upgrade_from_retained_glob_and_installed_drift(self):
+        self.policy.write_text(self.original.replace("127.0.0.1-38886", "*"))
+        old = self.host.codex_target(self.root, retained=True)
+        with self.assertRaises(SystemExit):
+            self.host.codex_target(self.root)
+        with patch.object(self.host, "codex_inventory", return_value=self.live):
+            self.live["policy"] = old["policy"]
+            self.host.check_codex(self.target, "worker", "box", prior=old)
+            with self.assertRaisesRegex(SystemExit, "drift"):
+                self.host.check_codex(self.target, "worker", "box", final=True)
+            self.live["policy"] = "unrecognized"
+            with self.assertRaisesRegex(SystemExit, "deployed release"):
+                self.host.check_codex(self.target, "worker", "box", prior=old)
+
+    def test_extra_home_missing_identity_or_unlocked_root(self):
+        with patch.object(self.host, "codex_inventory", return_value=self.live):
+            self.host.check_codex(self.target, "worker", "box", final=True)
+            self.live["homes"]["other-1234"] = False
+            with self.assertRaisesRegex(SystemExit, "existing BB machine"):
+                self.host.check_codex(self.target, "worker", "box")
+            del self.live["homes"]["other-1234"]
+            self.live["locked"] = False
+            with self.assertRaisesRegex(SystemExit, "writable"):
+                self.host.check_codex(self.target, "worker", "box", final=True)
+            self.live["homes"].clear()
+            with self.assertRaisesRegex(SystemExit, "Missing configured"):
+                self.host.check_codex(self.target, "worker", "box", final=True)
+
+    def test_home_metadata_only(self):
+        guard = {"__name__": "guard"}
+        exec(self.host.CODEX_GUARD, guard)
+        inventory = guard["inventory"]
+        root = self.root / "machines"
+        folder = root / "example-123"
+        folder.mkdir(parents=True)
+        credential = folder / "auth.json"
+        credential.touch(mode=0)
+        with patch.object(Path, "open", side_effect=AssertionError):
+            self.assertEqual(inventory(root)[0], {"example-123": True})
+        credential.unlink()
+        credential.symlink_to("missing")
+        with self.assertRaises(SystemExit):
+            inventory(root)
+        credential.unlink()
+        (folder / "auth.json.partial.tmp").touch()
+        with self.assertRaises(SystemExit):
+            inventory(root)
+        (folder / "auth.json.partial.tmp").unlink()
+        for path in (root / "alias", self.root / "linked-root"):
+            path.symlink_to(folder)
+            with self.assertRaises(SystemExit):
+                inventory(root if path.parent == root else path)
+            path.unlink()
+        (root / ".set-aside").mkdir()
+        with self.assertRaises(SystemExit):
+            inventory(root)
+
+    def test_stopped_worker_uses_read_only_volume(self):
+        item = {"State": {"Running": False}, "Image": "sha256:" + "a" * 64}
+        with patch.object(self.host, "inspect", return_value=item), patch.object(
+                self.host, "docker", return_value=json.dumps(self.live)) as docker:
+            self.assertEqual(self.host.codex_inventory("worker", "example"), self.live)
+            args = docker.call_args.args
+            self.assertIn("type=volume,source=bbbox-example-home,target=/home/box,volume-nocopy,readonly", args)
+            self.assertIn("--read-only", args)
+            self.assertNotIn("exec", args)

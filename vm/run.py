@@ -281,8 +281,13 @@ def migrate_legacy_worker(vm, revision):
     with fixture_checkout(revision) as fixture:
         fixture("worker/build.sh", """#!/bin/bash
 set -euo pipefail
-docker build --tag "$1" - <<'DOCKERFILE'
+docker build --tag "$1" -f - security/codex-policy <<'DOCKERFILE'
 FROM bb-test/worker:1
+COPY guard.py requirements.toml /etc/codex/
+RUN mv /usr/local/sbin/bb-box-start /usr/local/sbin/bb-box-start.upstream \
+ && printf '%s\\n' '#!/bin/sh' 'set -e' 'python3 -I /etc/codex/guard.py prepare' \
+    'exec /usr/local/sbin/bb-box-start.upstream "$@"' > /usr/local/sbin/bb-box-start \
+ && chmod 755 /usr/local/sbin/bb-box-start
 LABEL bb-docker.vm-fixture="migration"
 DOCKERFILE
 """.strip(), replace=True)
@@ -420,6 +425,22 @@ def full_lifecycle(vm, revision):
     require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
+    # The normal enrollment user can update the existing machine but
+    # cannot create a directory for another controller.
+    attempt = vm.ssh(f"docker exec -u box {base.container} mkdir /home/box/.bb-machines/unknown-1234",
+                     capture=True, check=False)
+    require(attempt.returncode != 0 and b"Permission denied" in attempt.stderr,
+            "Worker allowed an undeclared machine directory")
+    with fixture_checkout(revision) as fixture:
+        config = Path("config/controller.json")
+        candidate = fixture(str(config), config.read_text().replace("bb.local", "new.example"), replace=True)
+        for action in ("plan", "deploy"):
+            result = vm.deploy(candidate, action, capture=True, check=False)
+            require(result.returncode == 1 and b"Missing exact Codex deny_read" in result.stderr,
+                    "Expected rejection before changing the enrollment endpoint")
+        current_release(vm, revision)
+        require(managed_worker(vm) == base and vm.machine_url() == MACHINE_URL,
+                "Uncovered endpoint changed the worker or controller")
     vm.script("check", "seed")
     backup_restore(vm, revision)
 

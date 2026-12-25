@@ -283,6 +283,7 @@ class DeploymentTests(unittest.TestCase):
         )
         scripts = self.work / "scripts"
         scripts.mkdir()
+        shutil.copytree(REPO / "security/codex-policy", self.work / "security/codex-policy")
         for name in ("deploy.py", "archive.py", "host.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         for name in ("git", "ssh", "docker"):
@@ -660,7 +661,7 @@ class DeploymentTests(unittest.TestCase):
 
 
 class ManagedBuildOrderTests(unittest.TestCase):
-    def deploy(self, *, fail_build):
+    def deploy(self, *, fail_build, invalid=False):
         from scripts import host
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -690,6 +691,13 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 raise RuntimeError("worker build failed")
             return ""
 
+        def unpack(dest):
+            shutil.copytree(REPO / "security/codex-policy", dest / "security/codex-policy")
+            (dest / "config").mkdir()
+            shutil.copyfile(REPO / "config/controller.json", dest / "config/controller.json")
+            if invalid:
+                (dest / host.CODEX_POLICY).write_text("deny_read = []")
+
         def backup(*args, **kwargs):
             events.append(("backup",))
             raise RuntimeError("backup reached")
@@ -698,19 +706,27 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 host, environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
                 worker_id=lambda **kw: (None, ""), bridge=lambda: None,
                 check_state=lambda *a: None, check_auth=lambda: None, idle=lambda: None,
-                recovery_matches=lambda _: True, unpack=lambda dest: None, command=command,
+                recovery_matches=lambda _: True, unpack=unpack, command=command,
                 browser_profile=lambda _: {}, release_module=lambda *a: types.SimpleNamespace(),
                 worker_options=lambda *a, **kw: (True, None), worker_inputs=lambda _: "e" * 64,
                 inputs=lambda *a, **kw: {"bb-security": "input", "bb": "input"},
                 _create_backup=backup, verify=lambda *a: None):
             with tempfile.TemporaryDirectory() as tmp, patch("sys.stdout", new=io.StringIO()):
-                if fail_build:
+                if invalid:
+                    with self.assertRaisesRegex(SystemExit, "deny_read"):
+                        host.deploy(root, "deploy", revision, Path(tmp))
+                elif fail_build:
                     with self.assertRaisesRegex(RuntimeError, "worker build failed"):
                         host.deploy(root, "deploy", revision, Path(tmp))
                 else:
                     with self.assertRaisesRegex(RuntimeError, "backup reached"):
                         host.deploy(root, "deploy", revision, Path(tmp))
         return events, root
+
+    def test_invalid_policy_blocks_before_build_or_backup(self):
+        events, root = self.deploy(fail_build=False, invalid=True)
+        self.assertEqual(events, [("docker", ("compose", "version"))])
+        self.assertFalse((root / "releases").exists())
 
     def test_worker_and_compose_builds_precede_backup(self):
         events, root = self.deploy(fail_build=False)

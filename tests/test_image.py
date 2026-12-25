@@ -125,7 +125,7 @@ class WorkerImageTests(unittest.TestCase):
             "proxmox-lxc/template/guest/apt.sh",
             "proxmox-lxc/template/guest/baseline.sh",
             "worker/candidate.json", "worker/chrome.sh", "worker/claude-bb",
-            "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
+            "worker/guard.py", "worker/codex-requirements.toml", "worker/docker", "worker/managed-settings.json",
             "worker/apt-https.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
             "worker/package-lock.json", "worker/package.json", "worker/start",
         })

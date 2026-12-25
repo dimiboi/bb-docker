@@ -138,58 +138,190 @@ cd "$work"
 python3 -I - <<'PYTHON'
 # Drive the providers without accounts. A loopback responder supplies one
 # deterministic Bash tool call to Claude Code. Never log request bodies.
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import count
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
+import tempfile
 import threading
+import tomllib
 
 canary = Path("/etc/bb-sandbox-canary")
-assert canary.read_text().strip() == "synthetic"
 command = 'test "$(cat control)" = visible && ! cat /etc/bb-sandbox-canary >/dev/null 2>&1 && echo policy-enforced'
 env = dict(PATH=os.environ["PATH"], HOME=os.getcwd())
 
-def run(*args):
-    result = subprocess.run(args, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+def run(*args, environment=env, cwd=None):
+    result = subprocess.run(args, env=environment, cwd=cwd,
+                            stdin=subprocess.DEVNULL, capture_output=True,
                             timeout=60, text=True)
     if result.returncode or "policy-enforced" not in result.stdout.splitlines():
         raise SystemExit(f"{args[0]} failed the sandbox control or protected read test")
 
-run("codex", "sandbox", "--", "sh", "-c", command)
+def rpc_timeout(*_):
+    raise TimeoutError("Timed out waiting for a Codex app-server response")
 
-# Other agents' sandboxes create and remove placeholders in worktrees under
-# ~/.bb-machines. A deny glob there made Codex walk that tree and abort when
-# an entry vanished mid-walk. Churn the tree and require every sandbox to
-# build and still hide the machine credential.
-import shutil
-import tempfile
-machines = Path("/home/box/.bb-machines")
-credential = next(machines.glob("*/auth.json"), None)
-churn_root = Path(tempfile.mkdtemp(prefix=".bb-check-churn.", dir=machines))
-stop = threading.Event()
+@contextmanager
+def codex_server(launch, environment, cwd):
+    server = subprocess.Popen(
+        [*launch, "app-server", "--disable", "plugins", "--disable", "apps"],
+        env=environment, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    ids = count(1)
 
-def churn():
-    while not stop.is_set():
-        for i in range(50):
-            (churn_root / f"w{i}" / ".agents").mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(churn_root / "w0", ignore_errors=True)
-        for i in range(1, 50):
-            shutil.rmtree(churn_root / f"w{i}", ignore_errors=True)
+    def request(method, **params):
+        request_id = next(ids)
+        try:
+            signal.alarm(30)
+            print(json.dumps(dict(id=request_id, method=method, params=params)),
+                  file=server.stdin, flush=True)
+            for line in server.stdout:
+                reply = json.loads(line)
+                if reply.get("id") == request_id and "method" not in reply:
+                    if "error" in reply:
+                        raise RuntimeError(f"Codex {method} failed: {reply['error']['message']}")
+                    return reply["result"]
+            raise RuntimeError(f"Codex app-server closed stdout during {method}")
+        finally:
+            signal.alarm(0)
 
-worker = threading.Thread(target=churn, daemon=True)
-worker.start()
-hidden = command if credential is None else (
-    f"! cat {credential} >/dev/null 2>&1 && " + command)
-try:
-    for _ in range(20):
-        run("codex", "sandbox", "--", "sh", "-c", hidden)
-finally:
-    stop.set()
-    worker.join()
-    shutil.rmtree(churn_root, ignore_errors=True)
-print("Codex built 20 sandboxes during ~/.bb-machines churn",
-      "and hid the machine credential" if credential else "(no machine credential yet)")
+    try:
+        request("initialize", clientInfo=dict(name="bb_worker_check", version="1"),
+                capabilities=dict(experimentalApi=True))
+        print('{"method":"initialized"}', file=server.stdin, flush=True)
+        yield request
+    finally:
+        server.stdin.close()
+        try:
+            status = server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=5)
+            raise RuntimeError("Codex app-server did not shut down")
+        finally:
+            server.stdout.close()
+    assert status == 0, f"Codex app-server exited with status {status}"
+
+def check_codex():
+    worker_home = Path(os.environ["HOME"])
+    machine = worker_home / ".bb-machines" / "bb.local-38886"
+    codex = Path(shutil.which("codex")).resolve()
+    policy = tomllib.loads(Path("/etc/codex/requirements.toml").read_text())
+    denied = [Path(path) for path in policy["permissions"]["filesystem"]["deny_read"]]
+    assert canary in denied, "Codex policy is missing the canary"
+    assert all(path == canary or (path.is_relative_to(worker_home) and ".." not in path.parts)
+               for path in denied), "Unexpected Codex sandbox fixture path"
+    with tempfile.TemporaryDirectory(prefix=".bb-check-", dir=machine) as directory:
+        root = Path(directory)
+        home, codex_home, project = (root / name for name in ("home", "codex", "project"))
+        for path in (home, codex_home, project):
+            path.mkdir(mode=0o700)
+        (project / "control").write_text("visible\n")
+        sentinel = root / "sentinel"
+        sentinel.write_text("synthetic\n")
+        instructions = project / "AGENTS.md"
+        environment = dict(PATH=env["PATH"], HOME=str(home), CODEX_HOME=str(codex_home))
+        # Give Codex a private /tmp for its sockets and expose only the installed
+        # CLI and synthetic fixture under the worker's home.
+        launch = [
+            "bwrap", "--new-session", "--die-with-parent", "--unshare-user",
+            "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev",
+            "--perms", "01777", "--tmpfs", "/tmp",
+            "--tmpfs", str(worker_home),
+            "--ro-bind", str(codex.parent), str(codex.parent),
+            "--bind", directory, directory,
+        ]
+        fixture_mounts = [
+            arg for path in denied if path != canary
+            for arg in ("--ro-bind", str(sentinel), str(path))
+        ]
+        # Verify the inputs outside the inner sandbox so missing fixtures fail
+        # the test. The outer Bubblewrap has already masked the real home.
+        check_fixtures = """
+probe=$1
+shift
+for path do
+    test "$(cat "$path")" = synthetic
+done
+exec "$0" sandbox -- sh -ec "$probe" sh "$@"
+"""
+        check_denials = """
+test "$(cat control)" = visible
+for path do
+    if cat "$path" >/dev/null 2>&1; then
+        exit 1
+    fi
+done
+echo policy-enforced
+"""
+        ready, stop = threading.Event(), threading.Event()
+        cycles = 0
+
+        def churn():
+            nonlocal cycles
+            transient = root / "transient"
+            placeholder = transient / ".agents"
+            while not stop.is_set():
+                transient.mkdir()
+                placeholder.mkdir()
+                placeholder.rmdir()
+                transient.rmdir()
+                cycles += 1
+                ready.set()
+
+        worker = threading.Thread(target=churn, daemon=True)
+        worker.start()
+        try:
+            assert ready.wait(timeout=5), "Codex churn did not start"
+            for _ in range(3):
+                before = cycles
+                run(*launch, *fixture_mounts, "--", "sh", "-ec",
+                    check_fixtures, str(codex), check_denials, *map(str, denied),
+                    environment=environment, cwd=project)
+                assert cycles > before, "No directory churn during codex sandbox"
+            print("Codex read the control and denied all synthetic policy fixtures in three sandboxes")
+
+            settings = dict(cwd=str(project), approvalPolicy="never", sandbox="workspace-write")
+            app_server = [*launch, "--", str(codex)]
+            with codex_server(app_server, environment, project) as request:
+                before = cycles
+                started = request("thread/start", ephemeral=False, **settings)
+                assert cycles > before, "No directory churn during thread/start"
+                assert str(instructions) not in started.get("instructionSources", [])
+                thread_id = started["thread"]["id"]
+                # Materialize the rollout with synthetic history, without starting a turn.
+                request("thread/inject_items", threadId=thread_id, items=[
+                    dict(type="message", role="user", content=[
+                        dict(type="input_text", text="Offline worker check"),
+                    ]),
+                ])
+                thread = request("thread/read", threadId=thread_id)["thread"]
+
+            assert thread["path"], "Codex did not report a rollout path"
+            rollout = Path(thread["path"])
+            assert rollout.is_relative_to(codex_home) and ".." not in rollout.parts, \
+                "Codex reported a rollout outside the fixture"
+            assert rollout.is_file() and rollout.stat().st_size > 0, "Codex did not persist the rollout"
+            instructions.write_text("# Offline worker check\n")
+            with codex_server(app_server, environment, project) as request:
+                before = cycles
+                resumed = request("thread/resume", threadId=thread_id, **settings)
+                assert cycles > before, "No directory churn during thread/resume"
+                assert resumed["thread"]["id"] == thread_id, "Codex resumed the wrong thread"
+                assert resumed["thread"]["path"] == thread["path"], "Codex resumed the wrong rollout"
+                assert str(instructions) in resumed["instructionSources"], "Codex did not reload AGENTS.md"
+        finally:
+            stop.set()
+            worker.join(timeout=5)
+            assert not worker.is_alive(), "Codex churn worker did not stop"
+    print("Codex started and resumed a disk-backed thread during directory churn and reloaded AGENTS.md")
+
+signal.signal(signal.SIGALRM, rpc_timeout)
+check_codex()
 
 class ToolCall(BaseHTTPRequestHandler):
     def log_message(self, *args):

@@ -2,6 +2,8 @@
 # Register image-owned skills in the mounted home without replacing user files.
 set -euo pipefail
 
+/usr/bin/python3 -I /etc/codex/guard.py prepare
+
 runuser -u box -- bash -s <<'LINK_SKILLS'
 set -euo pipefail
 for root in "$HOME/.agents/skills" "$HOME/.claude/skills"; do

@@ -10,6 +10,7 @@ RUN --mount=type=bind,source=worker,target=/mnt/worker \
  && bash /mnt/worker/fnm-node.sh "$TARGETARCH" \
  && bash /mnt/worker/openspec-skills.sh \
  && install -D -m 0644 /mnt/worker/codex-requirements.toml /etc/codex/requirements.toml \
+ && install -m 0644 /mnt/worker/guard.py /etc/codex/guard.py \
  && echo synthetic >/etc/bb-sandbox-canary \
  && install -d /etc/claude-code \
  && jq -s '.[0] * .[1]' /mnt/worker/candidate.json /mnt/worker/managed-settings.json >/etc/claude-code/managed-settings.json \

@@ -53,7 +53,9 @@ def release(revision):
 
 def payload(action, root, revision, *extra):
     # Use the same commit for the remote program and the input tar stream.
-    program = (git("show", revision + ":scripts/archive.py").decode()
+    guard = git("show", revision + ":security/codex-policy/guard.py").decode()
+    program = (f"CODEX_GUARD = {guard!r}\n"
+               + git("show", revision + ":scripts/archive.py").decode()
                + "\n" + git("show", revision + ":scripts/host.py").decode())
     # Linux limits one exec argument to 128 KiB; keep the remote program compact.
     encoded = base64.b64encode(zlib.compress(program.encode(), 9)).decode()
