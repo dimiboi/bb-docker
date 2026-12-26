@@ -516,6 +516,8 @@ def full_lifecycle(vm, revision):
     vm.script("check", "persist")
     vm.script("check")
     vm.worker_check(revision)
+    vm.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_publishing.py",
+                       restored.container]))
 
 
 def e2e(revision, *, full=False):
