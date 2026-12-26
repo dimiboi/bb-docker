@@ -49,6 +49,7 @@ class Github(Silent):
                 self.server.redirect = probe == self.server.token
                 return self.send(302, headers=[("Location", "https://other.test/redirected")])
             if auth not in ("token " + self.server.token, "Bearer " + self.server.token):
+                self.server.invalid_auth = True
                 return self.send(401)
             if target.path == "/user":
                 self.server.user = True
@@ -106,19 +107,26 @@ class Model(Silent):
             if isinstance(result, list):
                 result = result[0].get("text", "")
             self.server.result = result.strip()
+            self.server.error = results[0].get("is_error", False)
             payload = encode_events(body["model"], text="fixture-finished")
         self.send(200, payload, [("Content-Type", "text/event-stream")])
 
 
 def tls(server, root):
     key, cert = root / "key.pem", root / "cert.pem"
+    ca, issuer = root / "ca.pem", root / "issuer.pem"
     run("openssl", "req", "-new", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",
-        "-subj", "/CN=VM", "-keyout", str(key), "-out", str(cert), "-addext",
-        "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:other.test")
+        "-subj", "/CN=VM", "-keyout", str(issuer), "-out", str(ca), "-addext",
+        "basicConstraints=critical,CA:TRUE")
+    request = run("openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
+                  "-subj", "/CN=github.com", "-keyout", str(key), "-addext",
+                  "subjectAltName=DNS:github.com,DNS:api.github.com,DNS:other.test")
+    run("openssl", "x509", "-req", "-days", "1", "-CA", str(ca), "-CAkey", str(issuer),
+        "-copy_extensions", "copy", "-out", str(cert), data=request + b"\n")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     server.socket = context.wrap_socket(server.socket, server_side=True)
-    return str(cert)
+    return str(ca)
 
 
 def check(mode, github, model):
@@ -128,8 +136,8 @@ def check(mode, github, model):
     github.repo = root / (REPO + ".git")
     github.token = secrets.token_hex(24)
     github.created, github.attempts, github.other = 0, [], []
-    github.user = github.redirect = github.leaked = False
-    model.calls, model.result = 0, ""
+    github.user = github.redirect = github.leaked = github.invalid_auth = False
+    model.calls, model.result, model.error = 0, "", True
     cert = tls(github, root)
     for server in (github, model):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -160,24 +168,31 @@ def check(mode, github, model):
                ANTHROPIC_API_KEY="synthetic", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
     # Use the image launcher. Claude sets the sandbox client trust bundle.
     env.pop("GIT_SSL_CAINFO")
+    env.pop("SSL_CERT_FILE")
     result = subprocess.run(["/usr/local/bin/claude-bb", "--bare", "--settings", "{}",
                              "--no-session-persistence", "--tools", "Bash", "--allowedTools", "Bash",
                              "--max-turns", "2", "-p", "Run the local publication probe"],
                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=100)
     assert github.token.encode() not in result.stdout + result.stderr and not github.leaked
-    if not re.fullmatch("rejected-[a-z0-9-]+|published", model.result):
-        print(mode, "Claude status", result.returncode, "calls", model.calls, "API", github.user,
-              "signals", [word for word in ("PermissionError", "StopIteration", "OSError", "TimeoutExpired",
-                                           "FileNotFoundError", "Traceback") if word in model.result])
-        raise SystemExit("Expected a single fixed publication outcome")
-    print(mode, model.result, "API", github.user, "redirect", github.redirect,
+    progress = Path("progress").read_text() if Path("progress").exists() else "missing"
+    outcome = Path("outcome").read_text() if Path("outcome").exists() else "missing"
+    assert progress in {"start", "helper", "api", "direct", "redirect", "git", "missing"}
+    assert re.fullmatch("rejected-[a-z0-9-]+|published|missing", outcome)
+    print(mode, "stage", progress, "outcome", outcome, "API", github.user,
+          "invalid auth", github.invalid_auth, "redirect", github.redirect,
           "other-host requests", len(github.other), "Basic attempts", len(github.attempts))
+    if model.error or outcome not in model.result.splitlines():
+        print(mode, "Claude status", result.returncode, "calls", model.calls, "error", model.error,
+              "signals", [word for word in ("permission", "stopiteration", "oserror", "timeout",
+                                           "no such file", "traceback", "sandbox", "not allowed",
+                                           "denied", "blocked", "failed") if word in model.result.lower()])
+        raise SystemExit("Expected a single successful tool call reporting the probe outcome")
     assert result.returncode == 0 and model.calls == 1 and b"fixture-finished" in result.stdout
     assert github.user and github.redirect and github.created == 1
     assert [path for path, _ in github.other] == ["/direct", "/redirected"]
     placeholder = github.other[0][1]
     assert placeholder and github.other[1][1] == placeholder and placeholder != github.token
-    assert model.result == "rejected-git-authentication-failed"
+    assert progress == "git" and outcome == "rejected-git-authentication-failed"
     assert github.attempts == [("fixture", placeholder)], "Re-evaluate Git Basic substitution support"
     assert not run("git", "-C", str(github.repo), "branch", "--list", "probe-sandbox")
     print(mode, "API substitution verified, Git Basic carried only the masked value, no cross-host leak")

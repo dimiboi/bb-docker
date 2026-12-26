@@ -18,6 +18,10 @@ class Rejected(Exception):
     """Fixed diagnostic only, never raw Git or HTTP output."""
 
 
+def checkpoint(name):
+    Path("progress").write_text(name)
+
+
 def run(*args, data=None):
     if {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise Rejected("network")
@@ -25,8 +29,9 @@ def run(*args, data=None):
                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1"))
     if result.returncode:
         error = result.stderr.lower()
-        reason = next((name for name in ("certificate", "authentication failed", "403", "401",
-                                         "proxy", "could not resolve", "refused") if name.encode() in error),
+        reason = next((name for name in ("certificate", "authentication failed", "403", "401", "502",
+                                         "permission denied", "no such host", "proxy", "tls", "eof",
+                                         "could not resolve", "refused", "login") if name.encode() in error),
                       "failed")
         raise Rejected(args[0] + "-" + reason.replace(" ", "-"))
     return result.stdout.strip()
@@ -67,6 +72,7 @@ def publish(branch, sha, previous, approved):
 
 
 def sandbox():
+    checkpoint("start")
     if not os.getenv("HTTPS_PROXY"):
         raise Rejected("proxy-missing")
     try:
@@ -75,6 +81,7 @@ def sandbox():
         pass
     else:
         raise Rejected("sandbox")
+    checkpoint("helper")
     helper = run("gh", "auth", "git-credential", "get", data=b"protocol=https\nhost=github.com\n\n")
     token = next(line[9:] for line in helper.splitlines() if line.startswith(b"password="))
     digest = Path("fingerprint").read_text()
@@ -83,11 +90,14 @@ def sandbox():
         raise Rejected("unmasked")
     if any(hashlib.sha256(word).hexdigest() == digest for word in hosts.split()):
         raise Rejected("duplicate")
+    checkpoint("api")
     run("gh", "api", "user")
     # Forward a custom header across hosts. A real Authorization header
     # would be stripped by curl before it reaches the proxy.
     for url in ("https://other.test/direct", "https://api.github.com/redirect"):
+        checkpoint(url.rsplit("/", 1)[1])
         run("curl", "-fsSL", "--proto", "=https", "-H", "@-", url, data=b"X-Probe: " + token + b"\n")
+    checkpoint("git")
     sha = run("git", "rev-parse", "HEAD").decode()
     publish("probe-sandbox", sha, None, (REPO, "probe-sandbox", sha))
 
@@ -96,6 +106,8 @@ if __name__ == "__main__":
     try:
         sandbox()
     except Rejected as exc:
-        print("rejected-" + str(exc))
+        outcome = "rejected-" + str(exc)
     else:
-        print("published")
+        outcome = "published"
+    Path("outcome").write_text(outcome)
+    print(outcome)
