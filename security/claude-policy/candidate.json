@@ -31,7 +31,11 @@
       ]
     },
     "network": {
-      "tlsTerminate": {},
+      "tlsTerminate": {
+        "excludeDomains": [
+          "bb-engine"
+        ]
+      },
       "allowedDomains": [
         "api.github.com"
       ]

@@ -21,6 +21,8 @@ docker exec -u box "$worker" sh -ec '
 
 For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/35585411761f25219d5031abb72f880705bbaea2/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
 
+The [worker build](../worker/prepare_build.py) seeds Claude Code 2.1.353 on both architectures using checksums from [Anthropic's signed manifest](https://downloads.claude.ai/claude-code-releases/2.1.353/manifest.json). BB Box's 2.1.341 seed ignores the Docker engine's TLS exclusion. On an existing home check the BB-managed version and verify [Docker access](development-engine.md) from a sandboxed Claude command. Review this pin when updating BB Box.
+
 ### Node runtimes and fnm
 
 The worker keeps BB's host daemon and CLI on the image's bundled Node 24.21.0 at `/usr/local/bin/node`. `/usr/local/bin/fnm` is an image-owned wrapper that exports `FNM_DIR=/opt/fnm` and runs the pinned fnm 1.39.0 binary. The root-owned, read-only `/opt/fnm` installation contains pinned Node.js v26.15.1 with the default alias. Agents resolve Node 26 through the managed `$HOME/.local/bin/{node,npm,npx}` symlinks first on the agent PATH; `/etc/profile.d/fnm.sh` also helps login shells. This does not change the Node 24 runtime used by the BB daemon or CLI.
@@ -64,6 +66,18 @@ The reference image reserves the active `bb.local-38886` endpoint and the loopba
 The experimental Codex credential broker stayed disabled. It masked synthetic environment tokens in controlled tests, but automatic file masking failed and BB's per-turn workspace policy overrode the profile that added the authorization header. A forced shell snapshot failure and a live BB test each exposed a synthetic token.
 
 ## Claude Code
+
+### Claude Goals
+
+Keep native [Claude Goals](https://code.claude.com/docs/en/goal) available. For a one-off push, an ordinary request is enough. For a longer Goal, name the authorized operation and define what ends the task. For example, after authorizing a specific branch and commit, use the following condition.
+
+> /goal Open the authorized PR and report its link, head SHA and check results. On authentication failure or permanent rejection, one report of the failed operation, commit, reason and missing prerequisite also completes this Goal. Stop at human review. Do not retry an unchanged failure, merge or deploy.
+
+A Goal like “go ahead with the plan” leaves completion ambiguous. Claude evaluates the condition at the end of a turn. A rejection can keep the Goal active, and another tool call resets the [consecutive Stop-hook counter](https://code.claude.com/docs/en/hooks#stop). Preserve Git's actual exit status before shortening its output. A successful `tail` can hide a failed push. Verify the remote SHA before opening a PR. Retain the sandbox and credential protections when reporting an authentication failure.
+
+Interrupting a turn can leave its Goal active. Check `/goal` in the affected Claude session. If the owner has withdrawn or replaced it, use `/goal clear` and confirm it is gone before resuming. If the client cannot clear it, start a fresh session with the bounded task. A global managed-only hook policy would also disable user and project hooks and suppress the inline BB relay setup. This deployment leaves those settings unchanged. The instructions guide agent behavior. Enforcing a retry limit across tool calls requires support in BB or Claude.
+
+### Sandbox settings
 
 [User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. GitHub token masking targets `api.github.com`. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Managed settings take precedence over the settings BB passes to each session, which can otherwise relax that fallback. Review `autoAllowBashIfSandboxed` before using this policy.
 

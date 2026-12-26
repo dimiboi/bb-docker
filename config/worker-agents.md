@@ -32,3 +32,13 @@ Actions run image builds and both VM suites. Fix CI failures on the branch
 and report the PR link, latest commit and check results. A human must
 approve and manually merge every PR. Never approve, merge, enable auto-merge,
 push directly to `main` or deploy to production.
+
+Questions about tests or deployment do not authorize publication. Follow
+the repository's AGENTS.md for scope and stopping conditions. Preserve Git's
+exit status. On authentication failure or permanent rejection, report the
+operation, commit, failure and missing prerequisite once. Wait for that
+prerequisite to change. Never print credentials.
+
+For Claude Goals, define both success and a single blocker report as
+stopping conditions. Check for an obsolete Goal before resuming an
+interrupted Claude session and clear it with the owner's agreement.

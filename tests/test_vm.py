@@ -11,7 +11,76 @@ import unittest
 from unittest.mock import call, patch
 
 from scripts.host import release_module
-from vm import codex, run, suites
+from vm import check_claude, codex, run, suites
+
+
+class ClaudeTurnTests(unittest.TestCase):
+    def test_turn_checks_history_after_idle_including_late_retries(self):
+        history = call("thread", "log", "thr_test", "--after-seq", "10", "--all")
+        command = {"type": "item/completed", "data": {"item": {"type": "commandExecution"}}}
+        report = {"type": "item/completed", "data": {"item": {
+            "type": "agentMessage", "text": "verified-thr_test"}}}
+        done = {"type": "turn/completed", "seq": 14, "data": {
+            "status": "completed", "providerThreadId": "session"}}
+        snapshot = [{"type": "turn/started"}, command, report, done]
+        for late in (snapshot[0], command, report, done, {"type": "provider/error"}, {"type": "turn/failed"}):
+            with self.subTest(late=late), patch.object(
+                    check_claude, "bb", side_effect=[None, snapshot, None, snapshot + [late]]) as bb:
+                with self.assertRaises(SystemExit):
+                    check_claude.turn("project", "resumed", "thr_test", after=10)
+                self.assertEqual(bb.call_args_list[1:], [
+                    history, call("thread", "wait", "thr_test", "--timeout", "30s"), history])
+
+
+class ClaudeVMTests(unittest.TestCase):
+    def setUp(self):
+        self.worker = "b" * 64
+        self.checks = iter((b"0", b"0", b"1", b"1"))
+        self.cleanup = []
+        self.enterContext(patch.object(Path, "read_text", return_value="bb-docker-test-v1"))
+        self.enterContext(patch.object(check_claude, "command", side_effect=self.execute))
+        self.turn = self.enterContext(patch.object(check_claude, "turn", side_effect=[
+            ("first", "ordinary-session", 15), ("second", "goal-session", 23), ("second", "goal-session", 40)]))
+
+    def execute(self, *args, data=None):
+        if args[-1] == "/etc/bb-sandbox-canary":
+            return b"synthetic"
+        if args[-1] == "/etc/claude-code/managed-settings.json":
+            return b"{}"
+        if args[-2:] == ("context", "show"):
+            return b"original"
+        if args[-1] == "{{json .SecurityOptions}}":
+            return b"rootless"
+        if args[-1].endswith("/checks"):
+            return next(self.checks)
+        if args[5:7] == ("project", "create"):
+            return b'{"id":"proj_fixture"}'
+        if args[5:7] == ("thread", "stop"):
+            self.assertEqual(args[7], "second")
+        if args[5:7] == ("project", "delete"):
+            self.cleanup.append("project")
+        elif args[-1].endswith("/shutdown"):
+            self.cleanup.append("server")
+        elif args[-2:] == ("use", "original"):
+            self.cleanup.append("context")
+        elif "rm" in args and args[-1] == check_claude.PROJECT:
+            self.cleanup.append("directory")
+        return b""
+
+    def test_resume_uses_blocked_session_and_previous_log_boundary(self):
+        check_claude.main(self.worker, "machine")
+        self.turn.assert_called_with("proj_fixture", "resumed", "second", after=23)
+        self.assertEqual(self.cleanup, ["project", "server", "context", "directory"])
+
+    def test_repeated_evaluation_fails_and_cleans_up(self):
+        self.checks = iter((b"0", b"0", b"1", b"2"))
+        with self.assertRaisesRegex(AssertionError, "another native Goal evaluation"):
+            check_claude.main(self.worker, "machine")
+        self.assertEqual(self.cleanup, ["project", "server", "context", "directory"])
+
+    def test_replacement_only_runs_ordinary_probe(self):
+        check_claude.main(self.worker, "machine", "ordinary")
+        self.turn.assert_called_once_with("proj_fixture", "ordinary")
 
 
 class VMTests(unittest.TestCase):
