@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import controller
+from scripts import controller, host
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +31,7 @@ class ControllerTests(unittest.TestCase):
         self.concurrency = {
             "globalLimit": 6,
             "hostOverrides": [{"hostId": "host_fixture", "limit": 6}],
-            "hosts": [{"hostId": "host_fixture", "automaticLimit": 2,
+            "hosts": [{"id": "host_fixture", "automaticLimit": 2,
                        "effectiveLimit": 6, "override": 6}],
         }
         self.plugins = [{"id": "owner-plugin", "source": "owner source", "enabled": False}]
@@ -84,27 +84,19 @@ class ControllerTests(unittest.TestCase):
                 self.settings["machineServerUrl"] = URL
         elif args == ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"):
             self.settings["idleProviderSessionTimeoutMinutes"] = 10
-        elif args == ("bb", "concurrency-limit", "global", "1"):
-            self.concurrency["globalLimit"] = 1
+        elif args[:3] == ("bb", "concurrency-limit", "global"):
+            self.concurrency["globalLimit"] = int(args[3])
+        elif args[:3] == ("bb", "concurrency-limit", "host"):
+            host_id, value = args[3:]
+            limit = None if value == "auto" else int(value)
+            overrides = self.concurrency["hostOverrides"]
+            overrides[:] = [row for row in overrides if row["hostId"] != host_id]
+            if limit is not None:
+                overrides.append({"hostId": host_id, "limit": limit})
             for host in self.concurrency["hosts"]:
-                if host.get("override") is None:
-                    host["effectiveLimit"] = min(host["automaticLimit"], 1)
-        elif args[:4] == ("bb", "concurrency-limit", "host", "host_fixture") and args[4] == "auto":
-            self.concurrency["hostOverrides"] = []
-            for host in self.concurrency["hosts"]:
-                if host.get("hostId") == "host_fixture":
-                    host.pop("override", None)
-                    host["effectiveLimit"] = min(host["automaticLimit"],
-                                                 self.concurrency["globalLimit"])
-        elif args[:3] == ("bb", "concurrency-limit", "host") and args[-1] == "auto":
-            host_id = args[3]
-            self.concurrency["hostOverrides"] = [
-                row for row in self.concurrency["hostOverrides"] if row["hostId"] != host_id]
-            for host in self.concurrency["hosts"]:
-                if host.get("hostId") == host_id:
-                    host.pop("override", None)
-                    host["effectiveLimit"] = min(host["automaticLimit"],
-                                                 self.concurrency["globalLimit"])
+                if host["id"] == host_id:
+                    host["override"] = limit
+                    host["effectiveLimit"] = limit if limit is not None else host["automaticLimit"]
         elif args == ("bb", "plugin", "install", SOURCE, "--yes"):
             self.plugins.append({"id": "browser-automation", "source": SOURCE, "enabled": False})
             if self.add_foreign_env_on_install:
@@ -120,19 +112,31 @@ class ControllerTests(unittest.TestCase):
             self.fail(f"Unexpected command: {label}")
         return b""
 
+    def converge(self, **kwargs):
+        return host.converge_controller(controller, ROOT, "host_fixture", **kwargs)
+
+    def test_retained_controller_uses_its_original_interface(self):
+        class Retained:
+            @staticmethod
+            def converge(src, *, apply=False, status=False):
+                return src, apply, status
+
+        self.assertEqual(host.converge_controller(Retained, ROOT, "host_fixture", status=True),
+                         (ROOT, False, True))
+
     def test_plan_apply_and_repeat(self):
-        self.assertTrue(controller.converge(ROOT))
+        self.assertTrue(self.converge())
         self.assertEqual(self.writes, [])
         with self.assertRaisesRegex(RuntimeError, r"drift.*machineServerUrl.*AGENTS.md"):
-            controller.converge(ROOT, status=True)
-        self.assertTrue(controller.converge(ROOT, apply=True))
+            self.converge(status=True)
+        self.assertTrue(self.converge(apply=True))
         self.assertEqual(len(self.writes), 8)
-        self.assertFalse(controller.converge(ROOT, apply=True))
-        self.assertFalse(controller.converge(ROOT, status=True))
+        self.assertFalse(self.converge(apply=True))
+        self.assertFalse(self.converge(status=True))
         self.assertEqual(len(self.writes), 8)
         self.assertEqual(self.settings["idleProviderSessionTimeoutMinutes"], 10)
-        self.assertEqual(self.concurrency["globalLimit"], 1)
-        self.assertEqual(self.concurrency["hostOverrides"], [])
+        self.assertEqual(self.concurrency["globalLimit"], 4)
+        self.assertEqual(self.concurrency["hostOverrides"], [{"hostId": "host_fixture", "limit": 4}])
         self.assertEqual(self.plugins[0]["id"], "owner-plugin")
         self.assertEqual(self.variables[0]["name"], "OWNER_TOKEN")
         self.assertFalse(self.settings["telemetryEnabled"])
@@ -191,51 +195,72 @@ class ControllerTests(unittest.TestCase):
             ("bb", "plugin", "enable", "browser-automation"),
         ])
 
-    def test_idle_timeout_and_any_host_override_are_reconciled(self):
+    def test_new_worker_gets_override_after_enrollment(self):
+        self.concurrency = {"globalLimit": None, "hostOverrides": [], "hosts": []}
         controller.converge(ROOT, apply=True)
-        self.writes.clear()
-        self.settings["idleProviderSessionTimeoutMinutes"] = 30
-        self.concurrency = {
-            "globalLimit": 1,
-            "hostOverrides": [{"hostId": "host_other", "limit": 4}],
-            "hosts": [{"hostId": "host_other", "automaticLimit": 2,
-                       "effectiveLimit": 4, "override": 4}],
-        }
-        with self.assertRaisesRegex(RuntimeError, r"drift.*idleProviderSessionTimeoutMinutes"):
-            controller.converge(ROOT, status=True)
-        self.assertTrue(controller.converge(ROOT, apply=True))
-        self.assertEqual(self.writes, [
-            ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"),
-            ("bb", "concurrency-limit", "host", "host_other", "auto"),
-        ])
-        self.assertEqual(self.settings["idleProviderSessionTimeoutMinutes"], 10)
+        self.assertEqual(self.concurrency["globalLimit"], 4)
         self.assertEqual(self.concurrency["hostOverrides"], [])
         self.writes.clear()
-        self.assertFalse(controller.converge(ROOT, apply=True))
+        worker = {"id": "host_new", "automaticLimit": 2, "effectiveLimit": 2, "override": None}
+        self.concurrency["hosts"].append(worker)
+        self.assertTrue(controller.converge(ROOT, machine_id=worker["id"]))
+        with self.assertRaisesRegex(RuntimeError, "drift.*concurrency-host:host_new"):
+            controller.converge(ROOT, machine_id=worker["id"], status=True)
+        self.assertEqual(self.writes, [])
+        self.assertTrue(controller.converge(ROOT, machine_id=worker["id"], apply=True))
+        self.assertEqual(worker["effectiveLimit"], 4)
+        self.assertFalse(controller.converge(ROOT, machine_id=worker["id"], status=True))
+        self.assertFalse(controller.converge(ROOT, machine_id=worker["id"]))
+        self.assertFalse(controller.converge(ROOT, machine_id=worker["id"], apply=True))
+        self.assertEqual(self.writes, [("bb", "concurrency-limit", "host", "host_new", "4")])
+
+    def test_unrelated_overrides_are_not_drift(self):
+        self.converge(apply=True)
+        self.writes.clear()
+        self.concurrency["hostOverrides"].append({"hostId": "host_other", "limit": 1})
+        self.concurrency["hosts"].append(
+            {"id": "host_other", "automaticLimit": 8, "effectiveLimit": 1, "override": 1})
+        self.assertFalse(self.converge())
+        self.assertFalse(self.converge(status=True))
+        self.assertFalse(self.converge(apply=True))
         self.assertEqual(self.writes, [])
 
-    def test_host_override_without_global_drift_still_reports_and_clears(self):
-        controller.converge(ROOT, apply=True)
-        self.writes.clear()
-        self.concurrency["hostOverrides"] = [{"hostId": "host_any", "limit": 3}]
-        self.concurrency["hosts"] = [
-            {"hostId": "host_any", "automaticLimit": 2, "effectiveLimit": 3, "override": 3}]
-        with self.assertRaisesRegex(RuntimeError, "host_override|host_any|drift"):
-            controller.converge(ROOT, status=True)
-        self.assertTrue(controller.converge(ROOT, apply=True))
-        self.assertEqual([args for args in self.writes if args[0] == "bb"],
-                         [("bb", "concurrency-limit", "host", "host_any", "auto")])
+    def test_worker_repair_preserves_unrelated_overrides(self):
+        self.concurrency["hostOverrides"].append({"hostId": "host_offline", "limit": 2})
+        self.converge(apply=True)
+        self.assertCountEqual(self.concurrency["hostOverrides"], [
+            {"hostId": "host_fixture", "limit": 4},
+            {"hostId": "host_offline", "limit": 2},
+        ])
+        self.assertFalse(self.converge(status=True))
 
-    def test_unset_global_limit_is_reconciled(self):
-        controller.converge(ROOT, apply=True)
+    def test_idle_timeout_drift_is_repaired_independently(self):
+        self.converge(apply=True)
         self.writes.clear()
-        self.concurrency = {"globalLimit": None, "hostOverrides": [], "hosts": []}
-        self.assertTrue(controller.converge(ROOT))
-        self.assertTrue(controller.converge(ROOT, apply=True))
-        self.assertEqual(self.writes, [("bb", "concurrency-limit", "global", "1")])
-        self.assertEqual(self.concurrency["globalLimit"], 1)
+        self.settings["idleProviderSessionTimeoutMinutes"] = 30
+        with self.assertRaisesRegex(RuntimeError, r"drift.*idleProviderSessionTimeoutMinutes"):
+            self.converge(status=True)
+        self.assertTrue(self.converge(apply=True))
+        self.assertEqual(self.writes, [
+            ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"),
+        ])
+        self.assertFalse(self.converge(status=True))
+
+    def test_global_drift_does_not_rewrite_worker(self):
+        self.converge(apply=True)
         self.writes.clear()
-        self.assertFalse(controller.converge(ROOT, apply=True))
+        self.concurrency["globalLimit"] = 1
+        self.assertTrue(self.converge())
+        self.assertTrue(self.converge(apply=True))
+        self.assertEqual(self.writes, [("bb", "concurrency-limit", "global", "4")])
+        self.assertFalse(self.converge(status=True))
+
+    def test_matching_override_but_wrong_effective_limit_fails_verification(self):
+        self.converge(apply=True)
+        self.writes.clear()
+        self.concurrency["hosts"][0]["effectiveLimit"] = 2
+        with self.assertRaisesRegex(RuntimeError, "effective worker limit"):
+            self.converge(status=True)
         self.assertEqual(self.writes, [])
 
     def test_malformed_concurrency_status_blocks_writes(self):
@@ -250,7 +275,7 @@ class ControllerTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.concurrency = value
                 with self.assertRaisesRegex(RuntimeError, "concurrency"):
-                    controller.converge(ROOT, apply=True)
+                    self.converge(apply=True)
                 self.assertEqual(self.writes, [])
 
     def test_invalid_controller_configuration_is_rejected_before_writes(self):

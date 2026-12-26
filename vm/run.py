@@ -416,6 +416,11 @@ def full_lifecycle(vm, revision):
     vm.deploy(revision)
     base = managed_worker(vm)
     require(vm.machine_url() == MACHINE_URL, "Fresh deploy did not set the machine server URL")
+    limit = json.loads(git("show", revision + ":config/controller.json"))["concurrency"]["global"]
+    limits = json.loads(vm.ssh("docker exec bb bb concurrency-limit status --json", capture=True).stdout)
+    require(limits["globalLimit"] == limit and any(
+        row["id"] == base.machine and row["override"] == row["effectiveLimit"] == limit
+        for row in limits["hosts"]), "Fresh deploy did not set the managed worker turn limit")
     before = vm.ids()
     vm.deploy(revision)
     require(vm.ids() == before, "Repeat deploy after initial enrollment changed containers")

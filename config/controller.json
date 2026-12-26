@@ -10,6 +10,6 @@
     "BB_CLAUDE_CODE_EXECUTABLE": "/usr/local/bin/claude-bb"
   },
   "concurrency": {
-    "global": 1
+    "global": 4
   }
 }
