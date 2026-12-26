@@ -99,3 +99,7 @@
 !/vm/fixtures/claude-launch.sh
 !/vm/fixtures/claude_probe.py
 !/vm/fixtures/claude_responder.py
+!/vm/check_publishing.py
+!/vm/fixtures/publish_probe.py
+!/vm/fixtures/publish_server.py
+!/tests/test_publishing.py

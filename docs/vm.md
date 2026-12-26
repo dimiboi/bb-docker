@@ -68,3 +68,9 @@ VM commands ignore `.deploy.env`, `DEPLOY_HOST`, `DEPLOY_ROOT` and the usual Lim
 The guest has outbound networking and may reach other machines on your network. Run only trusted commits and plugins. The controller controls Docker **inside the guest**. Its test memory limit is 1536 MiB to allow plugin installation while leaving headroom for the 3 GiB worker. A forced interruption can leave a disposable VM behind. Inspect `LIMA_HOME="$HOME/.bb-docker-lima" limactl list` and confirm the exact instance before removing it.
 
 The persistent guest uses the fast worker fixture. Neither suite verifies authenticated provider turns, model inference, BB Connect or upgrades of your host OS.
+
+## GitHub transport check
+
+The full suite runs [the publication probe](../vm/check_publishing.py) in disposable worker containers with no external network or mounted home. Loopback hosts stand in for GitHub, its API and an unrelated destination. A temporary certificate and synthetic login exercise Git smart HTTP, the GitHub CLI credential helper, remote SHA verification and PR reuse. The control confirms the server accepts the synthetic identity.
+
+Both sandbox trials allow the same test destinations for connectivity. The first preserves API-only credential substitution. The second adds the exact Git hostname in the disposable container only. Check API substitution, masked shell reads, a direct request and a cross-host redirect, then compare the Basic password at the Git server with the masked value. A change in the provider's handling of Basic authentication requires reviewing the policy and this expectation. No test establishes live repository permissions.

@@ -136,3 +136,15 @@ Keep server data, CA keys, provider logins, environment dumps, machine snapshots
 - Cold-boot recovery was tested in a VM, not on the reference host.
 - Commands can see other processes in the worker. See [process visibility](#process-visibility).
 - The policies were tested with specific provider versions. Provider upgrades can change sandbox behavior.
+
+## Git HTTPS publication
+
+Claude's [credential mask](https://code.claude.com/docs/en/settings-reference#sandbox-credentials-files) substitutes a literal placeholder at the allowed API host. Git's credential helper gives Git the placeholder, which Git combines with the username and Base64-encodes for HTTP Basic. The [runtime's header substitution](https://github.com/anthropics/sandbox-runtime/blob/main/src/sandbox/credential-sentinel.ts) operates on header text. Adding a host cannot make that text contain a hidden placeholder. See [Claude Code issue 95752](https://github.com/anthropics/claude-code/issues/95752). The worker retains API-only substitution. The [offline experiment](vm.md#github-transport-check) distinguishes this limitation from a denied connection or a server refusing valid credentials.
+
+### Proposed publisher for separate review
+
+Keep publication credentials outside the worker. A trusted publisher would hold a short-lived GitHub App installation token scoped to one repository with only contents and pull-request writes and required metadata reads. Protect `main` and other release refs separately on GitHub, with no bypass for the app. Repository instructions alone cannot enforce branch protection.
+
+The owner would authorize an exact repository, feature ref, previous tip or absence, full commit SHA and operation outside the worker. Bind that grant to a single request and expire it. Reject stale, missing or replayed grants and protected refs before writes. Import the reviewed Git objects into an isolated repository without running submitted code, hooks, helpers or local Git configuration. Verify the commit and ancestry, require the expected old tip atomically, and verify the resulting remote SHA. Resolve an existing same-repository PR against `main` before creating one. Return only the SHA, PR link or a redacted blocker. Keep a receipt so duplicate submissions return the existing result. Require human approval and manual merge. Never give the publisher deployment privileges.
+
+This design requires separate review and deployment. The VM uses synthetic approvals and credentials to exercise the Git and PR sequence. It provides no production service or authorization channel.
