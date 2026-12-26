@@ -18,7 +18,9 @@ def settings(policy, candidate):
     assert sandbox["failIfUnavailable"] and not sandbox["allowUnsandboxedCommands"]
     # Hold network reachability constant so a rejected Basic header cannot
     # be mistaken for a denied CONNECT. Never install this on a live worker.
-    sandbox["network"]["allowedDomains"].extend(["github.com", "other.test"])
+    # The proxy also checks each resolved address. All three names map
+    # to this one HTTPS listener inside the isolated network namespace.
+    sandbox["network"]["allowedDomains"].extend(["github.com", "other.test", "127.0.0.1:443"])
     if candidate:
         rule["injectHosts"].append("github.com")
     return policy

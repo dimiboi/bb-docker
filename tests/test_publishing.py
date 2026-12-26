@@ -18,7 +18,7 @@ class PublishingTests(unittest.TestCase):
             self.assertEqual(rule["injectHosts"], ["api.github.com"] + (["github.com"] if candidate else []))
             self.assertEqual(rule["onExtractNoMatch"], "deny")
             self.assertTrue(rule["maskDuplicates"])
-            self.assertEqual(sandbox["network"]["allowedDomains"], ["api.github.com", "github.com", "other.test"])
+            self.assertEqual(sandbox["network"]["allowedDomains"], ["api.github.com", "github.com", "other.test", "127.0.0.1:443"])
 
     def setUp(self):
         self.sha = "a" * 40
