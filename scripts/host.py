@@ -567,6 +567,13 @@ def boxes_preview(boxes, *args, actions_out=None, **kwargs):
     return boxes.converge(*args, **kwargs)
 
 
+def converge_controller(controller, src, machine_id, **kwargs):
+    # Retained releases own their original concurrency policy on rollback.
+    if "machine_id" in signature(controller.converge).parameters:
+        kwargs["machine_id"] = machine_id
+    return controller.converge(src, **kwargs)
+
+
 def worker_image(releases, key, machine):
     # A build can outlive a failed apply. Keep its exact ID for a migration
     # retry or a later return to these inputs, even if the build cache is gone.
@@ -810,13 +817,13 @@ def deploy(root, action, sha, tmp):
         nonlocal controller_changed, box_actions
         plugin = boxes.check_plugin()
         require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
-        controller_changed = bool(controller.converge(src, status=status))
         if not migration:
             box_actions = []
-            boxes_preview(boxes, src, state["tag"], state["image"], worker, box,
-                          state["machine"], apply=False, reserve=reserve, status=status,
-                          expected_seccomp=expected_policy, actions_out=box_actions,
-                          **resume_worker)
+            _, _, state["machine"] = boxes_preview(
+                boxes, src, state["tag"], state["image"], worker, box,
+                state["machine"], apply=False, reserve=reserve, status=status,
+                expected_seccomp=expected_policy, actions_out=box_actions, **resume_worker)
+        controller_changed = converge_controller(controller, src, state["machine"], status=status)
 
     if managed:
         if not prior and worker and not migration:
@@ -1015,7 +1022,8 @@ def deploy(root, action, sha, tmp):
         verify(None, False)
         idle()
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
-        controller.converge(src, apply=True)
+        initial_machine = state["machine"]
+        converge_controller(controller, src, initial_machine, apply=True)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
                 == expected_policy, "Controller worker policy differs from release")
@@ -1048,7 +1056,9 @@ def deploy(root, action, sha, tmp):
             _wait_box_cli()
             boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
                            apply=True, reserve=reserve, expected_seccomp=expected_policy)
-        controller.converge(src, status=True)
+        if not initial_machine:
+            converge_controller(controller, src, state["machine"], apply=True)
+        converge_controller(controller, src, state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
     verify(worker, engine)
     require(recovery_matches(src), "Recovery script differs after apply")

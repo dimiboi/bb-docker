@@ -53,11 +53,17 @@ Deployment SHALL seed the declared Claude launcher and verify its machine enviro
 - **WHEN** the launcher value changes while its management note remains intact
 - **THEN** status cannot detect the change
 
-### Requirement: Managed concurrency clears host overrides
+### Requirement: Managed worker concurrency matches the global limit
 
-Deployment SHALL treat a different global limit or any host override as drift. It SHALL reconcile the declared global limit and clear every host override regardless of host identity.
+Deployment SHALL set the declared global limit and the same explicit limit on the managed worker using the machine ID from BB Box enrollment. Other hosts SHALL use automatic limits. Status SHALL verify the global limit, managed override and effective worker limit.
 
-#### Scenario: Global limit matches but a host override remains
+#### Scenario: The managed worker has fewer processors than turn slots
 
-- **WHEN** deployment applies the managed concurrency settings
-- **THEN** it removes the override and leaves the matching global limit unchanged
+- **WHEN** the global limit is four and the worker has an automatic limit of two
+- **THEN** deployment sets the worker override to four after enrollment
+- **AND** a repeated deployment with both limits at four makes no concurrency writes
+
+#### Scenario: Another host has an override
+
+- **WHEN** the worker override matches and another host has an override
+- **THEN** deployment clears only the other override

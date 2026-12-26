@@ -41,11 +41,11 @@ Plan, deploy and migrate-worker send a Git archive of the commit. Keep credentia
 
 A fresh deployment manages the worker by default. Set `BB_MANAGE_WORKER=0` in the host’s private `config/bb.env` before first deploy to run controller-only. Existing installations keep their current worker unmanaged until you set `BB_MANAGE_WORKER=1`. Once a managed release succeeds, deployment refuses to abandon the worker.
 
-- [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, the server-wide `idleProviderSessionTimeoutMinutes` to 10, enables the built-in Browser Automation plugin, seeds the Claude launcher and sets managed concurrency to global 1 with every host override cleared. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
+- [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, the server-wide `idleProviderSessionTimeoutMinutes` to 10, enables the built-in Browser Automation plugin, seeds the Claude launcher and sets a limit of four concurrent turns globally and on the managed worker. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
 - BB masks the launcher value. Deployment verifies the managed row and note. A changed value with an unchanged note is invisible to status. An unmarked existing row blocks adoption. Review it privately and explicitly set the intended non-secret value and note through BB before retrying.
 - The deployer checks BB 0.52.0 and requires Browser Automation to be running. The controller maintains a marked [instructions block](../config/worker-agents.md) in `/home/node/.bb/AGENTS.md`. Personal text outside the block stays intact.
 - [BB Box settings](../config/box.json) select the image, sandbox, 4608 MiB host reserve and two-core, 3 GiB worker preset. Deployment reconciles size drift by resizing the existing worker through its stable box ID without `--restart` or `--force`, and verifies the new size after creation or rebuild. A conflicting configuration revision stops the deploy. Run `just plan` again. The other BB settings use read, compare and write, so avoid concurrent edits.
-- Concurrency uses `bb concurrency-limit status --json` to detect drift whenever the global limit differs from 1 or any host override exists, regardless of host ID. Deployment clears each override with `bb concurrency-limit host <host-id> auto` and sets `bb concurrency-limit global 1`. A second run performs no commands. `idleProviderSessionTimeoutMinutes` applies server-wide to every enrolled machine and session.
+- The managed worker mirrors `concurrency.global`. BB Box enrollment supplies its machine ID, so renaming the machine does not change the target. On first install, deployment sets the host limit after enrollment. Other hosts retain the existing automatic-limit policy. Check `bb concurrency-limit status --json` for `globalLimit: 4`, `override: 4` and `effectiveLimit: 4` on the managed machine. Its `automaticLimit` can still be 2. A matching deployment makes no concurrency writes.
 
 If adopting a reviewed launcher row, use the following command on the host. This replaces its value. Update the declaration first if the intended path differs.
 
@@ -108,7 +108,7 @@ The default one-box budget uses a 4608 MiB reserve: controller 1280 MiB + develo
 
 Set `BB_MEMORY` in the host’s `config/bb.env` for SSH deployments or in `.env` for manual Compose. Leave `BB_MEMORY_SWAP` unset to keep the combined memory and swap limit equal to `BB_MEMORY`, which disables swap for the controller and setup. Explicit overrides take precedence over the defaults.
 
-Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 4608 MiB reserve; `BB_WORKER_RESERVE_MIB` in `config/bb.env` overrides it. The controller sets the concurrency plugin to global 1 and clears all host overrides; start with one active turn and measure memory pressure (`memory.current`, `memory.peak`, provider RSS, `MemAvailable`, and worker `memory.events` OOM counters) during a representative build before raising concurrency in a separate reviewed change. The managed idle provider session timeout is 10 minutes and applies server-wide.
+Three controls affect how much work can run at once. The BB Box backend limits the number of machines and reserves host memory when deciding whether to provision another one. The example uses one box and a 4608 MiB reserve; `BB_WORKER_RESERVE_MIB` in `config/bb.env` overrides it. The managed worker can use all four global turn slots even when BB detects two available processors. Monitor memory pressure during parallel builds using `memory.current`, `memory.peak`, provider RSS, `MemAvailable` and worker `memory.events` OOM counters. The managed idle provider session timeout is 10 minutes and applies server-wide.
 
 ## Check the layers in order
 
@@ -184,17 +184,7 @@ Automatic pre-deploy backups use the narrowed scope with image archives skipped 
 
 Automatic pre-deploy retention keeps the three newest automatic backups. Manual backups and pre-restore snapshots remain until deliberately removed. Prefer pruning old automatic `pre-deploy-*` backups over manual or pre-restore snapshots, never delete a backup you are relying on for rollback/recovery, and check `manifest.json`/`SHA256SUMS` before deleting anything unexpected.
 
-Rollback commands for managed controller settings:
-
-```sh
-docker exec bb bb settings general idleProviderSessionTimeoutMinutes 30
-docker exec bb bb settings show --json
-docker exec bb bb concurrency-limit status --json
-docker exec bb bb concurrency-limit global 6
-docker exec bb bb concurrency-limit host <previous-host-id> 6
-```
-
-Use the host ID from the live status output (do not hardcode one), then verify with `bb concurrency-limit status --json`.
+Rollback restores the retained release’s concurrency policy. Earlier releases may reset the global limit to one and clear host overrides. Verify the selected release and check `docker exec bb bb concurrency-limit status --json` after rollback.
 
 ## What to back up
 

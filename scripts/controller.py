@@ -276,26 +276,28 @@ def _concurrency_status():
     hosts = result.get("hosts")
     if not isinstance(hosts, list) or any(not isinstance(row, dict) for row in hosts):
         raise RuntimeError("Unexpected BB concurrency hosts")
-    host_ids = []
+    limits = {}
     for row in overrides:
-        if not isinstance(row, dict) or not isinstance(row.get("hostId"), str) or not row["hostId"]:
+        if (not isinstance(row, dict) or not isinstance(row.get("hostId"), str)
+                or not row["hostId"] or type(row.get("limit")) is not int):
             raise RuntimeError("Unexpected BB concurrency host override")
-        if row["hostId"] not in host_ids:
-            host_ids.append(row["hostId"])
+        limits[row["hostId"]] = row["limit"]
+    effective = {}
     for row in hosts:
-        if type(row.get("automaticLimit")) is not int or type(row.get("effectiveLimit")) is not int:
+        host_id = row.get("id") or row.get("hostId")
+        if (not isinstance(host_id, str) or not host_id or type(row.get("automaticLimit")) is not int
+                or type(row.get("effectiveLimit")) is not int):
             raise RuntimeError("Unexpected BB concurrency host limits")
+        effective[host_id] = row["effectiveLimit"]
         override = row.get("override")
         if override is not None:
-            if type(override) is not int:
+            if type(override) is not int or limits.get(host_id, override) != override:
                 raise RuntimeError("Unexpected BB concurrency host override value")
-            host_id = row.get("hostId") or row.get("id")
-            if isinstance(host_id, str) and host_id and host_id not in host_ids:
-                host_ids.append(host_id)
-    return global_limit, host_ids
+            limits[host_id] = override
+    return global_limit, limits, effective
 
 
-def _changes(config, body):
+def _changes(config, body, machine_id):
     settings = _read("BB settings show", "settings", "show").get("generalSettings")
     if not isinstance(settings, dict) or URL_KEY not in settings:
         raise RuntimeError("Unexpected BB generalSettings response")
@@ -324,18 +326,26 @@ def _changes(config, body):
         changes[ENV_KEY] = ("machine", "env", "set", ENV_KEY, "--note", note)
     if _inspect_agents(body):
         changes["AGENTS.md"] = ()
-    global_limit, host_ids = _concurrency_status()
+    global_limit, limits, effective = _concurrency_status()
     wanted_global = config["concurrency"]["global"]
-    for host_id in host_ids:
-        changes["concurrency-host:" + host_id] = (
-            "concurrency-limit", "host", host_id, "auto")
     if global_limit != wanted_global:
         changes["concurrency-global"] = (
             "concurrency-limit", "global", str(wanted_global))
+    # Before first enrollment we cannot distinguish the worker from other hosts.
+    if machine_id:
+        if limits.get(machine_id) != wanted_global:
+            changes["concurrency-host:" + machine_id] = (
+                "concurrency-limit", "host", machine_id, str(wanted_global))
+        elif global_limit == wanted_global and effective.get(machine_id) != wanted_global:
+            raise RuntimeError("BB concurrency drift: unexpected effective worker limit")
+        for host_id in limits:
+            if host_id != machine_id:
+                changes["concurrency-host:" + host_id] = (
+                    "concurrency-limit", "host", host_id, "auto")
     return changes
 
 
-def converge(src, *, apply=False, status=False):
+def converge(src, *, apply=False, status=False, machine_id=None):
     """Return whether owned state differs or was changed. Status asserts convergence."""
     # bb and bb-server ship in the same globally installed bb-app package.
     if _exec("Check BB package version", "bb", "--version").strip() != BB_VERSION.encode():
@@ -343,7 +353,7 @@ def converge(src, *, apply=False, status=False):
     if status:
         print("BB controller", BB_VERSION)
     config, body = _desired(Path(src))
-    changes = _changes(config, body)
+    changes = _changes(config, body, machine_id)
     pending = ", ".join(changes)
     print(f"BB masks {ENV_KEY}. Controller verification checks the managed row and its note.")
     if status and changes:
@@ -371,7 +381,7 @@ def converge(src, *, apply=False, status=False):
                 if action == "enable":
                     _exec("Enable Browser Automation", "bb", "plugin", "enable", PLUGIN,
                           capture=False)
-    remaining = _changes(config, body)
+    remaining = _changes(config, body, machine_id)
     if remaining:
         raise RuntimeError(f"Controller verification failed: {', '.join(remaining)}")
     print(f"Controller changed: {pending}")
