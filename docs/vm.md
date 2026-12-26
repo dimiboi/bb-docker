@@ -68,9 +68,3 @@ VM commands ignore `.deploy.env`, `DEPLOY_HOST`, `DEPLOY_ROOT` and the usual Lim
 The guest has outbound networking and may reach other machines on your network. Run only trusted commits and plugins. The controller controls Docker **inside the guest**. Its test memory limit is 1536 MiB to allow plugin installation while leaving headroom for the 3 GiB worker. A forced interruption can leave a disposable VM behind. Inspect `LIMA_HOME="$HOME/.bb-docker-lima" limactl list` and confirm the exact instance before removing it.
 
 The persistent guest uses the fast worker fixture. Neither suite verifies authenticated provider turns, model inference, BB Connect or upgrades of your host OS.
-
-## GitHub transport check
-
-The full suite runs the publication probe after rollback, cold boot and all other lifecycle checks. The disposable containers use the restored original worker image and have no external network or mounted home. A loopback HTTPS fixture serves GitHub smart HTTP, an API authentication check and an unrelated destination using a test CA and a synthetic login. The Git control pushes a fixture commit and verifies the remote SHA using the GitHub CLI credential helper. See the [publication probe](../vm/check_publishing.py).
-
-Both sandbox trials allow the same test destinations and their resolved address `127.0.0.1:443`. The baseline keeps API-only credential substitution. The candidate adds `github.com` to the substitution list in its disposable container. Both trials check API substitution and masked shell reads. A literal `X-Probe` sent to `github.com` must carry the placeholder in the baseline and the synthetic token in the candidate. A direct request to the unrelated host and a cross-host redirect must carry only the placeholder at the unrelated host. The fixture checks for token leakage to the scripted model endpoint. In both trials, Git Basic must carry only the placeholder and the server must reject the push.
