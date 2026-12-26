@@ -1,12 +1,15 @@
-"""Offline publication controls. No GitHub identity or external service."""
+"""Offline Git transport controls. No GitHub identity or external service."""
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from vm import check_publishing
 from vm.fixtures import publish_probe as probe
+from vm.fixtures import publish_server as server
 
 
 class PublishingTests(unittest.TestCase):
@@ -20,62 +23,55 @@ class PublishingTests(unittest.TestCase):
             self.assertTrue(rule["maskDuplicates"])
             self.assertEqual(sandbox["network"]["allowedDomains"], ["api.github.com", "github.com", "other.test", "127.0.0.1:443"])
 
-    def setUp(self):
-        self.sha = "a" * 40
-        self.branch = "probe-topic"
-        self.approved = (probe.REPO, self.branch, self.sha)
-        self.pr = dict(number=4, head=dict(sha=self.sha, ref=self.branch))
-
-    def publish(self, previous=None):
-        return probe.publish(self.branch, self.sha, previous, self.approved)
-
-    def test_reject_out_of_scope_before_git(self):
-        with patch.object(probe, "run") as run:
-            for branch in ("main", "refs/heads/main", "probe-a:main", "probe-other"):
-                with self.assertRaisesRegex(probe.Rejected, "scope"):
-                    probe.publish(branch, self.sha, None, self.approved)
-            with self.assertRaisesRegex(probe.Rejected, "scope"):
-                probe.publish(self.branch, "b" * 40, None, self.approved)
-            run.assert_not_called()
-
-    def test_git_rejection_stops_before_api_and_redacts_output(self):
-        failure = subprocess.CompletedProcess(["git"], 128, stdout=b"end of output",
+    def test_git_rejection_stops_and_redacts_output(self):
+        failure = subprocess.CompletedProcess(["git"], 128, stdout=b"private details",
                                               stderr=b"Authentication failed: private details")
-        with patch.object(probe, "tip", return_value=None), patch.object(
-                probe.socket, "if_nameindex", return_value=[(1, "lo")]), patch.object(
-                    subprocess, "run", return_value=failure) as run:
+        with patch.object(probe.socket, "if_nameindex", return_value=[(1, "lo")]), patch.object(
+                subprocess, "run", return_value=failure) as run:
             with self.assertRaisesRegex(probe.Rejected, "^git-authentication-failed$"):
-                self.publish()
+                probe.push("probe-sandbox", "a" * 40)
             run.assert_called_once()
             self.assertIn("push", run.call_args.args[0])
 
-    def test_stale_and_mismatched_sha_stop_before_pr(self):
-        with patch.object(probe, "tip", return_value="b" * 40), patch.object(probe, "run") as run:
-            with self.assertRaisesRegex(probe.Rejected, "stale"):
-                self.publish()
-            run.assert_not_called()
-        with patch.object(probe, "tip", side_effect=[None, "b" * 40]), patch.object(probe, "run") as run:
+    def test_control_requires_matching_remote_sha(self):
+        with patch.object(probe, "run", side_effect=[b"", b"b" * 40 + b"\trefs/heads/probe-control"]):
             with self.assertRaisesRegex(probe.Rejected, "mismatch"):
-                self.publish()
-            run.assert_called_once()
-            self.assertIn("push", run.call_args.args)
+                probe.push("probe-control", "a" * 40)
 
-    def test_duplicate_submission_reuses_existing_pr(self):
-        with patch.object(probe, "tip", return_value=self.sha), patch.object(
-                probe, "run", return_value=json.dumps([self.pr])) as run:
-            self.assertEqual(self.publish(), 4)
-            run.assert_called_once()
-            self.assertEqual(run.call_args.args[:2], ("gh", "api"))
-            self.assertIn("state=open", run.call_args.args[2])
+    def test_git_backend_preserves_http_error(self):
+        request = Mock(headers={}, command="GET")
+        response = b"Status: 404 Not Found\r\nContent-Type: text/plain\r\n\r\nmissing"
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(stdout=response)):
+            server.Github.backend(request, server.urlsplit("/missing"), b"")
+        self.assertEqual(request.send.call_args.args[:2], (404, b"missing"))
+        self.assertNotIn("Status", dict(request.send.call_args.args[2]))
 
-    def test_existing_branch_must_advance_from_expected_tip(self):
-        before = "b" * 40
-        with patch.object(probe, "tip", side_effect=[before, self.sha]), patch.object(
-                probe, "run", side_effect=[b"", b"", b"[]", json.dumps(self.pr)]) as run:
-            self.assertEqual(self.publish(before), 4)
-            ancestry, push, lookup, create = run.call_args_list
-            self.assertEqual(ancestry.args, ("git", "merge-base", "--is-ancestor", before, self.sha))
-            self.assertIn("--force-with-lease=refs/heads/probe-topic:" + before, push.args)
-            self.assertIn("base=main", lookup.args[2])
-            self.assertEqual(create.args, ("gh", "api", probe.PULLS, "-f", "head=" + self.branch,
-                                           "-f", "base=main", "-f", "title=Offline fixture"))
+    def test_literal_substitution_must_change_but_basic_must_stay_masked(self):
+        github = SimpleNamespace(token="synthetic", attempts=[("fixture", "masked")],
+                                 other=[("/direct", "masked"), ("/redirected", "masked")])
+        for mode, other, literal in (("api-only", "candidate", "masked"), ("candidate", "api-only", github.token)):
+            github.literal = [literal]
+            server.verify_transport(mode, github)
+            with self.assertRaisesRegex(AssertionError, "literal"):
+                server.verify_transport(other, github)
+        github.attempts = [("fixture", github.token)]
+        with self.assertRaisesRegex(AssertionError, "Basic"):
+            server.verify_transport("candidate", github)
+
+    def test_model_requires_one_exact_result_and_no_credential_anywhere(self):
+        outcome = "rejected-git-authentication-failed"
+        text = dict(type="text", text=outcome)
+        for content, extra, valid in (
+            (outcome + "\n", "", True), ([text], "", True),
+            (outcome + "\nextra", "", False), ([text, text], "", False),
+            (outcome + "\nsynthetic", "", False), (outcome, "synthetic", False),
+        ):
+            with self.subTest(content=content, extra=extra):
+                result = dict(type="tool_result", tool_use_id="toolu_publish", content=content)
+                body = json.dumps(dict(model="fixture", system=extra,
+                                       messages=[dict(role="user", content=[result])])).encode()
+                stream = BytesIO(b"POST /v1/messages HTTP/1.0\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                state = SimpleNamespace(token="synthetic", calls=1, result=None, failed=False)
+                server.Model(Mock(**{"makefile.return_value": stream}), ("127.0.0.1", 1), state)
+                self.assertEqual(state.failed, not valid)
+                self.assertEqual(state.result, outcome if valid else None)

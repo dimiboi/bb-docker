@@ -425,7 +425,6 @@ def full_lifecycle(vm, revision):
     vm.script("check")
     vm.worker_check(revision)
     vm.claude_check(revision)
-    vm.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_publishing.py", vm.worker()]))
     # The normal enrollment user can update the existing machine but
     # cannot create a directory for another controller.
     attempt = vm.ssh(f"docker exec -u box {base.container} mkdir /home/box/.bb-machines/unknown-1234",
@@ -517,6 +516,8 @@ def full_lifecycle(vm, revision):
     vm.script("check", "persist")
     vm.script("check")
     vm.worker_check(revision)
+    vm.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_publishing.py",
+                       restored.container]))
 
 
 def e2e(revision, *, full=False):

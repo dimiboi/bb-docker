@@ -1,27 +1,62 @@
 """Loopback-only Git smart HTTP, GitHub API and Claude model fixtures."""
 import base64
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import parse_headers
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
 import ssl
 import subprocess
 import sys
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
-sys.path.insert(0, str(Path(__file__).parent))
-from claude_responder import encode_events
-from publish_probe import publish, run, REPO, PULLS
+if __package__:
+    from .claude_responder import encode_events, tool_output
+    from .publish_probe import push, run, REPO
+else:
+    sys.path.insert(0, str(Path(__file__).parent))
+    from claude_responder import encode_events, tool_output
+    from publish_probe import push, run, REPO
+
+
+TOOL_ID = "toolu_publish"
+EXPECTED = "rejected-git-authentication-failed"
+
+
+class FixtureServer(HTTPServer):
+    failed = False
+
+    def handle_error(self, request, client_address):
+        # Handler exceptions may contain credentials. Report failure in check().
+        self.failed = True
 
 
 class Silent(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def send_error(self, code, message=None, explain=None):
+        self.server.failed = True
+        self.send(code)
+
+    def read_body(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length < 0 or self.headers.get("Transfer-Encoding") is not None:
+            raise ValueError("Invalid fixture request framing")
+        body = self.rfile.read(length)
+        if len(body) != length:
+            raise ValueError("Incomplete fixture request body")
+        return body
+
+    def contains_token(self, body):
+        token = self.server.token
+        return (token in self.requestline or token in unquote(self.path)
+                or token in str(self.headers) or token.encode() in body)
 
     def send(self, code, payload=b"", headers=()):
         self.send_response(code)
@@ -35,14 +70,14 @@ class Silent(BaseHTTPRequestHandler):
 class Github(Silent):
     def do_GET(self):
         target = urlsplit(self.path)
-        host = self.headers["Host"].split(":")[0]
+        host = self.headers["Host"].split(":")[0].lower()
         auth = self.headers.get("Authorization", "")
         probe = self.headers.get("X-Probe", "")
-        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = self.read_body()
         if host == "other.test":
-            self.server.other.append((target.path, probe))
-            if auth or self.server.token in str(self.headers) or self.server.token.encode() in body:
-                self.server.leaked = True
+            if "Authorization" in self.headers or self.contains_token(body):
+                return self.send_error(400)
+            self.server.other.append((self.path, probe))
             return self.send(200)
         if host == "api.github.com":
             if target.path == "/redirect":
@@ -54,17 +89,10 @@ class Github(Silent):
             if target.path == "/user":
                 self.server.user = True
                 return self.send(200, b'{"login":"fixture"}')
-            if target.path == "/" + PULLS:
-                if self.command == "POST":
-                    request = json.loads(body)
-                    assert request["base"] == "main" and request["head"] == "probe-control"
-                    self.server.created += 1
-                sha = run("git", "-C", str(self.server.repo), "rev-parse", "refs/heads/probe-control").decode()
-                pr = dict(number=1, head=dict(ref="probe-control", sha=sha))
-                if self.command == "POST":
-                    return self.send(201, json.dumps(pr).encode())
-                return self.send(200, json.dumps([pr] if self.server.created else []).encode())
             return self.send(404)
+        if host == "github.com" and self.path == "/literal":
+            self.server.literal.append(probe)
+            return self.send(200)
         if host != "github.com" or not target.path.startswith("/" + REPO + ".git/"):
             return self.send(404)
         if "git-receive-pack" in self.path:
@@ -85,29 +113,32 @@ class Github(Silent):
                    CONTENT_LENGTH=str(len(body)))
         raw = subprocess.run(["git", "http-backend"], input=body, capture_output=True,
                              env=env, check=True, timeout=15).stdout
-        headers, payload = raw.split(b"\r\n\r\n", 1)
-        self.send(200, payload, [line.split(": ", 1) for line in headers.decode().splitlines()])
-
-    def log_error(self, *args):
-        pass
+        response = BytesIO(raw)
+        headers = parse_headers(response)
+        status = int(headers.get("Status", "200").split()[0])
+        del headers["Status"], headers["Content-Length"]
+        self.send(status, response.read(), headers.items())
 
 
 class Model(Silent):
     def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        messages = body["messages"]
-        results = [b for m in messages if isinstance(m["content"], list)
-                   for b in m["content"] if b.get("tool_use_id") == "toolu_publish"]
-        if not results:
+        raw = self.read_body()
+        if self.contains_token(raw):
+            return self.send_error(400)
+        body = json.loads(raw)
+        if self.server.token in json.dumps(body):
+            return self.send_error(400)
+        outcome = tool_output(body["messages"], TOOL_ID)
+        if outcome is None:
+            if self.server.calls:
+                return self.send_error(400)
             self.server.calls += 1
-            payload = encode_events(body["model"], tool_id="toolu_publish",
+            payload = encode_events(body["model"], tool_id=TOOL_ID,
                                     command="python3 -I /opt/publish_probe.py")
         else:
-            result = results[0]["content"]
-            if isinstance(result, list):
-                result = result[0].get("text", "")
-            self.server.result = result.strip()
-            self.server.error = results[0].get("is_error", False)
+            if self.server.calls != 1 or self.server.result is not None or outcome != EXPECTED:
+                return self.send_error(400)
+            self.server.result = outcome
             payload = encode_events(body["model"], text="fixture-finished")
         self.send(200, payload, [("Content-Type", "text/event-stream")])
 
@@ -129,15 +160,26 @@ def tls(server, root):
     return str(ca)
 
 
+def verify_transport(mode, github):
+    assert mode in {"api-only", "candidate"}
+    assert [target for target, _ in github.other] == ["/direct", "/redirected"]
+    placeholder = github.other[0][1]
+    assert placeholder and github.other[1][1] == placeholder and github.token not in placeholder
+    expected_literal = github.token if mode == "candidate" else placeholder
+    assert github.literal == [expected_literal], "Unexpected literal header substitution"
+    assert github.attempts == [("fixture", placeholder)], "Re-evaluate Git Basic substitution support"
+
+
 def check(mode, github, model):
     root = Path.home() / "github-fixture"
     root.mkdir()
     github.root = root
     github.repo = root / (REPO + ".git")
     github.token = secrets.token_hex(24)
-    github.created, github.attempts, github.other = 0, [], []
-    github.user = github.redirect = github.leaked = github.invalid_auth = False
-    model.calls, model.result, model.error = 0, "", True
+    github.attempts, github.other, github.literal = [], [], []
+    github.user = github.redirect = github.invalid_auth = False
+    model.token = github.token
+    model.calls, model.result = 0, None
     cert = tls(github, root)
     for server in (github, model):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -158,11 +200,10 @@ def check(mode, github, model):
 
     # Confirm the synthetic server, helper, permissions and exact Git object
     # independently of the provider. This container has no external route.
-    for _ in range(2):
-        assert publish("probe-control", sha, None, (REPO, "probe-control", sha)) == 1
-    assert github.created == 1 and github.attempts
+    push("probe-control", sha)
+    assert github.attempts and not github.failed, "Authenticated Git control failed"
     github.attempts.clear()
-    print(mode, "HTTPS Git push, remote SHA and single PR control passed")
+    print(mode, "HTTPS Git push and remote SHA control passed")
 
     env = dict(os.environ, ANTHROPIC_BASE_URL=f"http://127.0.0.1:{model.server_port}",
                ANTHROPIC_API_KEY="synthetic", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
@@ -173,29 +214,19 @@ def check(mode, github, model):
                              "--no-session-persistence", "--tools", "Bash", "--allowedTools", "Bash",
                              "--max-turns", "2", "-p", "Run the local publication probe"],
                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=100)
-    assert github.token.encode() not in result.stdout + result.stderr and not github.leaked
+    assert github.token.encode() not in result.stdout + result.stderr, "Credential in Claude output"
     progress = Path("progress").read_text() if Path("progress").exists() else "missing"
-    outcome = Path("outcome").read_text() if Path("outcome").exists() else "missing"
-    assert progress in {"start", "helper", "api", "direct", "redirect", "git", "missing"}
-    assert re.fullmatch("rejected-[a-z0-9-]+|published|missing", outcome)
-    print(mode, "stage", progress, "outcome", outcome, "API", github.user,
+    assert progress in {"start", "helper", "api", "direct", "redirect", "literal", "git", "missing"}
+    print(mode, "stage", progress, "API", github.user,
           "invalid auth", github.invalid_auth, "redirect", github.redirect,
-          "other-host requests", len(github.other), "Basic attempts", len(github.attempts))
-    if model.error or outcome not in model.result.splitlines():
-        print(mode, "Claude status", result.returncode, "calls", model.calls, "error", model.error,
-              "signals", [word for word in ("permission", "stopiteration", "oserror", "timeout",
-                                           "no such file", "traceback", "sandbox", "not allowed",
-                                           "denied", "blocked", "failed") if word in model.result.lower()])
-        raise SystemExit("Expected a single successful tool call reporting the probe outcome")
-    assert result.returncode == 0 and model.calls == 1 and b"fixture-finished" in result.stdout
-    assert github.user and github.redirect and github.created == 1
-    assert [path for path, _ in github.other] == ["/direct", "/redirected"]
-    placeholder = github.other[0][1]
-    assert placeholder and github.other[1][1] == placeholder and placeholder != github.token
-    assert progress == "git" and outcome == "rejected-git-authentication-failed"
-    assert github.attempts == [("fixture", placeholder)], "Re-evaluate Git Basic substitution support"
+          "other-host requests", len(github.other), "literal requests", len(github.literal),
+          "Basic attempts", len(github.attempts))
+    assert not github.failed and github.user and github.redirect and not github.invalid_auth
+    verify_transport(mode, github)
+    assert not model.failed and model.result == EXPECTED, "Expected exactly one Git authentication failure"
+    assert progress == "git" and result.returncode == 0 and model.calls == 1 and b"fixture-finished" in result.stdout
     assert not run("git", "-C", str(github.repo), "branch", "--list", "probe-sandbox")
-    print(mode, "API substitution verified, Git Basic carried only the masked value, no cross-host leak")
+    print(mode, "API and literal header verified, Git Basic carried only the masked value, no cross-host leak")
 
 
 if __name__ == "__main__":
@@ -205,5 +236,5 @@ if __name__ == "__main__":
     assert Path("/etc/bb-sandbox-canary").read_text().strip() == "synthetic"
     assert os.getuid() != 0
     os.umask(0o077)
-    with ThreadingHTTPServer(("127.0.0.1", 443), Github) as service, ThreadingHTTPServer(("127.0.0.1", 0), Model) as responder:
+    with FixtureServer(("127.0.0.1", 443), Github) as service, FixtureServer(("127.0.0.1", 0), Model) as responder:
         check(sys.argv[1], service, responder)

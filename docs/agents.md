@@ -164,8 +164,8 @@ The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and
 
 ## Publishing with a masked GitHub login
 
-Claude can use the masked login for GitHub API calls. A successful `gh api user` does not verify Git transport. Git's HTTPS helper sends HTTP Basic credentials, so a push can be rejected even when the API works. See the [transport check and proposed publisher](security.md#git-https-publication).
+Claude's credential mask substitutes the token only at `api.github.com`. Use `gh api user` to check API authentication. Git over HTTPS encodes the masked value in HTTP Basic and can still fail authentication. See the [Git HTTPS transport check](security.md#git-https-publication).
 
-Before publication, record the authorized repository, branch, expected remote tip (or absence), commit and operation. Check the existing PR and remote state. Use an already authorized publisher with verified Git access. If Claude cannot push, hand off the reviewed commit and requested operation to that publisher. Do not copy tokens or switch off the sandbox. Report an authentication failure once and wait for the missing prerequisite to change.
+Before publication, record the authorized repository, branch, expected remote tip (or absence), full commit SHA and operation. Check the existing PR and remote state. If Claude cannot push, hand off the reviewed commit and requested operation to an already authorized publisher with verified Git access. Keep credentials private and the sandbox active. Report an authentication failure once and wait for the missing prerequisite to change.
 
-A matching remote SHA needs no push. For a changed tip stop and review the new state. After any push, independently verify the remote SHA before opening or updating one PR against `main`. Stop at human review.
+A matching remote SHA needs no push. For a changed tip, stop and review the new state. After any push, independently verify the remote SHA before opening or updating one PR against `main`. Stop at human review. Before granting additional write access, enforce GitHub branch protection and restrict merge access to humans. A human must approve and manually merge every PR.

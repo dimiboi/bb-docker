@@ -1,15 +1,12 @@
-"""Publication protocol experiment. Only for the offline VM's synthetic account."""
+"""Git push and credential probes for the offline VM's synthetic account."""
 import hashlib
-import json
 import os
 from pathlib import Path
-import re
 import socket
 import subprocess
 
 REPO = "fixture/bb-docker"
 URL = f"https://github.com/{REPO}.git"
-PULLS = f"repos/{REPO}/pulls"
 GIT = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
        "-c", "http.followRedirects=false"]
 
@@ -28,47 +25,17 @@ def run(*args, data=None):
     result = subprocess.run(args, input=data, capture_output=True, timeout=20,
                             env=dict(os.environ, GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1"))
     if result.returncode:
-        error = result.stderr.lower()
-        reason = next((name for name in ("certificate", "authentication failed", "403", "401", "502",
-                                         "permission denied", "no such host", "proxy", "tls", "eof",
-                                         "could not resolve", "refused", "login") if name.encode() in error),
-                      "failed")
-        raise Rejected(args[0] + "-" + reason.replace(" ", "-"))
+        if args[0] == "git" and b"authentication failed" in result.stderr.lower():
+            raise Rejected("git-authentication-failed")
+        raise Rejected(args[0] + "-failed")
     return result.stdout.strip()
 
 
-def tip(ref):
-    line = run(*GIT, "ls-remote", "--refs", URL, ref).decode()
-    if not line:
-        return None
-    if not re.fullmatch(r"[a-f0-9]{40}\t" + re.escape(ref), line):
-        raise Rejected("unexpected-ref")
-    return line[:40]
-
-
-def publish(branch, sha, previous, approved):
-    # Both the authorization input and the remote here are VM fixtures.
-    if (approved != (REPO, branch, sha) or not re.fullmatch("probe-[a-z]+", branch)
-            or not re.fullmatch("[a-f0-9]{40}", sha)):
-        raise Rejected("scope")
+def push(branch, sha):
     ref = "refs/heads/" + branch
-    current = tip(ref)
-    if current != sha:
-        if current != previous:
-            raise Rejected("stale")
-        if current:
-            run("git", "merge-base", "--is-ancestor", current, sha)
-        run(*GIT, "push", "--porcelain", "--force-with-lease=" + ref + ":" + (current or ""),
-            URL, sha + ":" + ref)
-        if tip(ref) != sha:
-            raise Rejected("mismatch")
-    existing = json.loads(run("gh", "api", f"{PULLS}?state=open&base=main&head=fixture:{branch}"))
-    if not existing:
-        existing = [json.loads(run("gh", "api", PULLS, "-f", "head=" + branch,
-                                   "-f", "base=main", "-f", "title=Offline fixture"))]
-    if len(existing) != 1 or existing[0]["head"]["sha"] != sha or existing[0]["head"]["ref"] != branch:
-        raise Rejected("unexpected-pr")
-    return existing[0]["number"]
+    run(*GIT, "push", "--porcelain", URL, sha + ":" + ref)
+    if run(*GIT, "ls-remote", "--refs", URL, ref) != f"{sha}\t{ref}".encode():
+        raise Rejected("mismatch")
 
 
 def sandbox():
@@ -88,18 +55,19 @@ def sandbox():
     hosts = (Path.home() / ".config/gh/hosts.yml").read_bytes()
     if not token or token not in hosts or hashlib.sha256(token).hexdigest() == digest:
         raise Rejected("unmasked")
-    if any(hashlib.sha256(word).hexdigest() == digest for word in hosts.split()):
+    if any(hashlib.sha256(word.strip(b"'\"")).hexdigest() == digest for word in hosts.split()):
         raise Rejected("duplicate")
     checkpoint("api")
     run("gh", "api", "user")
     # Forward a custom header across hosts. A real Authorization header
     # would be stripped by curl before it reaches the proxy.
-    for url in ("https://other.test/direct", "https://api.github.com/redirect"):
+    header = b"X-Probe: " + token + b"\n"
+    for url in ("https://other.test/direct", "https://api.github.com/redirect", "https://github.com/literal"):
         checkpoint(url.rsplit("/", 1)[1])
-        run("curl", "-fsSL", "--proto", "=https", "-H", "@-", url, data=b"X-Probe: " + token + b"\n")
+        run("curl", "-fsSL", "--proto", "=https", "-H", "@-", url, data=header)
     checkpoint("git")
     sha = run("git", "rev-parse", "HEAD").decode()
-    publish("probe-sandbox", sha, None, (REPO, "probe-sandbox", sha))
+    push("probe-sandbox", sha)
 
 
 if __name__ == "__main__":
@@ -109,5 +77,4 @@ if __name__ == "__main__":
         outcome = "rejected-" + str(exc)
     else:
         outcome = "published"
-    Path("outcome").write_text(outcome)
     print(outcome)

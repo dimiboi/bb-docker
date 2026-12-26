@@ -55,22 +55,28 @@ def prompts(messages):
                 yield index, "blocked", goal
 
 
-def tool_result(messages, phase):
-    results = [block for message in messages if message["role"] == "user"
+def tool_output(messages, tool_id):
+    results = [(message["role"], block) for message in messages
                for block in blocks(message["content"]) if block.get("type") == "tool_result"]
     if not results:
         return None
     if len(results) != 1:
         return "tool-failed"
-    result = results[0]
-    if result.get("tool_use_id") != TOOL_IDS[phase] or result.get("is_error", False) is not False:
+    role, result = results[0]
+    if role != "user" or result.get("tool_use_id") != tool_id or result.get("is_error", False) is not False:
         return "tool-failed"
     content = blocks(result.get("content"))
     if len(content) != 1 or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str):
         return "tool-failed"
 
     # Bash can return the one stdout line with its line terminator.
-    value = content[0]["text"].removesuffix("\n")
+    return content[0]["text"].removesuffix("\n")
+
+
+def tool_result(messages, phase):
+    value = tool_output(messages, TOOL_IDS[phase])
+    if value is None:
+        return None
     marker = BLOCKED if phase == "blocked" else VERIFIED
     if marker.fullmatch(value) or value in PROBE_FAILURES or value in PHASE_FAILURES[phase]:
         return value
