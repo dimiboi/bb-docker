@@ -136,9 +136,3 @@ Keep server data, CA keys, provider logins, environment dumps, machine snapshots
 - Cold-boot recovery was tested in a VM, not on the reference host.
 - Commands can see other processes in the worker. See [process visibility](#process-visibility).
 - The policies were tested with specific provider versions. Provider upgrades can change sandbox behavior.
-
-## Git HTTPS publication
-
-The worker limits [credential substitution](https://code.claude.com/docs/en/settings-reference#sandbox-credentials-files) to `api.github.com`. Git's HTTPS helper returns the masked placeholder. Git combines it with the username and Base64-encodes the pair for HTTP Basic. The [runtime looks for literal placeholders in header text](https://github.com/anthropics/sandbox-runtime/blob/47408b1994099a3c42dbb849e95d225dbfabaf2b/src/sandbox/credential-sentinel.ts#L199-L245), so adding a host alone cannot fix [this failure](https://github.com/anthropics/claude-code/issues/95752). The [offline transport check](vm.md#github-transport-check) compares literal and Basic headers on the same host.
-
-Hand off the reviewed commit and requested operation to an already authorized publisher with verified Git access. Before granting additional GitHub write access, enforce branch protection on `main` and other protected release refs in GitHub. Require human approval and manual merge, block direct pushes and prevent automated publishing identities from bypassing those rules or merging. See [publishing with a masked GitHub login](agents.md#publishing-with-a-masked-github-login).

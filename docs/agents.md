@@ -161,11 +161,3 @@ After setup or upgrades, select the self-hosted server and start fresh Codex and
 Use synthetic credentials in an isolated test worker to check masking. Never print real login files, environment dumps or request headers.
 
 The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. On ARM64, the standalone sandboxed Chromium worker check passed. Use an attached sandboxed browser for untrusted pages. The fast VM suite skips fresh procfs, provider policies, token masking and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.
-
-## Publishing with a masked GitHub login
-
-Claude's credential mask substitutes the token only at `api.github.com`. Use `gh api user` to check API authentication. Git over HTTPS encodes the masked value in HTTP Basic and can still fail authentication. See the [Git HTTPS transport check](security.md#git-https-publication).
-
-Before publication, record the authorized repository, branch, expected remote tip (or absence), full commit SHA and operation. Check the existing PR and remote state. If Claude cannot push, hand off the reviewed commit and requested operation to an already authorized publisher with verified Git access. Keep credentials private and the sandbox active. Report an authentication failure once and wait for the missing prerequisite to change.
-
-A matching remote SHA needs no push. For a changed tip, stop and review the new state. After any push, independently verify the remote SHA before opening or updating one PR against `main`. Stop at human review. Before granting additional write access, enforce GitHub branch protection and restrict merge access to humans. A human must approve and manually merge every PR.
