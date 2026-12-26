@@ -214,19 +214,36 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(controller.converge(ROOT, machine_id=worker["id"], apply=True))
         self.assertEqual(self.writes, [("bb", "concurrency-limit", "host", "host_new", "4")])
 
-    def test_matching_worker_override_survives_other_host_and_idle_drift(self):
+    def test_unrelated_overrides_are_not_drift(self):
+        self.converge(apply=True)
+        self.writes.clear()
+        self.concurrency["hostOverrides"].append({"hostId": "host_other", "limit": 1})
+        self.concurrency["hosts"].append(
+            {"id": "host_other", "automaticLimit": 8, "effectiveLimit": 1, "override": 1})
+        self.assertFalse(self.converge())
+        self.assertFalse(self.converge(status=True))
+        self.assertFalse(self.converge(apply=True))
+        self.assertEqual(self.writes, [])
+
+    def test_worker_repair_preserves_unrelated_overrides(self):
+        self.concurrency["hostOverrides"].append({"hostId": "host_offline", "limit": 2})
+        self.converge(apply=True)
+        self.assertCountEqual(self.concurrency["hostOverrides"], [
+            {"hostId": "host_fixture", "limit": 4},
+            {"hostId": "host_offline", "limit": 2},
+        ])
+        self.assertFalse(self.converge(status=True))
+
+    def test_idle_timeout_drift_is_repaired_independently(self):
         self.converge(apply=True)
         self.writes.clear()
         self.settings["idleProviderSessionTimeoutMinutes"] = 30
-        self.concurrency["hostOverrides"].append({"hostId": "host_other", "limit": 4})
-        with self.assertRaisesRegex(RuntimeError, r"drift.*idleProviderSessionTimeoutMinutes.*host_other"):
+        with self.assertRaisesRegex(RuntimeError, r"drift.*idleProviderSessionTimeoutMinutes"):
             self.converge(status=True)
         self.assertTrue(self.converge(apply=True))
         self.assertEqual(self.writes, [
             ("bb", "settings", "general", "idleProviderSessionTimeoutMinutes", "10"),
-            ("bb", "concurrency-limit", "host", "host_other", "auto"),
         ])
-        self.assertEqual(self.concurrency["hostOverrides"], [{"hostId": "host_fixture", "limit": 4}])
         self.assertFalse(self.converge(status=True))
 
     def test_global_drift_does_not_rewrite_worker(self):

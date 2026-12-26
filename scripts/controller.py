@@ -331,17 +331,13 @@ def _changes(config, body, machine_id):
     if global_limit != wanted_global:
         changes["concurrency-global"] = (
             "concurrency-limit", "global", str(wanted_global))
-    # Before first enrollment we cannot distinguish the worker from other hosts.
+    # Only the enrolled worker's override belongs to this deployment.
     if machine_id:
         if limits.get(machine_id) != wanted_global:
             changes["concurrency-host:" + machine_id] = (
                 "concurrency-limit", "host", machine_id, str(wanted_global))
         elif global_limit == wanted_global and effective.get(machine_id) != wanted_global:
             raise RuntimeError("BB concurrency drift: unexpected effective worker limit")
-        for host_id in limits:
-            if host_id != machine_id:
-                changes["concurrency-host:" + host_id] = (
-                    "concurrency-limit", "host", host_id, "auto")
     return changes
 
 

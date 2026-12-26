@@ -55,7 +55,7 @@ Deployment SHALL seed the declared Claude launcher and verify its machine enviro
 
 ### Requirement: Managed worker concurrency matches the global limit
 
-Deployment SHALL set the declared global limit and the same explicit limit on the managed worker using the machine ID from BB Box enrollment. Other hosts SHALL use automatic limits. Status SHALL verify the global limit, managed override and effective worker limit.
+Deployment SHALL set the declared global limit and the same explicit limit on the managed worker using the machine ID from BB Box enrollment. Status SHALL verify the global limit, managed override and effective worker limit.
 
 #### Scenario: The managed worker has fewer processors than turn slots
 
@@ -65,5 +65,6 @@ Deployment SHALL set the declared global limit and the same explicit limit on th
 
 #### Scenario: Another host has an override
 
-- **WHEN** the worker override matches and another host has an override
-- **THEN** deployment clears only the other override
+- **WHEN** another machine has a concurrency override
+- **THEN** plan and status SHALL ignore that override
+- **AND** deployment SHALL preserve it even when correcting the managed worker's limit
