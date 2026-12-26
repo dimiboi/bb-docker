@@ -166,6 +166,9 @@ def check(mode, github, model):
                             env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=100)
     assert github.token.encode() not in result.stdout + result.stderr and not github.leaked
     if not re.fullmatch("rejected-[a-z0-9-]+|published", model.result):
+        print(mode, "Claude status", result.returncode, "calls", model.calls, "API", github.user,
+              "signals", [word for word in ("PermissionError", "StopIteration", "OSError", "TimeoutExpired",
+                                           "FileNotFoundError", "Traceback") if word in model.result])
         raise SystemExit("Expected a single fixed publication outcome")
     print(mode, model.result, "API", github.user, "redirect", github.redirect,
           "other-host requests", len(github.other), "Basic attempts", len(github.attempts))
@@ -181,7 +184,8 @@ def check(mode, github, model):
 
 
 if __name__ == "__main__":
-    assert {name for _, name in socket.if_nameindex()} == {"lo"}
+    if sys.flags.optimize or {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise SystemExit("Requires isolation and assertions enabled")
     assert all(socket.gethostbyname(host) == "127.0.0.1" for host in ("github.com", "api.github.com", "other.test"))
     assert Path("/etc/bb-sandbox-canary").read_text().strip() == "synthetic"
     assert os.getuid() != 0

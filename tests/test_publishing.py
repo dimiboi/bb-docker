@@ -77,4 +77,5 @@ class PublishingTests(unittest.TestCase):
             self.assertEqual(ancestry.args, ("git", "merge-base", "--is-ancestor", before, self.sha))
             self.assertIn("--force-with-lease=refs/heads/probe-topic:" + before, push.args)
             self.assertIn("base=main", lookup.args[2])
-            self.assertEqual(json.loads(create.kwargs["data"])["head"], self.branch)
+            self.assertEqual(create.args, ("gh", "api", probe.PULLS, "-f", "head=" + self.branch,
+                                           "-f", "base=main", "-f", "title=Offline fixture"))

@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import socket
 import subprocess
-import sys
 
 REPO = "fixture/bb-docker"
 URL = f"https://github.com/{REPO}.git"
@@ -60,8 +59,8 @@ def publish(branch, sha, previous, approved):
             raise Rejected("mismatch")
     existing = json.loads(run("gh", "api", f"{PULLS}?state=open&base=main&head=fixture:{branch}"))
     if not existing:
-        existing = [json.loads(run("gh", "api", PULLS, "--input", "-", data=json.dumps(
-            dict(head=branch, base="main", title="Offline fixture")).encode()))]
+        existing = [json.loads(run("gh", "api", PULLS, "-f", "head=" + branch,
+                                   "-f", "base=main", "-f", "title=Offline fixture"))]
     if len(existing) != 1 or existing[0]["head"]["sha"] != sha or existing[0]["head"]["ref"] != branch:
         raise Rejected("unexpected-pr")
     return existing[0]["number"]
