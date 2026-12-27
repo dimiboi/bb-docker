@@ -28,6 +28,7 @@
 !/tests/test_box.py
 !/tests/test_controller.py
 !/tests/test_image.py
+!/tests/test_worker_openspec.py
 !/tests/test_migrate.py
 !/worker/Dockerfile
 !/worker/build.sh

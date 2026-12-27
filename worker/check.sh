@@ -67,6 +67,7 @@ case "$(readlink -f "$HOME/.local/bin/node")" in
     "$HOME/.local/share/fnm"/*) echo "Node uses the unmanaged home fnm copy" >&2; exit 1 ;;
 esac
 test "$(node --version)" = v26.15.1
+test "$(fnm current)" = v26.15.1
 test "$(npm --version)" != ""
 test "$(npm config get prefix)" = /home/box/.npm-global
 test "$(npm config get globalconfig)" = /opt/fnm/node-versions/v26.15.1/installation/etc/npmrc
@@ -87,10 +88,9 @@ printf "%s\n" "$list" | grep -Eq "v26.15.1.*default|default.*v26.15.1"
 '
 
 test "$(/usr/local/bin/openspec --version)" = 2.3.0
-visible_openspec=$(command -v openspec || true)
-if [[ -n $visible_openspec && $visible_openspec != /usr/local/bin/openspec ]]; then
-    version=$("$visible_openspec" --version 2>/dev/null || echo unavailable)
-    echo "Reported OpenSpec shadow at $visible_openspec ($version); authoritative binary is /usr/local/bin/openspec" >&2
+visible_openspec=$(command -v openspec)
+if [[ $(readlink -f -- "$visible_openspec") != /usr/local/bin/openspec ]]; then
+    echo "Bare openspec resolves to $visible_openspec. Use /usr/local/bin/openspec for the managed CLI." >&2
 fi
 skills=/usr/local/share/openspec/skills
 for skill in openspec openspec-{propose,explore,new-change,continue-change,apply-change,update-change,sync-specs,archive-change,verify-change}; do

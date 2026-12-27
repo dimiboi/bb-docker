@@ -13,7 +13,7 @@ On managed deployments, `just status` reports the controller, BB Box revision, w
 ```sh
 docker exec -u box "$worker" sh -ec '
   export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"
-  for tool in bb codex claude pi gh git node bwrap socat; do
+  for tool in bb codex claude pi gh git node fnm openspec bwrap socat; do
     command -v "$tool" || echo "Missing $tool"
   done
 '
@@ -27,20 +27,28 @@ The [worker build](../worker/prepare_build.py) seeds Claude Code 2.1.353 on both
 
 The worker keeps BB's host daemon and CLI on the image's bundled Node 24.21.0 at `/usr/local/bin/node`. `/usr/local/bin/fnm` is an image-owned wrapper that exports `FNM_DIR=/opt/fnm` and runs the pinned fnm 1.39.0 binary. The root-owned, read-only `/opt/fnm` installation contains pinned Node.js v26.15.1 with the default alias. Agents resolve Node 26 through the managed `$HOME/.local/bin/{node,npm,npx}` symlinks first on the agent PATH; `/etc/profile.d/fnm.sh` also helps login shells. This does not change the Node 24 runtime used by the BB daemon or CLI.
 
-Node 26 uses an image-owned npmrc that keeps the global prefix at `/home/box/.npm-global`, so existing `pi` and OpenSpec installations remain visible. Agents cannot install or change Node versions in `/opt/fnm`; rebuild the image for runtime upgrades. An unmanaged user copy under `/home/box/.local/share/fnm` or a user-owned file in `/home/box/.local/bin` is preserved and reported by the worker check without overwriting it. No runtime installation or network access is needed at container start.
+In a fresh agent shell, `fnm current` and `node --version` should both print `v26.15.1`. When the shell has no fnm session, the wrapper uses the image's default alias for `fnm current`. A shell initialized with `fnm env` keeps its own selection.
+
+Node 26 uses an image-owned npmrc that keeps the global prefix at `/home/box/.npm-global`, so existing `pi` and OpenSpec installations remain visible. Agents cannot install or change Node versions in `/opt/fnm`. Rebuild the image for runtime upgrades. The worker preserves existing user copies of fnm and Node tools. No runtime installation or network access is needed at container start.
 
 Sign in interactively as `box` using each provider you intend to use. Examples include `codex login --device-auth` when enabled for the account, `claude` followed by `/login`, and `pi` followed by `/login`. For GitHub use `gh auth login` and choose the narrowest account permissions that support the job. Keep secrets out of images, Compose, prompts and shell history.
 
 ## OpenSpec and Chrome
 
-The managed image provides OpenSpec 2.3.0 at `/usr/local/bin/openspec`. The build generates ten skills under `/usr/local/share/openspec/skills`. Startup links missing entries into `~/.agents/skills` and `~/.claude/skills` as `box`. Existing personal files take precedence. Check for stale copies after migrating. From the deployed `current/` directory, run `docker exec -i -u box "$worker" bash -s < worker/check.sh` to check the actual binaries, skills, policies and sandboxed browser.
+The managed image provides OpenSpec 2.3.0 at `/usr/local/bin/openspec`. The build generates ten skills under `/usr/local/share/openspec/skills`. Startup links missing entries into `~/.agents/skills` and `~/.claude/skills` as `box`. Existing personal skills take precedence.
+
+An older standalone installation can take precedence over the image on PATH. At startup, [the worker](../worker/link-tools.sh) recognizes the standalone Linux x64 OpenSpec 2.3.0 executable by checksum. It saves that exact `~/.local/bin/openspec` as `openspec.bbbox-legacy` alongside it and links the original path to the managed launcher. It leaves other executables, symlinks and existing backups alone.
+
+Check `readlink -f "$(command -v openspec)"` in an agent shell. If another installation takes precedence, use `/usr/local/bin/openspec` for the pinned CLI. From the deployed `current/` directory, run `docker exec -i -u box "$worker" bash -s < worker/check.sh` to check the actual binaries, skills, policies and sandboxed browser.
 
 ### Browser Automation on the NAS
 
-The managed controller enables Browser Automation and publishes the [routing instructions](../config/worker-agents.md). For trusted pages, use the stock local headless backend on the enrolled `dev-box` worker. No desktop is required. From a thread on the NAS controller, open a session, use its returned ID and close it when finished.
+The managed controller enables Browser Automation and publishes the [routing instructions](../config/worker-agents.md). For trusted pages without an attached desktop, use the current thread's host ID from `.thread.environment.hostId` in `bb status --json`. This still works after a machine rename. If the thread has no host, ask which machine to use. Honor an explicit target and stop if it is unavailable.
+
+Replace `<host-id>` with the selected ID and `<session-id>` with the ID returned by `open`. Close the session when finished.
 
 ```sh
-bb browser-automation open --backend local --headless --machine dev-box --json
+bb browser-automation open --backend local --headless --machine <host-id> --json
 bb browser-automation run <session-id> --script 'const p = await browser.getPage("main"); await p.goto("data:text/html,<h1>Browser ready</h1>"); await p.snapshot()' --json
 bb browser-automation close <session-id> --json
 ```
@@ -147,7 +155,9 @@ The two search-enabled configurations allowed searches without confirmation. Que
 
 ## Check the result
 
-To check model discovery for Pi, run `docker exec bb bb provider models pi --machine dev-box` or substitute the relevant provider ID.
+To check model discovery for Pi, run `docker exec bb bb provider models pi --machine <host-id>` with the worker ID from `docker exec bb bb machine list`. Substitute the relevant provider ID to check another provider.
+
+On Ubuntu 24.04, sandboxed `ps` can fail with `fatal library error, lookup self`. See the [known issue and PID check](security.md#known-issue-with-ps-on-ubuntu-2404).
 
 After setup or upgrades, select the self-hosted server and start fresh Codex and Claude Code threads in Auto on the worker. Use a disposable checkout. Run these checks through the agent's usual shell tool. A worker terminal lacks the session relay settings. Report only pass or fail and note any approval prompts.
 

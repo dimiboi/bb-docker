@@ -340,6 +340,28 @@ class WorkerImageTests(unittest.TestCase):
         self.assertIn("/opt/fnm/aliases/default/bin/$tool", links)
         self.assertIn("Preserving existing", links)
 
+    def test_fnm_only_supplies_a_default_for_current_in_uninitialized_shells(self):
+        # Observe the environment passed to fnm. The full VM runs the real binary.
+        script = (ROOT / "worker/fnm-node.sh").read_text()
+        wrapper = script.split("<<'WRAPPER'\n", 1)[1].split("\nWRAPPER\n", 1)[0]
+        stub = self.root / "fnm"
+        stub.write_text('#!/bin/sh\necho "$FNM_MULTISHELL_PATH"\n')
+        stub.chmod(0o755)
+        wrapper = wrapper.replace("/opt/fnm/bin/fnm", '"$HOME/fnm"')
+        for command, active, expected in (
+            ("current", None, "/opt/fnm/aliases/default"),
+            ("current", "", "/opt/fnm/aliases/default"),
+            ("current", "/session", "/session"),
+            ("use", None, ""),
+        ):
+            env = {"HOME": str(self.root), "PATH": "/usr/bin:/bin"}
+            if active is not None:
+                env["FNM_MULTISHELL_PATH"] = active
+            with self.subTest(command=command, active=active):
+                result = subprocess.check_output(["sh", "-c", wrapper, "fnm", command],
+                                                 env=env, text=True)
+                self.assertEqual(result.strip(), expected)
+
     def test_build_requires_one_tag(self):
         for args in [(), ("",), ("--help",), ("first", "second")]:
             with self.subTest(args=args):

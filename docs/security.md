@@ -76,6 +76,21 @@ The providers therefore reuse the worker's procfs. A command keeps its own proce
 
 Keep secrets out of command-line arguments. This is specific to Docker. In Linux VMs and on Linux hosts outside Docker the providers mount a private procfs, and on macOS they use Seatbelt instead of Bubblewrap. Linux 7.2 adds a procfs mount option limited to the caller's processes. It could close this gap once Bubblewrap supports it, which was not tested.
 
+### Known issue with `ps` on Ubuntu 24.04
+
+In the NAS worker's Codex sandbox, Ubuntu 24.04's `procps` package
+(`2:4.0.4-4ubuntu3.3`) can exit with `fatal library error, lookup self` even
+for `ps --version`. The command's PID is local to its sandbox, while the
+inherited `/proc` uses worker PIDs. Looking up the local PID there can fail.
+Check the exit status before interpreting an empty process list.
+
+To confirm the mismatch in an affected shell, run
+`python3 -c 'import os; print(os.getpid(), open("/proc/self/stat").read().split()[0])'`.
+The first number is the sandbox PID and the second is the worker PID.
+Do not use worker PIDs to signal processes inside the sandbox. The issue
+does not require relaxing Docker's protections. Retest `ps -p $$ -o pid,comm`
+in an agent shell after a package or sandbox update.
+
 ## Why two AppArmor policies?
 
 There are two different kinds of nesting. Codex and Claude need to create Linux sandboxes for individual commands. A Docker daemon needs to create process, mount, network and other namespaces for complete containers. The latter requires more permissions. The development engine has its own policy so that its exceptions do not apply to the agent machine.
