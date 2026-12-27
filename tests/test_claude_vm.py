@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import subprocess
 import tempfile
 from threading import Thread
@@ -63,24 +64,17 @@ def evaluator_prompt(condition=GOAL):
 
 class EngineExampleTests(unittest.TestCase):
     def test_compose_setup_and_cleanup_require_verified_rootless_engine(self):
-        script = Path(__file__).resolve().parents[1] / "docs/engine-test/run.sh"
+        root = Path(__file__).resolve().parents[1]
+        script = root / "docs/engine-test/run.sh"
         fingerprint = hashlib.sha256(b"synthetic-engine").hexdigest()
         with tempfile.TemporaryDirectory() as tmp:
             docker = Path(tmp) / "docker"
-            docker.write_text("""#!/bin/sh
-case "$1" in
-  info)
-    test "$3" = '{{range .SecurityOptions}}{{if eq . "name=rootless"}}{{$.ID}}{{end}}{{end}}' || exit 2
-    printf '%s' "$OBSERVED"
-    exit "$STATUS" ;;
-  compose) echo "$2" ;;
-  *) exit 2 ;;
-esac
-""")
+            shutil.copyfile(root / "tests/fixtures/engine-docker.sh", docker)
             docker.chmod(0o700)
 
             def run(*args, observed=" synthetic-engine\n", status="0"):
-                env = dict(PATH=f"{tmp}:{os.environ['PATH']}", TMPDIR=tmp, OBSERVED=observed, STATUS=status)
+                env = dict(PATH=f"{tmp}:{os.environ['PATH']}", TMPDIR=tmp, OBSERVED=observed, STATUS=status,
+                           COMPOSE_FILE=str(root / "docker-compose.yaml"))
                 return subprocess.run(["sh", "-x", script, *args], env=env, capture_output=True, text=True)
 
             for result in (run(), run(" "), run(fingerprint, status="1"),

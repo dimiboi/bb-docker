@@ -18,6 +18,7 @@ trap 'rm -f "$work/Dockerfile" "$work/compose.yaml"; rmdir "$work"' EXIT
 cp Dockerfile compose.yaml "$work/"
 (
   cd "$work"
+  export COMPOSE_FILE="$PWD/compose.yaml"
   COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
   export COMPOSE_PROJECT_NAME
   trap 'docker compose down --rmi local' EXIT

@@ -133,8 +133,11 @@ class ClientTests(unittest.TestCase):
                    ".data-restore-old-12345678/.bb/bb.db"]
         private.extend(f"saved/20261223T142500Z-manual/{name}.tar.gz" for name in
                        ("worker-home", "engine-data", "data", "config", "engine", "releases", "images"))
+        private.extend(["saved/migrations/dev-box/receipt.json", "saved/migrations/dev-box/home-abc.tar",
+                        "saved/migrations/dev-box/.copy-abc", "saved/home-abc.tar", "saved/.copy-abc"])
         visible = ["scripts/new.py", "openspec/changes/example/design.md",
-                   ".deploy.env.example", "config/bb.env.example", "docs/.restore-example/guide.md"]
+                   ".deploy.env.example", "config/bb.env.example", "docs/.restore-example/guide.md",
+                   "saved/example.tar", "docs/home-setup.md"]
         ignored = subprocess.check_output(
             ["git", "check-ignore", "--no-index", *private, *visible], cwd=ROOT, text=True)
         self.assertEqual(ignored.splitlines(), private)
