@@ -61,6 +61,10 @@ test "$("$root/aliases/default/bin/node" --version)" = "v$node_version"
 cat >/usr/local/bin/fnm <<'WRAPPER'
 #!/bin/sh
 export FNM_DIR=/opt/fnm
+# fnm current needs an active link. Only this read uses the image default.
+if [ "${1:-}" = current ] && [ -z "${FNM_MULTISHELL_PATH:-}" ]; then
+    export FNM_MULTISHELL_PATH=/opt/fnm/aliases/default
+fi
 exec /opt/fnm/bin/fnm "$@"
 WRAPPER
 chmod 0755 /usr/local/bin/fnm

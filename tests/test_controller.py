@@ -51,8 +51,12 @@ class ControllerTests(unittest.TestCase):
     def test_browser_routes_are_explicit_and_untrusted_pages_require_sandbox(self):
         guidance = " ".join((ROOT / "config/worker-agents.md").read_text().split())
         self.assertIn("default to the stock headless backend", guidance)
-        self.assertIn("--backend local --headless --machine dev-box", guidance)
+        self.assertIn("without an explicit machine", guidance)
+        self.assertIn("`.thread.environment.hostId` from `bb status --json`", guidance)
+        self.assertIn("If BB cannot identify the host, ask the user to select a machine", guidance)
+        self.assertIn("--backend local --headless --machine <host-id>", guidance)
         self.assertIn("--backend desktop --machine <host-id> --desktop <instance-id>", guidance)
+        self.assertIn("Keep any explicitly requested browser mode or machine", guidance)
         self.assertIn("--no-sandbox", guidance)
         self.assertIn("For untrusted pages use a verified sandboxed browser", guidance)
 

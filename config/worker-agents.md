@@ -1,14 +1,17 @@
 ## Browser automation
 
-For trusted pages on the NAS, default to the stock headless backend on
-`dev-box` when no desktop is attached. Use
-`bb browser-automation open --backend local --headless --machine dev-box --json`.
+For trusted pages on the NAS, default to the stock headless backend when no
+desktop is attached. For headless sessions without an explicit machine, use
+the current thread's execution host ID (`.thread.environment.hostId` from
+`bb status --json`). If BB cannot identify the host, ask the user to select a
+machine. Use
+`bb browser-automation open --backend local --headless --machine <host-id> --json`.
 Keep the returned session ID for `run` and `close`. A desktop is optional.
 
 The plugin launches local Chrome with `--no-sandbox`. Never add or force
 that flag yourself. For untrusted pages use a verified sandboxed browser.
-If none is available, stop and report that limitation. Never silently change
-a requested browser mode or machine.
+If none is available, stop and report that limitation. Keep any explicitly
+requested browser mode or machine. If either is unavailable, stop and report it.
 
 For an explicitly selected connected desktop, discover instances with
 `bb browser instances --host <host-id> --json`, then use
