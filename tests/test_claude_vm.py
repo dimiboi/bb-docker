@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 from threading import Thread
 import unittest
@@ -59,6 +60,26 @@ def evaluator_prompt(condition=GOAL):
 
 
 class ClaudeGoalTests(unittest.TestCase):
+    def test_relay_enables_server_verification_with_dev_engine_certificates(self):
+        launcher = Path(__file__).resolve().parents[1] / "engine/docker"
+        env = {"DOCKER_CONFIG": "/config", "HTTPS_PROXY": "http://127.0.0.1:8080", "BUILDX_CONFIG": "/buildx"}
+        with (patch.dict(os.environ, env, clear=True), patch("os.getuid", return_value=1000),
+              patch("os.path.isdir", return_value=True), patch("os.access", return_value=False),
+              patch("os.execv", side_effect=AssertionError("relay bypassed")),
+              patch("socketserver.ThreadingTCPServer") as server, patch("threading.Thread"),
+              patch("sys.argv", [str(launcher), "info"]),
+              patch.object(subprocess, "check_output", side_effect=[b"dev-engine\n", "/context/tls\n"]) as query,
+              patch.object(subprocess, "call", return_value=0) as docker):
+            server.return_value.__enter__.return_value.server_address = ("127.0.0.1", 12345)
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(str(launcher))
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertEqual(query.call_args.args[0][1:4], ["context", "inspect", "dev-engine"])
+            docker.assert_called_once_with(["/usr/bin/docker", "info"])
+            self.assertEqual(os.environ["DOCKER_HOST"], "tcp://127.0.0.1:12345")
+            self.assertEqual(os.environ["DOCKER_TLS_VERIFY"], "1")
+            self.assertEqual(os.environ["DOCKER_CERT_PATH"], "/context/tls/docker")
+
     def test_only_the_mutual_tls_engine_uses_end_to_end_tls(self):
         path = Path(__file__).resolve().parents[1] / "security/claude-policy/candidate.json"
         sandbox = json.loads(path.read_text())["sandbox"]
