@@ -1,5 +1,6 @@
 """Exercise BB's real Claude provider against a local responder in the test VM."""
 from contextlib import ExitStack
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -20,6 +21,18 @@ def command(*args, data=None):
         # CLI failures may contain provider payloads. Relay only the operation.
         raise SystemExit(f"Claude fixture failed at {' '.join(args[:6])} ({result.returncode})")
     return result.stdout
+
+
+def engine_reference():
+    engine_id = command("docker", "exec", "-u", "1000:1000", "bb-engine", "docker",
+                        "-H", "unix:///run/user/1000/docker.sock", "info", "--format", "{{.ID}}").strip()
+    if not engine_id:
+        raise SystemExit("Development engine returned no daemon ID")
+    return engine_id
+
+
+def engine_fingerprint():
+    return hashlib.sha256(engine_reference()).hexdigest()
 
 
 def bb(*args, data=None):
@@ -84,10 +97,7 @@ def main(worker, machine, mode="full"):
     if mode not in ("full", "ordinary"):
         raise SystemExit("Expected Claude check mode full or ordinary")
 
-    engine_id = command("docker", "exec", "-u", "1000:1000", "bb-engine", "docker",
-                        "-H", "unix:///run/user/1000/docker.sock", "info", "--format", "{{.ID}}").strip()
-    if not engine_id:
-        raise SystemExit("Development engine returned no daemon ID")
+    engine_id = engine_reference()
 
     def box(*args):
         return command("docker", "exec", "-u", "box", worker, *args)
@@ -138,4 +148,7 @@ def main(worker, machine, mode="full"):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if sys.argv[1:] == ["--engine-fingerprint"]:
+        print(engine_fingerprint())
+    else:
+        main(*sys.argv[1:])

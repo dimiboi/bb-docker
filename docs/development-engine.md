@@ -105,19 +105,10 @@ docker exec -i -u root "$worker" sh -ec '
 
 The worker saves the engine connection as `dev-engine`. Through Claude's per-command loopback relay, Docker can report `default`. Leave context and host selection to the launcher. The test checks the daemon's identity and rootless mode before it creates a temporary directory or runs Compose.
 
-On the Docker host, read the daemon ID from the engine's Unix socket as UID 1000. This prints the SHA-256 fingerprint of the trimmed ID without hashing a trailing newline.
+On the Docker host, run this read-only command from the project root (or `current/` for an SSH deployment). It queries the engine's Unix socket as UID 1000 and prints only the SHA-256 fingerprint of the trimmed daemon ID. Stop if the command fails.
 
 ```sh
-(
-  set -eu
-  id=$(docker exec -u 1000:1000 bb-engine docker \
-    -H unix:///run/user/1000/docker.sock info --format '{{.ID}}')
-  id=${id#"${id%%[![:space:]]*}"}
-  id=${id%"${id##*[![:space:]]}"}
-  test -n "$id"
-  fingerprint=$(printf '%s' "$id" | sha256sum)
-  printf '%s\n' "${fingerprint%% *}"
-)
+python3 -I vm/check_claude.py --engine-fingerprint
 ```
 
 In the agent's sandbox, paste only that fingerprint into `engine_fingerprint` for this run. The Docker template emits the ID when the daemon reports the exact rootless security option. Once verified, the example builds a tiny HTTP service, fetches it over Compose DNS and cleans up the project.

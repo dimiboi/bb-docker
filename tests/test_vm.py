@@ -1,4 +1,5 @@
 """Offline checks for the test VM's targeting and cleanup boundaries."""
+import hashlib
 from inspect import signature
 import json
 import os
@@ -109,6 +110,16 @@ class ClaudeVMTests(unittest.TestCase):
             check_claude.main(self.worker, "machine")
         self.command.assert_called_once_with(*self.engine_query)
         self.turn.assert_not_called()
+
+    def test_host_fingerprint_only_hashes_a_successful_trimmed_engine_id(self):
+        self.assertEqual(check_claude.engine_fingerprint(), hashlib.sha256(b"synthetic-engine-id").hexdigest())
+        self.command.assert_called_once_with(*self.engine_query)
+        self.engine_id = b" \n"
+        with self.assertRaisesRegex(SystemExit, "no daemon ID"):
+            check_claude.engine_fingerprint()
+        self.command.side_effect = SystemExit("engine query failed")
+        with self.assertRaisesRegex(SystemExit, "engine query failed"):
+            check_claude.engine_fingerprint()
 
 
 class VMTests(unittest.TestCase):
