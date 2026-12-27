@@ -131,6 +131,8 @@ class ClientTests(unittest.TestCase):
         private = [".deploy.env~", "config/bb.env~", ".restore-tree-abc/data/.bb/bb.db",
                    ".restore-volume-abc/home-excluded.tar", ".restore-releases-abc/releases/manifest.json",
                    ".data-restore-old-12345678/.bb/bb.db"]
+        private.extend(f"saved/20261223T142500Z-manual/{name}.tar.gz" for name in
+                       ("worker-home", "engine-data", "data", "config", "engine", "releases", "images"))
         visible = ["scripts/new.py", "openspec/changes/example/design.md",
                    ".deploy.env.example", "config/bb.env.example", "docs/.restore-example/guide.md"]
         ignored = subprocess.check_output(

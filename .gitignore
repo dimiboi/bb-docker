@@ -10,6 +10,8 @@
 # Local deployment state, release pointers and interrupted restores
 /data/
 /backups/
+# Backup components may be copied outside the deployment tree.
+*.tar.gz
 /migrations/
 /releases/
 /current
