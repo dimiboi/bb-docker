@@ -33,16 +33,22 @@ class ClaudeTurnTests(unittest.TestCase):
 
 
 class ClaudeVMTests(unittest.TestCase):
+    engine_query = ("docker", "exec", "-u", "1000:1000", "bb-engine", "docker",
+                    "-H", "unix:///run/user/1000/docker.sock", "info", "--format", "{{.ID}}")
+
     def setUp(self):
         self.worker = "b" * 64
         self.checks = iter((b"0", b"0", b"1", b"1"))
         self.cleanup = []
+        self.engine_id = b"  synthetic-engine-id\n"
         self.enterContext(patch.object(Path, "read_text", return_value="bb-docker-test-v1"))
-        self.enterContext(patch.object(check_claude, "command", side_effect=self.execute))
+        self.command = self.enterContext(patch.object(check_claude, "command", side_effect=self.execute))
         self.turn = self.enterContext(patch.object(check_claude, "turn", side_effect=[
             ("first", "ordinary-session", 15), ("second", "goal-session", 23), ("second", "goal-session", 40)]))
 
     def execute(self, *args, data=None):
+        if args == self.engine_query:
+            return self.engine_id
         if args[-1] == "/etc/bb-sandbox-canary":
             return b"synthetic"
         if args[-1] == "/etc/claude-code/managed-settings.json":
@@ -70,6 +76,7 @@ class ClaudeVMTests(unittest.TestCase):
     def test_resume_uses_blocked_session_and_previous_log_boundary(self):
         check_claude.main(self.worker, "machine")
         self.turn.assert_called_with("proj_fixture", "resumed", "second", after=23)
+        self.assert_engine_reference_staged()
         self.assertEqual(self.cleanup, ["project", "server", "context", "directory"])
 
     def test_repeated_evaluation_fails_and_cleans_up(self):
@@ -81,6 +88,27 @@ class ClaudeVMTests(unittest.TestCase):
     def test_replacement_only_runs_ordinary_probe(self):
         check_claude.main(self.worker, "machine", "ordinary")
         self.turn.assert_called_once_with("proj_fixture", "ordinary")
+        self.assert_engine_reference_staged()
+
+    def assert_engine_reference_staged(self):
+        self.assertEqual(self.command.call_args_list.count(call(*self.engine_query)), 1)
+        self.command.assert_any_call("docker", "exec", "-i", "-u", "box", self.worker, "sh", "-c",
+                                     'cat > "$1"', "sh", check_claude.PROJECT + "/engine-id",
+                                     data=b"synthetic-engine-id")
+
+    def test_failed_engine_query_prevents_claude_turn(self):
+        self.command.side_effect = SystemExit("Claude fixture failed at engine query")
+        with self.assertRaisesRegex(SystemExit, "engine query"):
+            check_claude.main(self.worker, "machine")
+        self.command.assert_called_once_with(*self.engine_query)
+        self.turn.assert_not_called()
+
+    def test_blank_engine_id_prevents_claude_turn(self):
+        self.engine_id = b" \n"
+        with self.assertRaisesRegex(SystemExit, "no daemon ID"):
+            check_claude.main(self.worker, "machine")
+        self.command.assert_called_once_with(*self.engine_query)
+        self.turn.assert_not_called()
 
 
 class VMTests(unittest.TestCase):

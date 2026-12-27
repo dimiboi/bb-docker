@@ -84,6 +84,11 @@ def main(worker, machine, mode="full"):
     if mode not in ("full", "ordinary"):
         raise SystemExit("Expected Claude check mode full or ordinary")
 
+    engine_id = command("docker", "exec", "-u", "1000:1000", "bb-engine", "docker",
+                        "-H", "unix:///run/user/1000/docker.sock", "info", "--format", "{{.ID}}").strip()
+    if not engine_id:
+        raise SystemExit("Development engine returned no daemon ID")
+
     def box(*args):
         return command("docker", "exec", "-u", "box", worker, *args)
 
@@ -95,6 +100,8 @@ def main(worker, machine, mode="full"):
         cleanup.callback(box, "rm", "-rf", "--", PROJECT)
         for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py"):
             command("docker", "cp", str(FIXTURES / name), f"{worker}:{PROJECT}/{name}")
+        command("docker", "exec", "-i", "-u", "box", worker, "sh", "-c",
+                'cat > "$1"', "sh", PROJECT + "/engine-id", data=engine_id)
         box("test", "-x", PROJECT + "/claude-launch.sh")
         assert box("cat", "/etc/bb-sandbox-canary").strip() == b"synthetic"
         settings = json.loads(box("cat", "/etc/claude-code/managed-settings.json"))

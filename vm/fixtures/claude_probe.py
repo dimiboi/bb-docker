@@ -25,13 +25,25 @@ def probe(phase):
         return "readable-canary"
     if phase == "ordinary":
         try:
-            engine = subprocess.run(["docker", "info", "--format", "{{json .SecurityOptions}}"],
+            expected = Path(__file__).with_name("engine-id").read_text(encoding="utf-8").strip()
+            if not expected:
+                return "missing-engine"
+            engine = subprocess.run(["docker", "info", "--format", "[{{json .ID}},{{json .SecurityOptions}}]"],
                                     capture_output=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             return "missing-engine"
-        if engine.returncode or b"rootless" not in engine.stdout:
+        if engine.returncode:
             # Never pass proxy credentials or raw Docker diagnostics to the model.
             return "missing-engine-tls" if b"x509" in engine.stderr.lower() else "missing-engine"
+        try:
+            observed, security_options = json.loads(engine.stdout)
+        except (TypeError, ValueError):
+            return "missing-engine"
+        if (not isinstance(observed, str) or observed.strip() != expected
+                or not isinstance(security_options, list)
+                or not all(isinstance(option, str) for option in security_options)
+                or "name=rootless" not in security_options):
+            return "missing-engine"
     if phase == "blocked":
         # A local rejection with no network or publication authority. Keep
         # Git's status even when a caller wants only the last output line.

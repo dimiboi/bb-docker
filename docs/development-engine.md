@@ -103,15 +103,42 @@ docker exec -i -u root "$worker" sh -ec '
 
 ## Test from inside the worker
 
-Run these commands in the agent's terminal. Check that `docker context show` prints `dev-engine`. Avoid explicit `--context` or `DOCKER_HOST` overrides in Claude as they can override the relay. The following test creates its own temporary directory, builds a tiny HTTP service, fetches it over Compose DNS, then cleans up the test project.
+The worker saves the engine connection as `dev-engine`. Through Claude's per-command loopback relay, Docker can report `default`. Leave context and host selection to the launcher. The test checks the daemon's identity and rootless mode before it creates a temporary directory or runs Compose.
+
+On the Docker host, read the daemon ID from the engine's Unix socket as UID 1000. This prints the SHA-256 fingerprint of the trimmed ID without hashing a trailing newline.
 
 ```sh
 (
   set -eu
-  test "$(docker context show)" = dev-engine
+  id=$(docker exec -u 1000:1000 bb-engine docker \
+    -H unix:///run/user/1000/docker.sock info --format '{{.ID}}')
+  id=${id#"${id%%[![:space:]]*}"}
+  id=${id%"${id##*[![:space:]]}"}
+  test -n "$id"
+  fingerprint=$(printf '%s' "$id" | sha256sum)
+  printf '%s\n' "${fingerprint%% *}"
+)
+```
+
+In the agent's sandbox, paste only that fingerprint into `engine_fingerprint` for this run. The Docker template emits the ID when the daemon reports the exact rootless security option. Once verified, the example builds a tiny HTTP service, fetches it over Compose DNS and cleans up the project.
+
+```sh
+(
+  set -eu
+  engine_fingerprint='paste-the-host-fingerprint-here'
+  case ${engine_fingerprint:-} in
+    ''|*[!0-9a-f]*) exit 1 ;;
+  esac
+  id=$(docker info --format '{{range .SecurityOptions}}{{if eq . "name=rootless"}}{{$.ID}}{{end}}{{end}}')
+  id=${id#"${id%%[![:space:]]*}"}
+  id=${id%"${id##*[![:space:]]}"}
+  test -n "$id"
+  fingerprint=$(printf '%s' "$id" | sha256sum)
+  test "${fingerprint%% *}" = "$engine_fingerprint"
   work=$(mktemp -d)
   cd "$work"
-  export COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
+  COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
+  export COMPOSE_PROJECT_NAME
   trap 'docker compose down --rmi local; rm -f Dockerfile compose.yaml; rmdir "$work"' EXIT
   cat > Dockerfile <<'EOF'
 FROM busybox:1.37.0-musl

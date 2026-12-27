@@ -81,15 +81,60 @@ class ClaudeGoalTests(unittest.TestCase):
                 "sys.stdin", io.StringIO(json.dumps({"thread": {"id": thread}}))):
             return claude_probe.probe(phase)
 
-    def test_only_ordinary_checks_docker_and_hides_diagnostics(self):
-        with patch.object(subprocess, "run") as run:
+    def test_resume_skips_docker(self):
+        with patch.object(subprocess, "run") as run, patch.object(Path, "read_text") as reference:
             self.assertEqual(self.probe("resumed"), VERIFIED)
-            run.assert_not_called()
-            run.return_value = subprocess.CompletedProcess(["docker"], 0, stdout=b"rootless")
-            self.assertEqual(self.probe("ordinary"), VERIFIED)
-            self.assertEqual(run.call_args.args[0][:2], ["docker", "info"])
-            run.return_value = subprocess.CompletedProcess(["docker"], 1, stderr=b"x509: synthetic private details")
-            self.assertEqual(self.probe("ordinary"), "missing-engine-tls")
+        run.assert_not_called()
+        reference.assert_not_called()
+
+    def test_ordinary_requires_matching_daemon_id_through_the_normal_launcher(self):
+        for engine_id, expected in ((" synthetic-engine-id\n", VERIFIED),
+                                    ("another-engine-id", "missing-engine")):
+            with self.subTest(engine_id=engine_id), patch.object(
+                    Path, "read_text", autospec=True, return_value=" synthetic-engine-id\n") as reference:
+                result = subprocess.CompletedProcess(
+                    ["docker"], 0, stdout=json.dumps([engine_id, ["name=seccomp,profile=builtin",
+                                                                 "name=rootless"]]).encode())
+                with patch.object(subprocess, "run", return_value=result) as run:
+                    self.assertEqual(self.probe("ordinary"), expected)
+                run.assert_called_once_with(["docker", "info", "--format", "[{{json .ID}},{{json .SecurityOptions}}]"],
+                                            capture_output=True, timeout=30)
+                reference.assert_called_once_with(Path(claude_probe.__file__).with_name("engine-id"), encoding="utf-8")
+
+    def test_ordinary_rejects_missing_or_blank_reference(self):
+        for reference in (FileNotFoundError(), PermissionError(), " \n"):
+            with self.subTest(reference=reference), patch.object(Path, "read_text") as read, patch.object(
+                    subprocess, "run") as run:
+                if isinstance(reference, OSError):
+                    read.side_effect = reference
+                else:
+                    read.return_value = reference
+                self.assertEqual(self.probe("ordinary"), "missing-engine")
+                run.assert_not_called()
+
+    def test_ordinary_rejects_missing_or_malformed_engine_data(self):
+        for output in (b"", b"no JSON", b"\xff", b"null", b"[\"synthetic-engine-id\"]",
+                       b'[" ", ["name=rootless"]]', b'[null, ["name=rootless"]]',
+                       b'["synthetic-engine-id", "name=rootless"]',
+                       b'["synthetic-engine-id", ["name=rootless", null]]',
+                       b'["synthetic-engine-id", []]',
+                       b'["synthetic-engine-id", ["name=not-rootless", "name=rootless,extra"]]'):
+            with self.subTest(output=output), patch.object(
+                    Path, "read_text", return_value="synthetic-engine-id"), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout=output)):
+                self.assertEqual(self.probe("ordinary"), "missing-engine")
+
+    def test_ordinary_keeps_docker_failure_diagnostics_private(self):
+        for error, expected in ((b"x509: synthetic private details", "missing-engine-tls"),
+                                (b"connection failed: synthetic private details", "missing-engine")):
+            result = subprocess.CompletedProcess(["docker"], 1, stderr=error,
+                                                 stdout=b'["synthetic-engine-id", ["name=rootless"]]')
+            with self.subTest(error=error), patch.object(
+                    Path, "read_text", return_value="synthetic-engine-id"), patch.object(
+                    subprocess, "run", return_value=result), patch("sys.stdout", io.StringIO()) as stdout, patch(
+                    "sys.stderr", io.StringIO()) as stderr:
+                self.assertEqual(self.probe("ordinary"), expected)
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
 
     def test_invalid_thread_id_cannot_be_emitted(self):
         for thread in (None, "thr_test\nverified-thr_other", "thr_"):
