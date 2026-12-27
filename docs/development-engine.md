@@ -103,38 +103,18 @@ docker exec -i -u root "$worker" sh -ec '
 
 ## Test from inside the worker
 
-Run these commands in the agent's terminal. Check that `docker context show` prints `dev-engine`. Avoid explicit `--context` or `DOCKER_HOST` overrides in Claude as they can override the relay. The following test creates its own temporary directory, builds a tiny HTTP service, fetches it over Compose DNS, then cleans up the test project.
+The worker saves the engine connection as `dev-engine`. Through Claude's per-command loopback relay, Docker can report `default`. Leave context and host selection to the launcher. The test checks the daemon's identity and rootless mode before it creates a temporary directory or runs Compose.
+
+On the Docker host, run this read-only command from the project root (or `current/` for an SSH deployment). It queries the engine's Unix socket as UID 1000 and prints only the SHA-256 fingerprint of the trimmed daemon ID. Stop if the command fails.
 
 ```sh
-(
-  set -eu
-  test "$(docker context show)" = dev-engine
-  work=$(mktemp -d)
-  cd "$work"
-  export COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
-  trap 'docker compose down --rmi local; rm -f Dockerfile compose.yaml; rmdir "$work"' EXIT
-  cat > Dockerfile <<'EOF'
-FROM busybox:1.37.0-musl
-RUN mkdir /www && echo ready >/www/index.html
-CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
-EOF
-  cat > compose.yaml <<'EOF'
-services:
-  app:
-    build: .
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080"]
-      interval: 2s
-      timeout: 3s
-      retries: 10
-  probe:
-    image: busybox:1.37.0-musl
-    command: ["wget", "-qO-", "http://app:8080"]
-EOF
-  docker compose up -d --build --wait app
-  docker compose run --rm -T --no-deps probe
-  docker compose exec -T app cat /www/index.html
-)
+python3 -I vm/check_claude.py --engine-fingerprint
+```
+
+In the agent's sandbox, run the [Compose example](engine-test/run.sh) from a checkout of this repository. Replace the placeholder with just the fingerprint from the host. The script verifies the daemon ID and rootless mode before setting up the project or registering cleanup. It then builds a tiny HTTP service, fetches it over Compose DNS and cleans up the project.
+
+```sh
+sh docs/engine-test/run.sh 'paste-the-host-fingerprint-here'
 ```
 
 Both checks should print `ready`. A real task follows the same pattern. For example, an agent fixing a database query builds the app with `COPY`, starts it and PostgreSQL with Compose, checks `http://app:8080` from a test container on the same network, then removes the stack. The daemon keeps shared base images and build cache. Do not run a global prune on a shared engine.

@@ -127,6 +127,21 @@ class ClientTests(unittest.TestCase):
         ignored = subprocess.check_output(["git", "check-ignore", *paths], cwd=ROOT, text=True)
         self.assertEqual(ignored.splitlines(), paths)
 
+    def test_ignore_backups_and_restore_state_but_keep_project_files_visible(self):
+        private = [".deploy.env~", "config/bb.env~", ".restore-tree-abc/data/.bb/bb.db",
+                   ".restore-volume-abc/home-excluded.tar", ".restore-releases-abc/releases/manifest.json",
+                   ".data-restore-old-12345678/.bb/bb.db"]
+        private.extend(f"saved/20261223T142500Z-manual/{name}.tar.gz" for name in
+                       ("worker-home", "engine-data", "data", "config", "engine", "releases", "images"))
+        private.extend(["saved/migrations/dev-box/receipt.json", "saved/migrations/dev-box/home-abc.tar",
+                        "saved/migrations/dev-box/.copy-abc", "saved/home-abc.tar", "saved/.copy-abc"])
+        visible = ["scripts/new.py", "openspec/changes/example/design.md",
+                   ".deploy.env.example", "config/bb.env.example", "docs/.restore-example/guide.md",
+                   "saved/example.tar", "docs/home-setup.md"]
+        ignored = subprocess.check_output(
+            ["git", "check-ignore", "--no-index", *private, *visible], cwd=ROOT, text=True)
+        self.assertEqual(ignored.splitlines(), private)
+
     def test_syntax(self):
         for file in ("engine/docker", "security/bb-cli/claude-bb", "engine/generate.py",
                      "scripts/deploy.py", "scripts/host.py"):

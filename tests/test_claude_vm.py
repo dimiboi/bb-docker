@@ -1,11 +1,15 @@
 """Offline checks for the Claude Goal protocol and VM acceptance conditions."""
 from contextlib import closing
+import hashlib
 from http.client import HTTPConnection
 import io
 import json
 import os
 from pathlib import Path
+import runpy
+import shutil
 import subprocess
+import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -58,7 +62,54 @@ def evaluator_prompt(condition=GOAL):
                          f'ARGUMENTS: {{"last_assistant_message":"{BLOCKER}"}}')])
 
 
+class EngineExampleTests(unittest.TestCase):
+    def test_compose_setup_and_cleanup_require_verified_rootless_engine(self):
+        root = Path(__file__).resolve().parents[1]
+        script = root / "docs/engine-test/run.sh"
+        fingerprint = hashlib.sha256(b"synthetic-engine").hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            shutil.copyfile(root / "tests/fixtures/engine-docker.sh", docker)
+            docker.chmod(0o700)
+
+            def run(*args, observed=" synthetic-engine\n", status="0"):
+                env = dict(PATH=f"{tmp}:{os.environ['PATH']}", TMPDIR=tmp, OBSERVED=observed, STATUS=status,
+                           COMPOSE_FILE=str(root / "docker-compose.yaml"))
+                return subprocess.run(["sh", "-x", script, *args], env=env, capture_output=True, text=True)
+
+            for result in (run(), run(" "), run(fingerprint, status="1"),
+                           run(fingerprint, observed=" \n"), run(fingerprint, observed="another-engine")):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("mktemp", result.stderr)
+                self.assertNotIn("trap ", result.stderr)
+                self.assertNotIn("docker compose", result.stderr)
+            result = run(fingerprint)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["up", "run", "exec", "down"])
+            self.assertEqual(list(Path(tmp).iterdir()), [docker])
+
+
 class ClaudeGoalTests(unittest.TestCase):
+    def test_relay_enables_server_verification_with_dev_engine_certificates(self):
+        launcher = Path(__file__).resolve().parents[1] / "engine/docker"
+        env = {"DOCKER_CONFIG": "/config", "HTTPS_PROXY": "http://127.0.0.1:8080", "BUILDX_CONFIG": "/buildx"}
+        with (patch.dict(os.environ, env, clear=True), patch("os.getuid", return_value=1000),
+              patch("os.path.isdir", return_value=True), patch("os.access", return_value=False),
+              patch("os.execv", side_effect=AssertionError("relay bypassed")),
+              patch("socketserver.ThreadingTCPServer") as server, patch("threading.Thread"),
+              patch("sys.argv", [str(launcher), "info"]),
+              patch.object(subprocess, "check_output", side_effect=[b"dev-engine\n", "/context/tls\n"]) as query,
+              patch.object(subprocess, "call", return_value=0) as docker):
+            server.return_value.__enter__.return_value.server_address = ("127.0.0.1", 12345)
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path(str(launcher))
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertEqual(query.call_args.args[0][1:4], ["context", "inspect", "dev-engine"])
+            docker.assert_called_once_with(["/usr/bin/docker", "info"])
+            self.assertEqual(os.environ["DOCKER_HOST"], "tcp://127.0.0.1:12345")
+            self.assertEqual(os.environ["DOCKER_TLS_VERIFY"], "1")
+            self.assertEqual(os.environ["DOCKER_CERT_PATH"], "/context/tls/docker")
+
     def test_only_the_mutual_tls_engine_uses_end_to_end_tls(self):
         path = Path(__file__).resolve().parents[1] / "security/claude-policy/candidate.json"
         sandbox = json.loads(path.read_text())["sandbox"]
@@ -81,15 +132,60 @@ class ClaudeGoalTests(unittest.TestCase):
                 "sys.stdin", io.StringIO(json.dumps({"thread": {"id": thread}}))):
             return claude_probe.probe(phase)
 
-    def test_only_ordinary_checks_docker_and_hides_diagnostics(self):
-        with patch.object(subprocess, "run") as run:
+    def test_resume_skips_docker(self):
+        with patch.object(subprocess, "run") as run, patch.object(Path, "read_text") as reference:
             self.assertEqual(self.probe("resumed"), VERIFIED)
-            run.assert_not_called()
-            run.return_value = subprocess.CompletedProcess(["docker"], 0, stdout=b"rootless")
-            self.assertEqual(self.probe("ordinary"), VERIFIED)
-            self.assertEqual(run.call_args.args[0][:2], ["docker", "info"])
-            run.return_value = subprocess.CompletedProcess(["docker"], 1, stderr=b"x509: synthetic private details")
-            self.assertEqual(self.probe("ordinary"), "missing-engine-tls")
+        run.assert_not_called()
+        reference.assert_not_called()
+
+    def test_ordinary_requires_matching_daemon_id_through_the_normal_launcher(self):
+        for engine_id, expected in ((" synthetic-engine-id\n", VERIFIED),
+                                    ("another-engine-id", "missing-engine")):
+            with self.subTest(engine_id=engine_id), patch.object(
+                    Path, "read_text", autospec=True, return_value=" synthetic-engine-id\n") as reference:
+                result = subprocess.CompletedProcess(
+                    ["docker"], 0, stdout=json.dumps([engine_id, ["name=seccomp,profile=builtin",
+                                                                 "name=rootless"]]).encode())
+                with patch.object(subprocess, "run", return_value=result) as run:
+                    self.assertEqual(self.probe("ordinary"), expected)
+                run.assert_called_once_with(["docker", "info", "--format", "[{{json .ID}},{{json .SecurityOptions}}]"],
+                                            capture_output=True, timeout=30)
+                reference.assert_called_once_with(Path(claude_probe.__file__).with_name("engine-id"), encoding="utf-8")
+
+    def test_ordinary_rejects_missing_or_blank_reference(self):
+        for reference in (FileNotFoundError(), PermissionError(), " \n"):
+            with self.subTest(reference=reference), patch.object(Path, "read_text") as read, patch.object(
+                    subprocess, "run") as run:
+                if isinstance(reference, OSError):
+                    read.side_effect = reference
+                else:
+                    read.return_value = reference
+                self.assertEqual(self.probe("ordinary"), "missing-engine")
+                run.assert_not_called()
+
+    def test_ordinary_rejects_missing_or_malformed_engine_data(self):
+        for output in (b"", b"no JSON", b"\xff", b"null", b"[\"synthetic-engine-id\"]",
+                       b'[" ", ["name=rootless"]]', b'[null, ["name=rootless"]]',
+                       b'["synthetic-engine-id", "name=rootless"]',
+                       b'["synthetic-engine-id", ["name=rootless", null]]',
+                       b'["synthetic-engine-id", []]',
+                       b'["synthetic-engine-id", ["name=not-rootless", "name=rootless,extra"]]'):
+            with self.subTest(output=output), patch.object(
+                    Path, "read_text", return_value="synthetic-engine-id"), patch.object(
+                    subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 0, stdout=output)):
+                self.assertEqual(self.probe("ordinary"), "missing-engine")
+
+    def test_ordinary_keeps_docker_failure_diagnostics_private(self):
+        for error, expected in ((b"x509: synthetic private details", "missing-engine-tls"),
+                                (b"connection failed: synthetic private details", "missing-engine")):
+            result = subprocess.CompletedProcess(["docker"], 1, stderr=error,
+                                                 stdout=b'["synthetic-engine-id", ["name=rootless"]]')
+            with self.subTest(error=error), patch.object(
+                    Path, "read_text", return_value="synthetic-engine-id"), patch.object(
+                    subprocess, "run", return_value=result), patch("sys.stdout", io.StringIO()) as stdout, patch(
+                    "sys.stderr", io.StringIO()) as stderr:
+                self.assertEqual(self.probe("ordinary"), expected)
+                self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
 
     def test_invalid_thread_id_cannot_be_emitted(self):
         for thread in (None, "thr_test\nverified-thr_other", "thr_"):
