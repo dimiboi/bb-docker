@@ -111,48 +111,10 @@ On the Docker host, run this read-only command from the project root (or `curren
 python3 -I vm/check_claude.py --engine-fingerprint
 ```
 
-In the agent's sandbox, paste only that fingerprint into `engine_fingerprint` for this run. The Docker template emits the ID when the daemon reports the exact rootless security option. Once verified, the example builds a tiny HTTP service, fetches it over Compose DNS and cleans up the project.
+In the agent's sandbox, run the [Compose example](engine-test/run.sh) from a checkout of this repository. Replace the placeholder with just the fingerprint from the host. The script verifies the daemon ID and rootless mode before setting up the project or registering cleanup. It then builds a tiny HTTP service, fetches it over Compose DNS and cleans up the project.
 
 ```sh
-(
-  set -eu
-  engine_fingerprint='paste-the-host-fingerprint-here'
-  case ${engine_fingerprint:-} in
-    ''|*[!0-9a-f]*) exit 1 ;;
-  esac
-  id=$(docker info --format '{{range .SecurityOptions}}{{if eq . "name=rootless"}}{{$.ID}}{{end}}{{end}}')
-  id=${id#"${id%%[![:space:]]*}"}
-  id=${id%"${id##*[![:space:]]}"}
-  test -n "$id"
-  fingerprint=$(printf '%s' "$id" | sha256sum)
-  test "${fingerprint%% *}" = "$engine_fingerprint"
-  work=$(mktemp -d)
-  cd "$work"
-  COMPOSE_PROJECT_NAME="bbtest-$(basename "$work" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')"
-  export COMPOSE_PROJECT_NAME
-  trap 'docker compose down --rmi local; rm -f Dockerfile compose.yaml; rmdir "$work"' EXIT
-  cat > Dockerfile <<'EOF'
-FROM busybox:1.37.0-musl
-RUN mkdir /www && echo ready >/www/index.html
-CMD ["httpd", "-f", "-p", "8080", "-h", "/www"]
-EOF
-  cat > compose.yaml <<'EOF'
-services:
-  app:
-    build: .
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080"]
-      interval: 2s
-      timeout: 3s
-      retries: 10
-  probe:
-    image: busybox:1.37.0-musl
-    command: ["wget", "-qO-", "http://app:8080"]
-EOF
-  docker compose up -d --build --wait app
-  docker compose run --rm -T --no-deps probe
-  docker compose exec -T app cat /www/index.html
-)
+sh docs/engine-test/run.sh 'paste-the-host-fingerprint-here'
 ```
 
 Both checks should print `ready`. A real task follows the same pattern. For example, an agent fixing a database query builds the app with `COPY`, starts it and PostgreSQL with Compose, checks `http://app:8080` from a test container on the same network, then removes the stack. The daemon keeps shared base images and build cache. Do not run a global prune on a shared engine.

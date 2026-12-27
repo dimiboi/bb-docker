@@ -1,5 +1,6 @@
 """Offline checks for the Claude Goal protocol and VM acceptance conditions."""
 from contextlib import closing
+import hashlib
 from http.client import HTTPConnection
 import io
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import subprocess
+import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import patch
@@ -57,6 +59,40 @@ def goal_transcript():
 def evaluator_prompt(condition=GOAL):
     return message([text(f"Judge the transcript.\n\nCondition: {condition}\n\n"
                          f'ARGUMENTS: {{"last_assistant_message":"{BLOCKER}"}}')])
+
+
+class EngineExampleTests(unittest.TestCase):
+    def test_compose_setup_and_cleanup_require_verified_rootless_engine(self):
+        script = Path(__file__).resolve().parents[1] / "docs/engine-test/run.sh"
+        fingerprint = hashlib.sha256(b"synthetic-engine").hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("""#!/bin/sh
+case "$1" in
+  info)
+    test "$3" = '{{range .SecurityOptions}}{{if eq . "name=rootless"}}{{$.ID}}{{end}}{{end}}' || exit 2
+    printf '%s' "$OBSERVED"
+    exit "$STATUS" ;;
+  compose) echo "$2" ;;
+  *) exit 2 ;;
+esac
+""")
+            docker.chmod(0o700)
+
+            def run(*args, observed=" synthetic-engine\n", status="0"):
+                env = dict(PATH=f"{tmp}:{os.environ['PATH']}", TMPDIR=tmp, OBSERVED=observed, STATUS=status)
+                return subprocess.run(["sh", "-x", script, *args], env=env, capture_output=True, text=True)
+
+            for result in (run(), run(" "), run(fingerprint, status="1"),
+                           run(fingerprint, observed=" \n"), run(fingerprint, observed="another-engine")):
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("mktemp", result.stderr)
+                self.assertNotIn("trap ", result.stderr)
+                self.assertNotIn("docker compose", result.stderr)
+            result = run(fingerprint)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["up", "run", "exec", "down"])
+            self.assertEqual(list(Path(tmp).iterdir()), [docker])
 
 
 class ClaudeGoalTests(unittest.TestCase):

@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  probe:
+    image: busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+    command: ["wget", "-qO-", "http://app:8080"]
