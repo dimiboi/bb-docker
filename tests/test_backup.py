@@ -104,6 +104,7 @@ class FakeDocker:
         self.active_threads = False
         self.box_source = {"requested": box.SOURCE, "resolved": f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"}
         self.source_unavailable = False
+        self.machines_unavailable = False
         self.volume_sizes = {"bbbox-fixture-home": 7_045_000,
                              "bb-engine_data": 15_190_000}
         self.box_config = {
@@ -459,6 +460,8 @@ class FakeDocker:
         if command[:5] == ["exec", "bb", "bb", "box", "config"]:
             return result(json.dumps(self.box_config).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "machines"]:
+            if self.machines_unavailable:
+                return result(code=1, stderr=b"private CLI error")
             if len(command) > 5 and command[5] == "rebuild":
                 worker = self.worker()
                 old_id, old_image = worker["Id"], worker["Image"]
@@ -601,6 +604,8 @@ class BackupTest(unittest.TestCase):
         manifest = host._validate_backup(directory, backup_id)
         self.assertEqual(manifest["schema"], 1)
         self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], MACHINE)
+        self.assertIn("scripts/deploy.py restore", (directory / "RESTORE.md").read_text())
         start = self.fake.events.index("plugin-source")
         self.assertEqual(self.fake.events[start + 1], "stop:worker")
         raw = (directory / "manifest.json").read_text()
@@ -646,6 +651,35 @@ class BackupTest(unittest.TestCase):
                 self.assertEqual(manifest["bbBoxCompatibility"],
                                  {"release": PREV if scenario == "changed pointer" else REV, "status": "unknown"})
                 self.assertNotIn("private CLI error", self.output.getvalue())
+
+    def test_source_matched_backup_without_enrollment_is_manual_only(self):
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        with patch.object(self.fake, "machines_unavailable", True):
+            backup_id = host.backup_action(self.root, REV, "manual")
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], "")
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("verified BB machine enrollment. Manual recovery only.", guide)
+        self.assertNotIn("scripts/deploy.py restore", guide)
+
+        events = list(self.fake.events)
+        paths = set(self.root.rglob("*"))
+        data = (self.root / "data" / "bb.db").read_bytes()
+        volume = self.fake.volumes[HOME_VOLUME]["data"]
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "docker") as docker:
+            with self.assertRaisesRegex(SystemExit, r"verified BB machine enrollment\. Manual recovery only"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            docker.assert_not_called()
+        self.assertEqual(self.fake.events, events)
+        self.assertFalse(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["data"], volume)
+        self.assertEqual(set(self.root.rglob("*")), paths)
+        self.assertEqual((self.root / "data" / "bb.db").read_bytes(), data)
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
 
     def test_restore_refuses_invalid_or_unbound_source_before_touching_live_state(self):
         backup_id = self.backup()

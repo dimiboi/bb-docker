@@ -116,7 +116,7 @@ docker exec bb bb box config apply /tmp/box.example.json
 docker exec bb bb box images list
 ```
 
-The example points at `/etc/bb-box/browser-seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false. Verify these values before creating a machine.
+The example points at `/etc/bb-box/browser-seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false and `home-volume` to true. Verify these values before creating a machine. BB Box applies the home setting when creating a worker.
 
 ### Build the Linux image
 
@@ -152,7 +152,10 @@ List workers with `docker ps --filter label=bbbox.box --format '{{.Names}} {{.La
 read -r -p 'Box label: ' box_id
 worker=$(docker ps -q --no-trunc --filter "label=bbbox.box=$box_id")
 docker inspect --format '{{.Name}} {{.AppArmorProfile}} {{.HostConfig.Privileged}}' "$worker"
+docker inspect --format '{{json .Mounts}}' "$worker"
+docker volume inspect --format '{{json .Labels}}' "bbbox-$box_id-home"
+docker exec bb bb box install-id --json
 docker exec -u box "$worker" sh -c 'id; bwrap --version; command -v socat; test ! -S /var/run/docker.sock'
 ```
 
-Expect `bb-box-nested-v1` and `false`. If the lookup is empty or ambiguous, resolve it before installing anything. Continue with [agent configuration](agents.md).
+Expect `bb-box-nested-v1` and `false`. Verify that `/home/box` is mounted directly from the root of the writable `bbbox-<box-id>-home` volume. Its `bbbox.box` and `bbbox.install` labels must match the box label and live installation ID, and `bbbox.home` must be `true`. If the worker lookup or home verification fails, resolve it before using the worker. Continue with [agent configuration](agents.md).

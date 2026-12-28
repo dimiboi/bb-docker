@@ -386,6 +386,9 @@ class PolicyTests(OfflineTest):
 class RecoveryTests(OfflineTest):
     def setUp(self):
         super().setUp()
+        node = shutil.which("node")
+        if node:
+            (self.bin / "node").symlink_to(node)
         self.fake_commands(["docker", "sleep"], """
 import re
 
@@ -410,10 +413,10 @@ elif operation == 'inspect':
     elif target == 'bb-engine' and os.environ.get('TEST_ENGINE'):
         print(os.environ['TEST_ENGINE'])
     elif target == os.environ['TEST_BOX_ID']:
-        if 'HostConfig.VolumesFrom' in args[2]:
-            print(os.environ['TEST_HOME_SPEC'])
-        elif '.Mounts' in args[2]:
-            print('volume|bbbox-' + os.environ['BB_BOX_ID'] + '-home|true')
+        if '"configured":' in args[2]:
+            assert all(field in args[2] for field in (
+                '.Mounts', '.HostConfig.Mounts', '.HostConfig.Tmpfs', '.HostConfig.VolumesFrom'))
+            print(os.environ['TEST_HOME_LAYOUT'])
         else:
             print('|'.join((target, os.environ['TEST_STATUS'],
                            json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
@@ -428,7 +431,7 @@ elif operation != 'start':
 
     def recover(self, *, box=BOX, status="exited", profile="apparmor=bb-box-nested-v1",
                 error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader="",
-                home_spec="0", home_storage=""):
+                extra_mounts=(), configured=None, inherited=None, tmpfs=None, home_storage=""):
         self.log.unlink(missing_ok=True)
         boxes = [
             (f"/bbbox-{BOX}-0123abcd", BOX, BOX_ID),
@@ -438,11 +441,17 @@ elif operation != 'start':
         ]
         if ambiguous:
             boxes.append((f"/bbbox-{BOX}", BOX, OTHER_ID))
-        env = dict(self.env, BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
+        layout = {
+            "mounts": [{"Destination": "/home/box", "Type": "volume", "RW": True,
+                        "Name": f"bbbox-{BOX}-home"}, *extra_mounts],
+            "configured": configured, "inherited": inherited, "tmpfs": tmpfs,
+        }
+        env = dict(self.env, PATH=f"{self.bin}:{os.defpath}",
+                   BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
                    DOCKER_CLI=str(self.bin / "docker"), TEST_BOXES=json.dumps(boxes),
                    TEST_BOX_ID=BOX_ID, TEST_STATUS=status, TEST_PROFILE=profile,
                    TEST_ERROR=error, TEST_LOADER_HEALTH=loader, TEST_ENGINE=engine,
-                   TEST_ENGINE_LOADER=engine_loader, TEST_HOME_SPEC=home_spec,
+                   TEST_ENGINE_LOADER=engine_loader, TEST_HOME_LAYOUT=json.dumps(layout),
                    TEST_HOME_STORAGE=home_storage)
         result = self.run_command([
             "/bin/sh", ROOT / "security/recover.sh", "/bin/sh", "-c", "echo controller",
@@ -457,6 +466,7 @@ elif operation != 'start':
                                 for args in calls[:i]))
         return [calls[i][1:] for i in starts]
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
     def test_only_selected_box_with_missing_profile_is_retried(self):
         self.assertEqual(self.recover(), [[BOX_ID]])
         for options in (
@@ -483,12 +493,28 @@ elif operation != 'start':
             with self.subTest(engine=data, health=health):
                 self.assertEqual(self.recover(box="", engine=data, engine_loader=health), [])
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
     def test_boot_retry_requires_a_persistent_home_root(self):
-        self.assertEqual(self.recover(home_spec="1"), [])
+        inherited = ["donor:rw"]
+        self.assertEqual(self.recover(inherited=inherited), [])
         self.assertEqual(self.recover(home_storage="tmpfs"), [])
-        spec = f"1|volume|bbbox-{BOX}-home|"
-        self.assertEqual(self.recover(home_spec=spec + "alternate"), [])
-        self.assertEqual(self.recover(home_spec=spec), [[BOX_ID]])
+        spec = {"Target": "/home/box", "Type": "volume", "Source": f"bbbox-{BOX}-home"}
+        self.assertEqual(self.recover(configured=[dict(spec, VolumeOptions={"Subpath": "alternate-home"})],
+                                      inherited=inherited), [])
+        self.assertEqual(self.recover(configured=[spec], inherited=inherited), [[BOX_ID]])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
+    def test_boot_retry_refuses_mount_overlap_and_accepts_siblings(self):
+        for path in ("/", "//home/./", "/home/box/cache", "/home/box-tools"):
+            allowed = [[BOX_ID]] if path == "/home/box-tools" else []
+            cases = (
+                {"extra_mounts": [{"Type": "bind", "Destination": path}]},
+                {"configured": [{"Type": "bind", "Target": path}]},
+                {"tmpfs": {path: "rw"}},
+            )
+            for layout in cases:
+                with self.subTest(path=path, layout=layout):
+                    self.assertEqual(self.recover(**layout), allowed)
 
 
 class FirewallTests(OfflineTest):

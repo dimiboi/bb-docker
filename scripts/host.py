@@ -486,7 +486,8 @@ def inputs(src, model, *, rendered_at=None):
     # Ignore the release directory itself and files outside the build/bind inputs.
     tree = files(src)
     prefixes = {"bb": ("Dockerfile", ".dockerignore", "controller/package", "entrypoint.sh", "security/recover.sh",
-                       "security/seccomp.json", "security/browser-clone.json"), "bb-security": ("security/loader/",),
+                       "security/check-worker-home.cjs", "security/seccomp.json", "security/browser-clone.json"),
+                "bb-security": ("security/loader/",),
                 "policy": ("engine/loader/", "security/loader/"), "engine": ("engine/engine/",)}
     result = {}
     for service, paths in prefixes.items():
@@ -1571,6 +1572,10 @@ def _worker_home(item, box):
     return name, _home_metadata(name)
 
 
+def _has_enrollment_id(value):
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def _worker_record(root, worker, box, live, *, strict):
     if not worker:
         return {"present": False}
@@ -1600,7 +1605,7 @@ def _worker_record(root, worker, box, live, *, strict):
             enrol = match[0].get("enrol") or {}
             require(enrol.get("state") != "failed", "Worker enrollment failed")
             host_id = enrol.get("hostId")
-            if isinstance(host_id, str):
+            if enrol.get("state") == "enrolled" and _has_enrollment_id(host_id):
                 machine = host_id
         except (RuntimeError, ValueError, TypeError, KeyError, RecursionError):
             if strict:
@@ -1656,11 +1661,16 @@ def _observe_bb_box_source(root, current, *, bb_running):
         return "unknown"
 
 
-def _restore_source_matches(manifest):
+def _restore_restriction(manifest):
     current = manifest["releases"].get("current")
-    if not current or not manifest["worker"]["present"]:
-        return True
-    return manifest.get("bbBoxCompatibility") == {"release": current, "status": "match"}
+    worker = manifest["worker"]
+    if not current or not worker["present"]:
+        return None
+    if manifest.get("bbBoxCompatibility") != {"release": current, "status": "match"}:
+        return "Backup does not prove a BB Box source match for its current release."
+    if not _has_enrollment_id(worker.get("machine")):
+        return "Backup does not record a verified BB machine enrollment."
+    return None
 
 
 def _collect_images(root, live, worker):
@@ -2395,14 +2405,14 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
             manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
             _write_private(staging / "manifest.json", manifest_bytes)
             compatibility_record = manifest.get("bbBoxCompatibility")
-            restricted = not _restore_source_matches(manifest)
+            restriction = _restore_restriction(manifest)
             restore_text = f"# Restore backup {final_id}\n\n"
             if compatibility_record:
                 source_summary = (f"BB Box source compatibility for {current}: "
                                   f"{compatibility_record['status']}.")
                 restore_text += source_summary + "\n\n"
-            if restricted:
-                restore_text += ("Manual recovery only. Preserve this backup and the recorded "
+            if restriction:
+                restore_text += (f"{restriction} Manual recovery only. Preserve this backup and the recorded "
                                  "images for private review.\n\n")
             else:
                 restore_text += (
@@ -2442,7 +2452,8 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 f"{downtime:.1f}s{pruned_text}",
                 flush=True)
             if compatibility_record:
-                print(source_summary + (" Manual recovery only." if restricted else ""), flush=True)
+                print(source_summary + (f" {restriction} Manual recovery only." if restriction else ""),
+                      flush=True)
             if restart_error is not None:
                 raise RuntimeError(
                     f"Backup {final_id} was verified, but services did not restart cleanly: "
@@ -2706,7 +2717,7 @@ def _restore_release_containers(root, manifest, worker_record):
             expected_policy = browser_profile(target)
             managed, reserve = worker_options(env, target, True)
             require(managed, "Restored worker must remain managed")
-            machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
+            machine = manifest["worker"]["machine"]
             check_codex(codex, worker_id_value, box_id, replacement_image=image)
             new_worker, new_box, new_machine = managed_box.converge(
                 target, tag, image, worker_id_value, box_id, machine, apply=True,
@@ -2819,8 +2830,8 @@ def restore_action(root, backup_id, sha):
     backups = _backups_directory(root, create=False)
     directory = backups / backup_id
     manifest = _validate_backup(directory, backup_id)
-    require(_restore_source_matches(manifest),
-            "Backup does not prove a BB Box source match for its current release. Manual recovery only.")
+    restriction = _restore_restriction(manifest)
+    require(restriction is None, f"{restriction} Manual recovery only.")
     _check_restore_home(manifest)
     total = sum(record["size"] for record in manifest["components"].values())
     require(shutil.disk_usage(root).free >= total * 2 + 16 * 1024**2,

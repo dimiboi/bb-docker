@@ -231,7 +231,6 @@ class BoxTest(unittest.TestCase):
         path = self.src / "config" / "box.json"
         path.parent.mkdir()
         desired = json.loads((ROOT / "docs" / "box.example.json").read_text())
-        desired["backends"][0]["fields"]["home-volume"] = True
         path.write_text(json.dumps(desired))
         self.fixture = Fixture(desired)
         command = patch.object(box.subprocess, "run", self.fixture.run)
@@ -244,6 +243,10 @@ class BoxTest(unittest.TestCase):
         capturing = redirect_stdout(self.output)
         capturing.__enter__()
         self.addCleanup(capturing.__exit__, None, None, None)
+
+    def test_manual_install_example_enables_home_volume(self):
+        desired = json.loads((self.src / "config" / "box.json").read_text())
+        self.assertIs(desired["backends"][0]["fields"]["home-volume"], True)
 
     def converge(self, *, apply=False, image_id=IMAGE, status=False, reserve=None,
                  recovering=False, saved=MACHINE, expected_seccomp=None):

@@ -59,16 +59,11 @@
   case $error in *'unable to apply apparmor profile'*'no such file or directory'*) ;; *) exit 0;; esac
   # A start retry must still use the named home at the volume root.
   home=bbbox-$box_id-home
-  mount_format='{{range .Mounts}}{{if eq .Destination "/home/box"}}{{.Type}}|{{.Name}}|{{.RW}}{{end}}{{end}}'
-  mount=$("$docker_cmd" inspect --format "$mount_format" "$id" 2>/dev/null) || exit 0
-  [ "$mount" = "volume|$home|true" ] || exit 0
-  spec_format='{{if .HostConfig.VolumesFrom}}{{len .HostConfig.VolumesFrom}}{{else}}0{{end}}{{range .HostConfig.Mounts}}{{if eq .Target "/home/box"}}|{{.Type}}|{{.Source}}|{{with .VolumeOptions}}{{.Subpath}}{{end}}{{end}}{{end}}'
-  spec=$("$docker_cmd" inspect --format "$spec_format" "$id" 2>/dev/null) || exit 0
-  if [ "$spec" != 0 ]; then
-    case "${spec#*|}" in
-      "volume|$home|"|"volume|$home|."|"volume|$home|./"|"volume|$home|/") ;;
-      *) echo "Cannot verify the BB Box home mount, skipping box recovery" >&2; exit 0 ;;
-    esac
+  mount_format='{"mounts":{{json .Mounts}},"configured":{{json .HostConfig.Mounts}},"tmpfs":{{json .HostConfig.Tmpfs}},"inherited":{{json .HostConfig.VolumesFrom}}}'
+  layout=$("$docker_cmd" inspect --format "$mount_format" "$id" 2>/dev/null) || exit 0
+  if ! printf '%s\n' "$layout" | node "$(dirname "$0")/check-worker-home.cjs" "$home"; then
+    echo "Cannot verify the BB Box home mount, skipping box recovery" >&2
+    exit 0
   fi
   storage=$("$docker_cmd" volume inspect --format '{{if .Options}}{{index .Options "type"}}{{end}}' "$home" 2>/dev/null) || exit 0
   if [ "$storage" = tmpfs ]; then
