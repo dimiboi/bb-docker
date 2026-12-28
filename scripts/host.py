@@ -1554,11 +1554,6 @@ def _volume_metadata(name):
     return rows[0]
 
 
-def _home_labels(worker, box):
-    return {"bbbox.box": box, "bbbox.install": worker["Config"]["Labels"].get("bbbox.install"),
-            "bbbox.home": "true"}
-
-
 def _home_metadata(name):
     volume = _volume_metadata(name)
     if volume is not None:
@@ -1566,10 +1561,23 @@ def _home_metadata(name):
     return volume
 
 
-def _worker_home(item, box):
+def _worker_home(item, box, *, allow_missing=False):
+    labels = item["Config"]["Labels"]
+    install = labels.get("bbbox.install")
+    require(labels.get("bbbox.box") == box and isinstance(install, str) and bool(install),
+            "Could not verify the worker identity")
     name = managed_box.worker_home(item, box)
     require(name, "Worker home is not mounted from its own volume")
-    return name, _home_metadata(name)
+    volume = _home_metadata(name)
+    if volume is None:
+        require(allow_missing, "Worker home volume is missing")
+    else:
+        expected = {"bbbox.box": box, "bbbox.install": install, "bbbox.home": "true"}
+        actual = volume.get("Labels")
+        require(isinstance(actual, dict)
+                and all(actual.get(key) == value for key, value in expected.items()),
+                "Worker home volume labels do not match the worker")
+    return name, volume
 
 
 def _has_enrollment_id(value):
@@ -1581,19 +1589,11 @@ def _worker_record(root, worker, box, live, *, strict):
         return {"present": False}
     item = inspect(worker)
     labels = item["Config"]["Labels"]
-    install = labels.get("bbbox.install")
-    require(isinstance(install, str) and install and labels.get("bbbox.box") == box
-            and isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
+    require(isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
             "Could not verify the worker identity")
-    volume_name, volume = _worker_home(item, box)
-    volume_present = volume is not None
-    if volume is None:
-        require(not strict, "Worker home volume is missing")
-    else:
-        expected_labels = _home_labels(item, box)
-        require(all((volume.get("Labels") or {}).get(key) == value
-                    for key, value in expected_labels.items()),
-                "Worker home volume labels do not match the worker")
+    # A stopped worker can be missing its home while we preserve the remaining state.
+    volume_name, volume = _worker_home(
+        item, box, allow_missing=not strict and item["State"].get("Running") is False)
     machine = ""
     bb_running = "bb" in live and live["bb"]["State"]["Running"]
     if bb_running:
@@ -1615,11 +1615,11 @@ def _worker_record(root, worker, box, live, *, strict):
         "box": box,
         "container": worker,
         "image": item["Image"],
-        "install": install,
+        "install": labels["bbbox.install"],
         "name": labels.get("bbbox.name"),
         "machine": machine,
         "volume": volume_name,
-        "volumePresent": volume_present,
+        "volumePresent": volume is not None,
         "volumeLabels": (volume.get("Labels") or {}) if volume is not None else {},
     }
 
@@ -1668,6 +1668,8 @@ def _restore_restriction(manifest):
         return None
     if manifest.get("bbBoxCompatibility") != {"release": current, "status": "match"}:
         return "Backup does not prove a BB Box source match for its current release."
+    if worker.get("volumePresent") is not True:
+        return "Backup does not include the worker home volume."
     if not _has_enrollment_id(worker.get("machine")):
         return "Backup does not record a verified BB machine enrollment."
     return None
@@ -2948,7 +2950,7 @@ def restore_action(root, backup_id, sha):
             require(labels.get("bbbox.box") == manifest["worker"]["box"],
                     "Restored worker identity differs from the backup")
             name, volume = _worker_home(item, manifest["worker"]["box"])
-            require(name == manifest["worker"]["volume"] and volume is not None
+            require(name == manifest["worker"]["volume"]
                     and all((volume.get("Labels") or {}).get(key) == value
                             for key, value in manifest["worker"]["volumeLabels"].items()),
                     "Restored worker home volume labels differ from the backup")

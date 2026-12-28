@@ -2,7 +2,8 @@ const fs = require("node:fs");
 const path = require("node:path").posix;
 
 const home = "/home/box";
-const volume = process.argv[2];
+const box = process.argv[2];
+const volumeName = `bbbox-${box}-home`;
 
 function mountPath(destination) {
   if (typeof destination !== "string" || !destination.startsWith("/")) {
@@ -23,7 +24,7 @@ function hasHomeRoot(layout) {
   if (mounts.length !== 1) return false;
   const [mount] = mounts;
   if (mountPath(mount.Destination) !== home || mount.Type !== "volume" ||
-      mount.Name !== volume || mount.RW !== true) return false;
+      mount.Name !== volumeName || mount.RW !== true) return false;
 
   // Inspect the structured options as the mount summary omits volume subpaths.
   const configured = (layout.configured ?? []).filter(mount => overlapsHome(mount.Target));
@@ -32,12 +33,28 @@ function hasHomeRoot(layout) {
   const [spec] = configured;
   const subpath = spec.VolumeOptions?.Subpath ?? "";
   return mountPath(spec.Target) === home && spec.Type === "volume" &&
-    spec.Source === volume && !spec.ReadOnly &&
+    spec.Source === volumeName && !spec.ReadOnly &&
     subpath.split("/").every(part => part === "" || part === ".");
 }
 
+function ownsHome(layout, volume) {
+  const install = layout.labels?.["bbbox.install"];
+  return layout.labels?.["bbbox.box"] === box && typeof install === "string" && install !== "" &&
+    volume.name === volumeName && volume.labels?.["bbbox.box"] === box &&
+    volume.labels?.["bbbox.install"] === install && volume.labels?.["bbbox.home"] === "true";
+}
+
+const refusal = "Cannot verify the BB Box home mount and ownership, skipping box recovery";
 try {
-  if (!hasHomeRoot(JSON.parse(fs.readFileSync(0, "utf8")))) process.exitCode = 1;
+  const [layout, volume] = JSON.parse(fs.readFileSync(0, "utf8"));
+  if (volume.type === "tmpfs") {
+    console.error("BB Box home uses tmpfs. Preserve its files separately before recovery.");
+    process.exitCode = 1;
+  } else if (!hasHomeRoot(layout) || !ownsHome(layout, volume)) {
+    console.error(refusal);
+    process.exitCode = 1;
+  }
 } catch {
+  console.error(refusal);
   process.exitCode = 1;
 }

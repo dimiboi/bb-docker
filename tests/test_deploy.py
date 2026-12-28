@@ -968,6 +968,16 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.box.volume_options = {"type": "tmpfs"}
         self.assert_deploy_refused_without_writes("recover", RuntimeError, "uses tmpfs")
 
+    def test_cold_recovery_requires_owned_home_before_starting_controller(self):
+        self.use_baseline_worker_image()
+        self.live["bb"]["State"]["Running"] = False
+        self.box.running = self.box.connected = False
+        with patch.object(self.box, "volume_install", "foreign"):
+            self.assert_deploy_refused_without_writes("recover", SystemExit, "home volume labels")
+        self.deploy("recover")
+        self.assertEqual(self.box.actions, ["start"])
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
     def test_compatible_rollback_checks_worker_before_rebuild(self):
         self.publish_second()
         self.use_baseline_worker_image()

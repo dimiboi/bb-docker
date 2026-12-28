@@ -20,6 +20,7 @@ BOX = "test-box"
 BOX_ID = "a" * 64
 OTHER_ID = "b" * 64
 PROFILE_ERROR = "unable to apply apparmor profile: no such file or directory"
+INSTALL = "install-fixture"
 
 
 class OfflineTest(unittest.TestCase):
@@ -415,7 +416,7 @@ elif operation == 'inspect':
     elif target == os.environ['TEST_BOX_ID']:
         if '"configured":' in args[2]:
             assert all(field in args[2] for field in (
-                '.Mounts', '.HostConfig.Mounts', '.HostConfig.Tmpfs', '.HostConfig.VolumesFrom'))
+                '.Mounts', '.HostConfig.Mounts', '.HostConfig.Tmpfs', '.HostConfig.VolumesFrom', '.Config.Labels'))
             print(os.environ['TEST_HOME_LAYOUT'])
         else:
             print('|'.join((target, os.environ['TEST_STATUS'],
@@ -424,14 +425,16 @@ elif operation == 'inspect':
         sys.exit(1)
 elif operation == 'volume' and args[1] == 'inspect':
     assert args[-1] == 'bbbox-' + os.environ['BB_BOX_ID'] + '-home'
-    print(os.environ['TEST_HOME_STORAGE'])
+    assert all(field in args[3] for field in ('.Name', '.Labels', '.Options'))
+    print(os.environ['TEST_HOME_METADATA'])
 elif operation != 'start':
     sys.exit(2)
 """)
 
     def recover(self, *, box=BOX, status="exited", profile="apparmor=bb-box-nested-v1",
                 error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader="",
-                extra_mounts=(), configured=None, inherited=None, tmpfs=None, home_storage=""):
+                extra_mounts=(), configured=None, inherited=None, tmpfs=None, home_storage=None,
+                worker_labels=None, volume_labels=None):
         self.log.unlink(missing_ok=True)
         boxes = [
             (f"/bbbox-{BOX}-0123abcd", BOX, BOX_ID),
@@ -441,18 +444,22 @@ elif operation != 'start':
         ]
         if ambiguous:
             boxes.append((f"/bbbox-{BOX}", BOX, OTHER_ID))
+        labels = {"bbbox.box": BOX, "bbbox.install": INSTALL}
         layout = {
             "mounts": [{"Destination": "/home/box", "Type": "volume", "RW": True,
                         "Name": f"bbbox-{BOX}-home"}, *extra_mounts],
             "configured": configured, "inherited": inherited, "tmpfs": tmpfs,
+            "labels": labels if worker_labels is None else worker_labels,
         }
+        metadata = {"name": f"bbbox-{BOX}-home", "type": home_storage,
+                    "labels": {**labels, "bbbox.home": "true"} if volume_labels is None else volume_labels}
         env = dict(self.env, PATH=f"{self.bin}:{os.defpath}",
                    BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
                    DOCKER_CLI=str(self.bin / "docker"), TEST_BOXES=json.dumps(boxes),
                    TEST_BOX_ID=BOX_ID, TEST_STATUS=status, TEST_PROFILE=profile,
                    TEST_ERROR=error, TEST_LOADER_HEALTH=loader, TEST_ENGINE=engine,
                    TEST_ENGINE_LOADER=engine_loader, TEST_HOME_LAYOUT=json.dumps(layout),
-                   TEST_HOME_STORAGE=home_storage)
+                   TEST_HOME_METADATA=json.dumps(metadata))
         result = self.run_command([
             "/bin/sh", ROOT / "security/recover.sh", "/bin/sh", "-c", "echo controller",
         ], env=env)
@@ -502,6 +509,17 @@ elif operation != 'start':
         self.assertEqual(self.recover(configured=[dict(spec, VolumeOptions={"Subpath": "alternate-home"})],
                                       inherited=inherited), [])
         self.assertEqual(self.recover(configured=[spec], inherited=inherited), [[BOX_ID]])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
+    def test_boot_retry_requires_matching_home_ownership_labels(self):
+        labels = {"bbbox.box": BOX, "bbbox.install": INSTALL, "bbbox.home": "true"}
+        self.assertEqual(self.recover(volume_labels=labels), [[BOX_ID]])
+        for key, foreign in (("bbbox.box", "other-box"), ("bbbox.install", "other-install"),
+                             ("bbbox.home", "false")):
+            for invalid in ({**labels, key: foreign}, {k: v for k, v in labels.items() if k != key}):
+                with self.subTest(labels=invalid):
+                    self.assertEqual(self.recover(volume_labels=invalid), [])
+        self.assertEqual(self.recover(worker_labels={"bbbox.box": BOX}), [])
 
     @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
     def test_boot_retry_refuses_mount_overlap_and_accepts_siblings(self):

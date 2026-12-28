@@ -681,6 +681,40 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), REV)
         self.assertEqual(host.pointer(self.root, "previous"), PREV)
 
+    def test_source_matched_backup_without_worker_home_is_manual_only(self):
+        volume = self.fake.volumes.pop(HOME_VOLUME)
+        with self.assertRaisesRegex(SystemExit, "home volume is missing"):
+            host.backup_action(self.root, REV, "manual")
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.events, [])
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        backup_id = host.backup_action(self.root, REV, "manual")
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], MACHINE)
+        self.assertIs(manifest["worker"]["volumePresent"], False)
+        self.assertFalse((directory / "worker-home.tar.gz").exists())
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("does not include the worker home volume. Manual recovery only.", guide)
+        self.assertNotIn("scripts/deploy.py restore", guide)
+
+        self.fake.volumes[HOME_VOLUME] = volume
+        contents = volume["data"] = volume_tar({"marker": b"newer home\n"})
+        events = list(self.fake.events)
+        tree = set(self.root.rglob("*"))
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "docker") as docker:
+            with self.assertRaisesRegex(SystemExit, r"worker home volume\. Manual recovery only"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            docker.assert_not_called()
+        self.assertEqual(self.fake.events, events)
+        self.assertEqual(volume["data"], contents)
+        self.assertEqual(set(self.root.rglob("*")), tree)
+        self.assertEqual((self.root / "data/bb.db").read_text(), "controller state\n")
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
+
     def test_restore_refuses_invalid_or_unbound_source_before_touching_live_state(self):
         backup_id = self.backup()
         directory = self.backup_dir(backup_id)
@@ -977,12 +1011,45 @@ class BackupTest(unittest.TestCase):
 
     def test_restore_recreates_absent_volume_with_recorded_labels(self):
         backup_id = self.backup()
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        home = self.fake.volumes.pop(HOME_VOLUME)
         del self.fake.volumes["bb-engine_data"]
         snapshot_id = host.restore_action(self.root, backup_id, REV)
-        self.assertTrue(snapshot_id)
+        snapshot = self.backup_dir(snapshot_id)
+        manifest = host._validate_backup(snapshot, snapshot_id)
+        self.assertIs(manifest["worker"]["volumePresent"], False)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertFalse((snapshot / "worker-home.tar.gz").exists())
+        self.assertIn("Manual recovery only", (snapshot / "RESTORE.md").read_text())
+        self.assertIn("volume-create:" + HOME_VOLUME, self.fake.events)
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["Labels"], home["Labels"])
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["data"], home["data"])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
         volume = self.fake.volumes["bb-engine_data"]
         self.assertEqual(volume["Labels"], {"role": "engine"})
         self.assertIn("volume-create:bb-engine_data", self.fake.events)
+
+    def test_offline_worker_restart_requires_an_owned_home(self):
+        for item in (self.fake.worker(), self.fake.containers["bb"]):
+            item["State"].update(Running=False, Status="exited", Pid=0)
+        worker = {"present": True, "box": BOX, "container": WORKER}
+
+        def start():
+            host._start_runtime(worker, {}, start_controller=False, start_worker=True,
+                                start_engine=False, verify_services=False, strict=False)
+
+        home = self.fake.volumes.pop(HOME_VOLUME)
+        with self.assertRaisesRegex(SystemExit, "home volume is missing"):
+            start()
+        self.fake.volumes[HOME_VOLUME] = home
+        with patch.dict(home["Labels"], {"bbbox.home": "false"}):
+            with self.assertRaisesRegex(SystemExit, "home volume labels"):
+                start()
+        self.assertEqual(self.fake.events, [])
+        self.assertFalse(self.fake.worker()["State"]["Running"])
+        start()
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.events, ["start:worker"])
 
     def test_restore_refuses_tmpfs_destination_before_snapshot_or_volume_writes(self):
         backup_id = self.backup()
