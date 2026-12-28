@@ -342,7 +342,11 @@ class VMTests(unittest.TestCase):
         vm.ids.side_effect = [controller, new_controller, new_controller, recovered]
         checkout.return_value.__enter__.return_value.side_effect = ["intermediate", upgraded, failed]
         rejected = subprocess.CompletedProcess([], 1, b"bb build setup", b"docker compose -p failed")
-        vm.deploy.side_effect = [None, rejected, None, None, None, None]
+        def deploy(commit, *args, **kwargs):
+            if commit in (failed, upgraded):
+                checkout.return_value.__exit__.assert_not_called()
+            return rejected if commit == failed else None
+        vm.deploy.side_effect = deploy
         run.lifecycle(vm, revision)
         refuse_queued.assert_called_once_with(vm, revision, upgraded)
         self.assertEqual(vm.deploy.call_args_list, [
