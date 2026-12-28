@@ -727,6 +727,9 @@ class UpstreamDeploymentTests(unittest.TestCase):
         count = len(self.box.actions)
         result = self.box.run(args, **kwargs)
         self.events.extend(("box", action) for action in self.box.actions[count:])
+        if not kwargs.get("encoding"):
+            result.stdout = result.stdout.encode()
+            result.stderr = result.stderr.encode()
         return result
 
     def check_codex(self, *args, **kwargs):
@@ -958,6 +961,13 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.live["bb"]["State"]["Running"] = False
         self.assert_deploy_refused_without_writes("recover", SystemExit, "recorded upstream BB Box pin")
 
+    def test_cold_recovery_refuses_tmpfs_home_before_starting_controller(self):
+        self.use_baseline_worker_image()
+        self.live["bb"]["State"]["Running"] = False
+        self.box.running = self.box.connected = False
+        self.box.volume_options = {"type": "tmpfs"}
+        self.assert_deploy_refused_without_writes("recover", RuntimeError, "uses tmpfs")
+
     def test_compatible_rollback_checks_worker_before_rebuild(self):
         self.publish_second()
         self.use_baseline_worker_image()
@@ -992,6 +1002,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.use_baseline_worker_image()
         self.box.image = IMAGE
         self.box.replacement_mounts = [{"Type": "volume", "Target": "/home/box",
+                                       "Source": VOLUME,
                                        "VolumeOptions": {"Subpath": "alternate-home"}}]
         before = host.files(self.releases)
         with self.assertRaisesRegex(RuntimeError, "home uses a subdirectory"):

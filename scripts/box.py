@@ -240,22 +240,58 @@ def _overlaps_home(path):
     return path == HOME or path == "/" or HOME.startswith(path + "/") or path.startswith(HOME + "/")
 
 
-def _check_home_mount_options(host):
+def _check_home_mount_options(host, volume):
     # Docker's mount summary omits the subpath of a structured volume mount.
     configured = host.get("Mounts")
-    if configured is None:
-        return
-    overlapping = [(path, mount) for mount in _rows(configured, "Docker mount options")
+    mounts = [] if configured is None else _rows(configured, "Docker mount options")
+    overlapping = [(path, mount) for mount in mounts
                    if _overlaps_home(path := _mount_path(mount.get("Target")))]
     if overlapping:
         path, mount = overlapping[0]
         _require(len(overlapping) == 1 and path == HOME and mount.get("Type") == "volume",
                  "Docker mount options overlap the BB Box home")
+        if volume:
+            _require(mount.get("Source") == volume and not mount.get("ReadOnly"),
+                     "Docker mount options do not match the BB Box home")
         options = mount.get("VolumeOptions")
         if options is not None:
             subpath = _object(options, "Docker volume options").get("Subpath", "")
             _require(isinstance(subpath, str) and all(part in ("", ".") for part in subpath.split("/")),
                      "Worker home uses a subdirectory of its BB Box volume")
+    # A volume inherited through VolumesFrom keeps the donor's subpath. Only
+    # an explicit matching root mount can establish that it overrides inheritance.
+    if volume and host.get("VolumesFrom"):
+        _require(bool(overlapping), "Cannot verify the root of an inherited BB Box home. "
+                 "Preserve the original worker and its files for manual review.")
+
+
+def worker_home(item, box_id):
+    """Return the verified mount name, or None for a home in the writable layer."""
+    host = _object(item.get("HostConfig"), "Docker worker inspect")
+    tmpfs = host.get("Tmpfs")
+    if tmpfs is not None:
+        _require(isinstance(tmpfs, dict)
+                 and not any(_overlaps_home(_mount_path(path)) for path in tmpfs),
+                 "A temporary filesystem overlaps the BB Box home")
+    mounts = [(path, mount) for mount in _rows(item.get("Mounts"), "Docker worker mounts")
+              if _overlaps_home(path := _mount_path(mount.get("Destination")))]
+    volume = None
+    if mounts:
+        path, mount = mounts[0]
+        _require(len(mounts) == 1 and path == HOME and mount.get("Type") == "volume"
+                 and mount.get("Name") == f"bbbox-{box_id}-home" and mount.get("RW") is True,
+                 "Worker home is not mounted from its own writable BB Box volume")
+        volume = mount["Name"]
+    _check_home_mount_options(host, volume)
+    return volume
+
+
+def check_home_storage(volume):
+    options = volume.get("Options")
+    if options is not None:
+        options = _object(options, "Docker home volume options")
+        _require(options.get("type") != "tmpfs", "The BB Box home volume uses tmpfs. "
+                 "Preserve its files separately while the original worker remains mounted.")
 
 
 def _worker_ids(box_id=""):
@@ -295,24 +331,10 @@ def _inspect_worker(worker, box_id, apparmor=None):
              "BB Box worker has unsafe Docker privileges")
     _require(not apparmor or row.get("AppArmorProfile") == apparmor,
              "BB Box worker AppArmor profile does not match the deployment")
-    _check_home_mount_options(host)
     mounts = _rows(row.get("Mounts"), action)
     _require(not any(_mounts_docker_socket(mount) for mount in mounts),
              "BB Box worker has a host Docker socket mount")
-    tmpfs = host.get("Tmpfs")
-    if tmpfs is not None:
-        _require(isinstance(tmpfs, dict)
-                 and not any(_overlaps_home(_mount_path(path)) for path in tmpfs),
-                 "A temporary filesystem overlaps the BB Box home")
-    mounts = [(path, mount) for mount in mounts
-              if _overlaps_home(path := _mount_path(mount.get("Destination")))]
-    home = None
-    if mounts:
-        path, mount = mounts[0]
-        _require(len(mounts) == 1 and path == HOME and mount.get("Type") == "volume"
-                 and mount.get("Name") == f"bbbox-{box_id}-home" and mount.get("RW") is True,
-                 "Worker home is not mounted from its own writable BB Box volume")
-        home = mount["Name"]
+    home = worker_home(row, box_id)
     return _Worker(worker, image, install, name, running, home, labels.get("bbbox.rebuild-from"),
                    _docker_seccomp(options))
 
@@ -321,18 +343,23 @@ def _home_labels(worker, box_id):
     return {"bbbox.box": box_id, "bbbox.install": worker.install, "bbbox.home": "true"}
 
 
+def _inspect_home_volume(volume):
+    action = "Inspect BB Box home volume"
+    rows = _rows(_json(_command(action, "docker", "volume", "inspect", volume), action), action)
+    _require(len(rows) == 1 and rows[0].get("Name") == volume,
+             "Could not verify the BB Box home volume")
+    check_home_storage(rows[0])
+    return rows[0]
+
+
 def _verify_volume(worker, box_id):
     action = "Read BB Box installation ID"
     install = _object(_bb(action, "box", "install-id"), action).get("installId")
     _require(isinstance(install, str) and INSTALL_ID.fullmatch(install),
              "Invalid live BB Box installation ID")
     _require(worker.install == install, "Worker does not belong to the live BB Box installation")
-    volume = f"bbbox-{box_id}-home"
-    action = "Inspect BB Box home volume"
-    rows = _rows(_json(_command(action, "docker", "volume", "inspect", volume), action), action)
-    _require(len(rows) == 1 and rows[0].get("Name") == volume,
-             "Could not verify the BB Box home volume")
-    labels = _object(rows[0].get("Labels"), action)
+    volume = _inspect_home_volume(worker.home)
+    labels = _object(volume.get("Labels"), "BB Box home volume labels")
     _require(all(labels.get(key) == value for key, value in _home_labels(worker, box_id).items()),
              "BB Box home volume ownership labels do not match the worker")
 
@@ -466,6 +493,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
                  "Existing worker requires a configured BB Box plugin")
         if plugin == "running":
             _verify_volume(original, box_id)
+        else:
+            _inspect_home_volume(original.home)
     else:
         _check_creation()
 

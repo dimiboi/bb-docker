@@ -120,7 +120,7 @@ class FakeDocker:
             IMAGE_WORKER: {"tags": ["fixture/worker:1"], "size": 4096},
         }
         self.volumes = {
-            HOME_VOLUME: {"Name": HOME_VOLUME,
+            HOME_VOLUME: {"Name": HOME_VOLUME, "Driver": "local", "Options": None,
                           "Labels": {"bbbox.box": BOX, "bbbox.install": INSTALL,
                                      "bbbox.home": "true"},
                           "data": volume_tar({"marker": b"home-state\n"})},
@@ -744,6 +744,30 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(names, ["stop:worker", "stop:engine", "stop:bb",
                                  "start:bb", "start:worker", "start:engine"])
 
+    def test_backup_refuses_tmpfs_backing_before_stopping_or_mounting_the_home(self):
+        volume = self.fake.volumes[HOME_VOLUME]
+        contents = volume["data"]
+        volume["Options"] = {"type": "tmpfs", "device": "tmpfs", "o": "size=1g"}
+        with patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs.*Preserve its files"):
+                self.backup()
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(volume["data"], contents)
+        self.assertFalse((self.root / "backups").exists())
+        volume["Options"] = None
+        backup_id = self.backup()
+        self.assertIn("worker_home", host._validate_backup(self.backup_dir(backup_id), backup_id)["components"])
+
+    def test_backup_refuses_inherited_home_before_stopping_worker(self):
+        self.fake.worker()["HostConfig"]["VolumesFrom"] = ["donor:rw"]
+        with self.assertRaisesRegex(RuntimeError, "inherited BB Box home"):
+            self.backup()
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertFalse((self.root / "backups").exists())
+
     def test_archive_metadata_xattr_acl_and_ugos_exception(self):
         attributes = {"SCHILY.xattr.user.test": "value",
                       "SCHILY.acl.access": "user:1000:rwx"}
@@ -925,6 +949,58 @@ class BackupTest(unittest.TestCase):
         volume = self.fake.volumes["bb-engine_data"]
         self.assertEqual(volume["Labels"], {"role": "engine"})
         self.assertIn("volume-create:bb-engine_data", self.fake.events)
+
+    def test_restore_refuses_tmpfs_destination_before_snapshot_or_volume_writes(self):
+        backup_id = self.backup()
+        volume = self.fake.volumes[HOME_VOLUME]
+        contents = volume["data"]
+        self.fake.events.clear()
+        data = (self.root / "data/bb.db").read_bytes()
+        volume["Options"] = {"type": "tmpfs", "device": "tmpfs"}
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+        self.assertEqual((self.root / "data/bb.db").read_bytes(), data)
+        self.assertEqual(volume["data"], contents)
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
+        self.assertTrue(self.backup_dir(backup_id).is_dir())
+
+    def test_restore_write_rechecks_home_storage(self):
+        volume = self.fake.volumes[HOME_VOLUME]
+        volume["Options"] = {"type": "tmpfs"}
+        with patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host._restore_volume(HOME_VOLUME, volume["Labels"], IMAGE_WORKER,
+                                     self.root / "unused.tar.gz", self.root, worker_home=True)
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+
+    def test_restore_refuses_an_unsafe_live_home_after_the_snapshot_before_stops(self):
+        backup_id = self.backup()
+        self.fake.events.clear()
+        volume = self.fake.volumes[HOME_VOLUME]
+
+        def snapshot(*args, **kwargs):
+            volume["Options"] = {"type": "tmpfs"}
+            return backup_id
+
+        with patch.object(host, "_create_backup", side_effect=snapshot):
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host.restore_action(self.root, backup_id, REV)
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+
+    def test_restore_failure_cleanup_leaves_tmpfs_worker_running(self):
+        self.fake.volumes[HOME_VOLUME]["Options"] = {"type": "tmpfs"}
+        host._emergency_stop()
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertNotIn("stop:worker", self.fake.events)
 
     def test_restore_invalid_id_and_snapshot_failure_fail_closed(self):
         backup_id = self.backup()

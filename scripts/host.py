@@ -790,6 +790,8 @@ def deploy(root, action, sha, tmp):
     if managed:
         if prior and not rollback:
             _managed_release_pin(old)
+        if worker and offline and not fresh:
+            _worker_home(inspect(worker), box)
         if not prior and worker:
             receipt = root / "migrations" / box / "receipt.json"
             require(not (receipt.exists() or receipt.is_symlink()),
@@ -1556,6 +1558,19 @@ def _home_labels(worker, box):
             "bbbox.home": "true"}
 
 
+def _home_metadata(name):
+    volume = _volume_metadata(name)
+    if volume is not None:
+        managed_box.check_home_storage(volume)
+    return volume
+
+
+def _worker_home(item, box):
+    name = managed_box.worker_home(item, box)
+    require(name, "Worker home is not mounted from its own volume")
+    return name, _home_metadata(name)
+
+
 def _worker_record(root, worker, box, live, *, strict):
     if not worker:
         return {"present": False}
@@ -1565,13 +1580,7 @@ def _worker_record(root, worker, box, live, *, strict):
     require(isinstance(install, str) and install and labels.get("bbbox.box") == box
             and isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
             "Could not verify the worker identity")
-    homes = [mount for mount in item.get("Mounts", [])
-             if mount.get("Destination") == "/home/box"]
-    require(len(homes) == 1 and homes[0].get("Type") == "volume"
-            and homes[0].get("Name") == f"bbbox-{box}-home" and homes[0].get("RW") is True,
-            "Worker home is not mounted from its own volume")
-    volume_name = homes[0]["Name"]
-    volume = _volume_metadata(volume_name)
+    volume_name, volume = _worker_home(item, box)
     volume_present = volume is not None
     if volume is None:
         require(not strict, "Worker home volume is missing")
@@ -1963,6 +1972,7 @@ def _start_runtime(worker_record, engine_record, *, start_controller, start_work
                     pass
     if start_worker and worker_record.get("present"):
         worker_id_value = worker_record.get("container") or worker_id(allow_stopped=True)[0]
+        _worker_home(inspect(worker_id_value), worker_record["box"])
         if _container_running(worker_id_value):
             pass
         elif _container_exists("bb") and _container_running("bb"):
@@ -2547,12 +2557,13 @@ def _restore_images(manifest, archive):
             docker("image", "tag", image, tag, timeout=120)
 
 
-def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()):
+def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=(), *, worker_home=False):
     require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image),
             "Backup has no image for volume extraction")
     require(image_id(image) == image, "Backup volume helper image is unavailable")
     _validate_excludes(exclude_patterns)
-    info = _volume_metadata(volume)
+    metadata = _home_metadata if worker_home else _volume_metadata
+    info = metadata(volume)
     preserved = None
     preserved_manifest = {}
     if info is None:
@@ -2561,7 +2572,7 @@ def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()
             arguments.extend(("--label", f"{key}={value}"))
         arguments.append(volume)
         docker(*arguments, timeout=120)
-        info = _volume_metadata(volume)
+        info = metadata(volume)
         require(info is not None, "Could not create the restored volume")
     else:
         require(all((info.get("Labels") or {}).get(key) == value
@@ -2602,14 +2613,18 @@ def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()
     require(_matches_restore(combined, actual), "Restored volume does not match the backup")
 
 
-def _check_restore_targets(manifest):
+def _check_restore_home(manifest):
     worker = manifest["worker"]
     if worker.get("present"):
-        info = _volume_metadata(worker["volume"])
+        info = _home_metadata(worker["volume"])
         if info is not None:
             require(all((info.get("Labels") or {}).get(key) == value
                         for key, value in worker["volumeLabels"].items()),
                     "Worker home volume labels differ from the backup")
+
+
+def _check_restore_targets(manifest):
+    _check_restore_home(manifest)
     engine = manifest["engine"]
     if engine.get("volume") and engine.get("volumeIncluded", True):
         info = _volume_metadata(engine["volume"])
@@ -2763,12 +2778,11 @@ def _emergency_stop():
         names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
     except RuntimeError:
         return
-    order = []
     if "bb" in names and _container_running("bb"):
         try:
-            worker = worker_id(allow_stopped=True)[0]
-            box = worker_id(allow_stopped=True)[1]
+            worker, box = worker_id(allow_stopped=True)
             if worker and _container_running(worker):
+                _worker_home(inspect(worker), box)
                 docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
         except (RuntimeError, SystemExit):
             pass
@@ -2786,11 +2800,17 @@ def _emergency_stop():
     except RuntimeError:
         pass
     try:
-        for candidate in docker("ps", "-aq", "--no-trunc", "--filter", "label=bbbox.box").splitlines():
-            if candidate and _container_running(candidate):
-                docker("stop", candidate, timeout=120)
+        candidates = docker("ps", "-aq", "--no-trunc", "--filter", "label=bbbox.box").splitlines()
     except RuntimeError:
-        pass
+        return
+    for candidate in candidates:
+        try:
+            item = inspect(candidate)
+            if item["State"]["Running"]:
+                _worker_home(item, item["Config"]["Labels"]["bbbox.box"])
+                docker("stop", candidate, timeout=120)
+        except (RuntimeError, SystemExit, KeyError):
+            continue
 
 
 def restore_action(root, backup_id, sha):
@@ -2801,6 +2821,7 @@ def restore_action(root, backup_id, sha):
     manifest = _validate_backup(directory, backup_id)
     require(_restore_source_matches(manifest),
             "Backup does not prove a BB Box source match for its current release. Manual recovery only.")
+    _check_restore_home(manifest)
     total = sum(record["size"] for record in manifest["components"].values())
     require(shutil.disk_usage(root).free >= total * 2 + 16 * 1024**2,
             "Need more free space on the deployment volume for restore and its snapshot")
@@ -2817,21 +2838,22 @@ def restore_action(root, backup_id, sha):
         include_images=False)
     snapshot_path = str(root / "backups" / snapshot_id)
     print(f"Preserved current state in backups/{snapshot_id}", flush=True)
+    _load_box_id(root)
+    live = _backup_inventory(root)
+    worker, box = worker_id(allow_stopped=True)
+    worker_record = (_worker_record(root, worker, box, live, strict=False)
+                     if worker else {"present": False})
+    if manifest["worker"].get("present"):
+        require(worker_record.get("present")
+                and worker_record["box"] == manifest["worker"]["box"]
+                and worker_record["volume"] == manifest["worker"]["volume"],
+                "Stopped worker identity or home mount differs from the backup")
+        _check_restore_home(manifest)
+    engine_record = _engine_record(live)
+    bb_running = "bb" in live and live["bb"]["State"]["Running"]
+    worker_running = bool(worker and inspect(worker)["State"].get("Running"))
+    engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
     try:
-        _load_box_id(root)
-        live = _backup_inventory(root)
-        worker, box = worker_id(allow_stopped=True)
-        worker_record = (_worker_record(root, worker, box, live, strict=False)
-                         if worker else {"present": False})
-        if manifest["worker"].get("present"):
-            require(worker_record.get("present")
-                    and worker_record["box"] == manifest["worker"]["box"]
-                    and worker_record["volume"] == manifest["worker"]["volume"],
-                    "Stopped worker identity or home mount differs from the backup")
-        engine_record = _engine_record(live)
-        bb_running = "bb" in live and live["bb"]["State"]["Running"]
-        worker_running = bool(worker and inspect(worker)["State"].get("Running"))
-        engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
         if worker_running:
             if bb_running:
                 docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
@@ -2871,7 +2893,7 @@ def restore_action(root, backup_id, sha):
                 worker_excludes = manifest.get("excludes", {}).get("workerHome", [])
                 _restore_volume(manifest["worker"]["volume"], manifest["worker"]["volumeLabels"],
                                 manifest["worker"]["image"], components["worker-home.tar.gz"],
-                                volume_staging, exclude_patterns=worker_excludes)
+                                volume_staging, exclude_patterns=worker_excludes, worker_home=True)
             if (manifest["engine"].get("volume")
                     and manifest["engine"].get("volumeIncluded", True)):
                 helper = (manifest["worker"].get("image")
@@ -2914,14 +2936,8 @@ def restore_action(root, backup_id, sha):
             labels = item["Config"]["Labels"]
             require(labels.get("bbbox.box") == manifest["worker"]["box"],
                     "Restored worker identity differs from the backup")
-            homes = [mount for mount in item.get("Mounts", [])
-                     if mount.get("Destination") == "/home/box"]
-            require(len(homes) == 1 and homes[0].get("Type") == "volume"
-                    and homes[0].get("Name") == manifest["worker"]["volume"]
-                    and homes[0].get("RW") is True,
-                    "Restored worker home mount differs from the backup")
-            volume = _volume_metadata(manifest["worker"]["volume"])
-            require(volume is not None
+            name, volume = _worker_home(item, manifest["worker"]["box"])
+            require(name == manifest["worker"]["volume"] and volume is not None
                     and all((volume.get("Labels") or {}).get(key) == value
                             for key, value in manifest["worker"]["volumeLabels"].items()),
                     "Restored worker home volume labels differ from the backup")

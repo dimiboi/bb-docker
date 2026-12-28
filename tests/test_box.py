@@ -48,6 +48,7 @@ class Fixture:
         self.install_reply = {"installId": INSTALL}
         self.volume_install = INSTALL
         self.volume_box = BOX_ID
+        self.volume_options = None
         self.home_label = "true"
         self.worker_box = BOX_ID
         self.home_mount = {"Destination": "/home/box", "Type": "volume", "Name": VOLUME, "RW": True}
@@ -108,7 +109,8 @@ class Fixture:
         if args[:3] == ("docker", "volume", "inspect"):
             self.reads.append("volume")
             assert args[3] == VOLUME
-            return [{"Name": VOLUME, "Labels": {"bbbox.box": self.volume_box, "bbbox.home": self.home_label,
+            return [{"Name": VOLUME, "Driver": "local", "Options": self.volume_options,
+                     "Labels": {"bbbox.box": self.volume_box, "bbbox.home": self.home_label,
                                                "bbbox.install": self.volume_install}}]
         if args[:3] == ("docker", "image", "inspect"):
             self.reads.append("image")
@@ -506,6 +508,36 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(fake.actions, ["rebuild"])
         self.assertEqual(fake.container, NEW)
         self.assertFalse(fake.running)
+
+    def test_inherited_home_requires_a_matching_direct_root_before_start_or_rebuild(self):
+        fake = self.fixture
+        fake.host_config["VolumesFrom"] = ["donor:rw"]
+        sibling = {"Target": "/home/box-tools", "Type": "volume",
+                   "VolumeOptions": {"Subpath": "tools"}}
+        fake.extra_mounts = [{"Destination": "/home/box-tools", "Type": "volume"}]
+        for running in (True, False):
+            fake.running = fake.connected = running
+            fake.image = OLD_IMAGE if running else IMAGE
+            for configured in (None, [sibling]):
+                with self.subTest(running=running, configured=configured):
+                    fake.host_config["Mounts"] = configured
+                    self.assert_blocked("inherited BB Box home", apply=True, recovering=not running)
+                    self.assertEqual(fake.actions, [])
+        fake.host_config["Mounts"] = [sibling, {"Target": "/home/box", "Type": "volume", "Source": VOLUME}]
+        self.assertEqual(self.converge(apply=True, recovering=True), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["start"])
+
+    def test_tmpfs_backed_named_volume_refuses_start_and_rebuild(self):
+        fake = self.fixture
+        fake.volume_options = {"type": "tmpfs", "device": "tmpfs", "o": "size=1g"}
+        self.assert_blocked("uses tmpfs.*Preserve its files", apply=True)
+        fake.running = fake.connected = False
+        fake.image = IMAGE
+        self.assert_blocked("uses tmpfs", apply=True, recovering=True)
+        self.assertEqual(fake.actions, [])
+        fake.volume_options = None
+        self.assertEqual(self.converge(apply=True, recovering=True), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["start"])
 
     def test_size_drift_plan_status_and_idempotent_resize(self):
         fake = self.fixture

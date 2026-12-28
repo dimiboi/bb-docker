@@ -410,16 +410,25 @@ elif operation == 'inspect':
     elif target == 'bb-engine' and os.environ.get('TEST_ENGINE'):
         print(os.environ['TEST_ENGINE'])
     elif target == os.environ['TEST_BOX_ID']:
-        print('|'.join((target, os.environ['TEST_STATUS'],
-                       json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
+        if 'HostConfig.VolumesFrom' in args[2]:
+            print(os.environ['TEST_HOME_SPEC'])
+        elif '.Mounts' in args[2]:
+            print('volume|bbbox-' + os.environ['BB_BOX_ID'] + '-home|true')
+        else:
+            print('|'.join((target, os.environ['TEST_STATUS'],
+                           json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
     else:
         sys.exit(1)
+elif operation == 'volume' and args[1] == 'inspect':
+    assert args[-1] == 'bbbox-' + os.environ['BB_BOX_ID'] + '-home'
+    print(os.environ['TEST_HOME_STORAGE'])
 elif operation != 'start':
     sys.exit(2)
 """)
 
     def recover(self, *, box=BOX, status="exited", profile="apparmor=bb-box-nested-v1",
-                error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader=""):
+                error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader="",
+                home_spec="0", home_storage=""):
         self.log.unlink(missing_ok=True)
         boxes = [
             (f"/bbbox-{BOX}-0123abcd", BOX, BOX_ID),
@@ -433,7 +442,8 @@ elif operation != 'start':
                    DOCKER_CLI=str(self.bin / "docker"), TEST_BOXES=json.dumps(boxes),
                    TEST_BOX_ID=BOX_ID, TEST_STATUS=status, TEST_PROFILE=profile,
                    TEST_ERROR=error, TEST_LOADER_HEALTH=loader, TEST_ENGINE=engine,
-                   TEST_ENGINE_LOADER=engine_loader)
+                   TEST_ENGINE_LOADER=engine_loader, TEST_HOME_SPEC=home_spec,
+                   TEST_HOME_STORAGE=home_storage)
         result = self.run_command([
             "/bin/sh", ROOT / "security/recover.sh", "/bin/sh", "-c", "echo controller",
         ], env=env)
@@ -472,6 +482,13 @@ elif operation != 'start':
         ):
             with self.subTest(engine=data, health=health):
                 self.assertEqual(self.recover(box="", engine=data, engine_loader=health), [])
+
+    def test_boot_retry_requires_a_persistent_home_root(self):
+        self.assertEqual(self.recover(home_spec="1"), [])
+        self.assertEqual(self.recover(home_storage="tmpfs"), [])
+        spec = f"1|volume|bbbox-{BOX}-home|"
+        self.assertEqual(self.recover(home_spec=spec + "alternate"), [])
+        self.assertEqual(self.recover(home_spec=spec), [[BOX_ID]])
 
 
 class FirewallTests(OfflineTest):
