@@ -25,7 +25,7 @@ Use [v0.6.1](https://github.com/ahkohd/bb-box/releases/tag/v0.6.1) as the review
 | Archive | `https://codeload.github.com/ahkohd/bb-box/tar.gz/6f4e3ff86e853e7d385956ea6c1a3bce7885d413` |
 | Archive SHA-256 | `413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be` |
 
-Keep the release-local constants in `scripts/box.py`, `worker/build.sh` and the fast VM fixture aligned with a cross-file test. This preserves standalone shell builds and the ability to load each retained release's own Python module. A shared runtime configuration loader would add dependencies to all three paths.
+Keep the release-local constants in `scripts/box.py`, `worker/build.sh` and the fast VM fixture aligned with a cross-file test. This preserves standalone shell builds. For managed status, recovery, rollback and restore, the current worker reconciler uses the upstream pin recorded by the selected verified release. This keeps the same home and enrollment checks across supported releases. A managed release without a recorded upstream pin requires separate preparation.
 
 Check both `git:<origin>@<commit>` and BB's resolved `<origin>@<commit> (<first 12 hex digits>)`. A tag or semver selector changes the requested identity even if it resolves to the same commit. Accepting a fork as an alternative would leave deployments unable to verify a single source. Use the supported install command only on an eligible fresh setup. Preserve the existing status, enablement and configuration revision checks. Report mismatches without uninstalling or repinning.
 
