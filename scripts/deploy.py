@@ -60,7 +60,7 @@ def payload(action, root, revision, *extra):
         bundle.writestr("__main__.py", git("show", revision + ":scripts/host.py"))
         for package in ("scripts", "worker"):
             bundle.writestr(package + "/__init__.py", b"")
-        for module in ("scripts/archive.py", "worker/codex_guard.py"):
+        for module in ("scripts/archive.py", "scripts/box.py", "worker/codex_guard.py"):
             bundle.writestr(module, git("show", revision + ":" + module))
     encoded = base64.b64encode(app.getvalue()).decode()
     launcher = git("show", revision + ":scripts/ssh.py").decode()

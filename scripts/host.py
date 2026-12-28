@@ -24,6 +24,7 @@ import time
 
 from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
                              open_archive_stream)
+from scripts.box import verify_existing
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -560,6 +561,18 @@ def boxes_preview(boxes, *args, actions_out=None, **kwargs):
     return boxes.converge(*args, **kwargs)
 
 
+def apply_retained_worker(boxes, src, tag, image, worker, box, machine, **options):
+    # Retain the selected release's pin and reconciliation, with today's
+    # ownership and home checks on each side of its worker operation.
+    require(boxes.check_plugin() == "running", "Existing worker requires running pinned BB Box")
+    machine = verify_existing(worker, box, machine, wait=True)
+    new_worker, new_box, new_machine = boxes.converge(
+        src, tag, image, worker, box, machine, apply=True, **options)
+    require((new_box, new_machine) == (box, machine), "Managed BB Box worker identity changed")
+    verify_existing(new_worker, box, machine, wait=True, require_running=True)
+    return new_worker, new_box, new_machine
+
+
 def converge_controller(controller, src, machine_id, **kwargs):
     # Retained releases own their original concurrency policy on rollback.
     if "machine_id" in signature(controller.converge).parameters:
@@ -804,6 +817,8 @@ def deploy(root, action, sha, tmp):
         nonlocal controller_changed, box_actions
         plugin = boxes.check_plugin()
         require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
+        if rollback and worker:
+            verify_existing(worker, box, state["machine"])
         box_actions = []
         _, _, state["machine"] = boxes_preview(
             boxes, src, state["tag"], state["image"], worker, box,
@@ -1035,10 +1050,14 @@ def deploy(root, action, sha, tmp):
         check_codex(codex, worker, box, prior=deployed,
                     replacement_image=state["image"])
         created = not worker
-        worker, box, state["machine"] = boxes.converge(
-            src, state["tag"], state["image"], worker, box, state["machine"],
-            apply=True, reserve=reserve, expected_seccomp=expected_policy,
-            **resume_worker)
+        if rollback:
+            worker, box, state["machine"] = apply_retained_worker(
+                boxes, src, state["tag"], state["image"], worker, box, state["machine"],
+                reserve=reserve, expected_seccomp=expected_policy, **resume_worker)
+        else:
+            worker, box, state["machine"] = boxes.converge(
+                src, state["tag"], state["image"], worker, box, state["machine"],
+                apply=True, reserve=reserve, expected_seccomp=expected_policy)
         if created:
             # Bind cold-boot recovery to the assigned ID on the very first release.
             idle()
@@ -2720,12 +2739,10 @@ def _restore_release_containers(root, manifest, worker_record):
             managed, reserve = worker_options(env, target, True)
             require(managed, "Restored worker must remain managed")
             machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
-            if not machine:
-                machine = boxes.machine_identity(worker_id_value, box_id)
             check_codex(codex, worker_id_value, box_id, replacement_image=image)
-            new_worker, new_box, new_machine = boxes.converge(
-                target, tag, image, worker_id_value, box_id, machine,
-                apply=True, reserve=reserve, status=False, recovering=True,
+            new_worker, new_box, new_machine = apply_retained_worker(
+                boxes, target, tag, image, worker_id_value, box_id, machine,
+                reserve=reserve, recovering=True,
                 expected_seccomp=expected_policy)
             require(new_box == manifest["worker"]["box"]
                     and new_machine == manifest["worker"]["machine"],

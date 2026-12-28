@@ -238,6 +238,24 @@ def _overlaps_home(path):
     return path == HOME or path == "/" or HOME.startswith(path + "/") or path.startswith(HOME + "/")
 
 
+def _check_home_mount_options(host):
+    # Docker's mount summary omits the subpath of a structured volume mount.
+    configured = host.get("Mounts")
+    if configured is None:
+        return
+    overlapping = [(path, mount) for mount in _rows(configured, "Docker mount options")
+                   if _overlaps_home(path := _mount_path(mount.get("Target")))]
+    if overlapping:
+        path, mount = overlapping[0]
+        _require(len(overlapping) == 1 and path == HOME and mount.get("Type") == "volume",
+                 "Docker mount options overlap the BB Box home")
+        options = mount.get("VolumeOptions")
+        if options is not None:
+            subpath = _object(options, "Docker volume options").get("Subpath", "")
+            _require(isinstance(subpath, str) and all(part in ("", ".") for part in subpath.split("/")),
+                     "Worker home uses a subdirectory of its BB Box volume")
+
+
 def _worker_ids(box_id=""):
     label = "label=bbbox.box" + (f"={box_id}" if box_id else "")
     return _command("Find Docker BB Box containers", "docker", "ps", "-aq", "--no-trunc",
@@ -275,6 +293,7 @@ def _inspect_worker(worker, box_id, apparmor=None):
              "BB Box worker has unsafe Docker privileges")
     _require(not apparmor or row.get("AppArmorProfile") == apparmor,
              "BB Box worker AppArmor profile does not match the deployment")
+    _check_home_mount_options(host)
     mounts = _rows(row.get("Mounts"), action)
     _require(not any(_mounts_docker_socket(mount) for mount in mounts),
              "BB Box worker has a host Docker socket mount")
@@ -383,9 +402,18 @@ def _existing_machine(original, box_id, machine_id, *, apply):
     return seen
 
 
-def machine_identity(worker, box_id):
-    """Read the BB machine ID of a connected or safely stopped BB Box worker."""
-    return _existing_machine(_inspect_worker(worker, box_id), box_id, "", apply=False)
+def _require_home(worker):
+    _require(worker.home, "Worker home is in its container. Preserve the original worker "
+             "and independently back up its files for manual review.")
+
+
+def verify_existing(worker, box_id, machine_id="", *, wait=False, require_running=False):
+    """Verify the live worker independently of the selected release's reconciler."""
+    original = _inspect_worker(worker, box_id, apparmor="bb-box-nested-v1")
+    _require_home(original)
+    _verify_volume(original, box_id)
+    _require(not require_running or original.running, "Managed BB Box worker is not running")
+    return _existing_machine(original, box_id, machine_id, apply=wait)
 
 
 def _check_creation():
@@ -439,8 +467,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     original = None
     if worker:
         original = _inspect_worker(worker, box_id, apparmor)
-        _require(original.home, "Worker home is in its container. Preserve the original worker "
-                 "and independently back up its files for manual review.")
+        _require_home(original)
         _require(original.running or recovering, "Managed BB Box worker is stopped")
         _require(plugin not in ("missing", "needs-configuration"),
                  "Existing worker requires a configured BB Box plugin")

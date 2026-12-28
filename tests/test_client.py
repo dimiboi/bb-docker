@@ -30,10 +30,12 @@ class ClientTests(unittest.TestCase):
             shutil.copy(ROOT / "scripts/ssh.py", root / "scripts")
             archive = "ARCHIVE = True\n"
             (root / "scripts/archive.py").write_text(archive)
+            box = "BOX = True\n"
+            (root / "scripts/box.py").write_text(box)
             host_program = "print('host script')\n"
             (root / "worker").mkdir()
             (root / "worker/codex_guard.py").write_text("guard")
-            program = {"__main__.py": host_program, "scripts/archive.py": archive,
+            program = {"__main__.py": host_program, "scripts/archive.py": archive, "scripts/box.py": box,
                        "worker/codex_guard.py": "guard", "scripts/__init__.py": "", "worker/__init__.py": ""}
             (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")

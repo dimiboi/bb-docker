@@ -65,6 +65,8 @@ class Fixture:
         self.options = []
         self.replacement_options = []
         self.host_config = {"Privileged": False}
+        self.replacement_mounts = None
+        self.rebuild_image = IMAGE
         self.extra_mounts = []
         self.apparmor = "bb-box-nested-v1"
         preset = desired["kinds"]["linux"]["presets"]["small"]
@@ -96,7 +98,8 @@ class Fixture:
                 "Image": self.image,
                 "AppArmorProfile": self.apparmor,
                 "HostConfig": dict(self.host_config, SecurityOpt=self.options),
-                "State": {"Running": self.running},
+                "State": {"Running": self.running, "Status": "running" if self.running else "exited"},
+                "NetworkSettings": {"Networks": {"bb_default": {}}},
                 "Config": {"Labels": {"bbbox.box": self.worker_box, "bbbox.kind": "linux",
                                       "bbbox.backend": "docker", "bbbox.install": self.install,
                                       "bbbox.name": NAME, "bbbox.rebuild-from": self.rebuilt_from}},
@@ -192,16 +195,18 @@ class Fixture:
             before = self.image
             self.rebuilt_from = self.container
             self.container = NEW
-            self.image = OLD_IMAGE if self.bad_rebuild else IMAGE
+            self.image = OLD_IMAGE if self.bad_rebuild else self.rebuild_image
             self.mounted = True
             self.options = self.replacement_options
+            if self.replacement_mounts is not None:
+                self.host_config["Mounts"] = self.replacement_mounts
             self.reconnect_after = 1
             if self.rebuild_resets_size is not None:
                 self.memory_gib = self.rebuild_resets_size
             if self.change_machine:
                 self.machine = "host_replacement"
             return {"ok": True, "home": True, "box": {"id": BOX_ID, "name": NAME},
-                    "image": {"from": before, "to": IMAGE}}
+                    "image": {"from": before, "to": self.rebuild_image}}
         if cli == ("box", "start", BOX_ID, "--machine"):
             self.actions.append("start")
             self.running = True
@@ -344,15 +349,14 @@ class BoxTest(unittest.TestCase):
                 self.assert_blocked("host Docker socket mount", apply=True)
         self.assertEqual(self.fixture.actions, [])
 
-    def test_machine_identity_requires_ready_connected_or_stopped_enrollment(self):
+    def test_verify_existing_requires_ready_connected_or_stopped_enrollment(self):
         fake = self.fixture
-        fake.mounted = False
-        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
         fake.connected = False
         with self.assertRaisesRegex(RuntimeError, "existing BB machine"):
-            box.machine_identity(OLD, BOX_ID)
+            box.verify_existing(OLD, BOX_ID)
         fake.running = False
-        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
         self.assertEqual(fake.actions, [])
 
     def test_rebuild_preserves_config_and_waits_for_same_machine(self):
@@ -420,7 +424,7 @@ class BoxTest(unittest.TestCase):
 
     def test_machine_rename_preserves_enrollment_during_rebuild(self):
         self.fixture.display_name = "renamed-by-owner"
-        self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
+        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
         self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
         self.assertEqual(self.converge(status=True), (NEW, BOX_ID, MACHINE))
         self.assert_blocked("machine ID changed", saved="other-machine")
@@ -475,6 +479,34 @@ class BoxTest(unittest.TestCase):
                 self.assertEqual(fake.actions, [])
         fake.extra_mounts = [{"Destination": "/home/box-tools"}]
         self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
+
+    def test_structured_mount_options_reject_a_home_subpath_before_start_or_rebuild(self):
+        fake = self.fixture
+        home = {"Target": "/home/box", "Type": "volume", "Source": VOLUME}
+        sibling = {"Target": "/home/box-tools", "Type": "volume",
+                   "VolumeOptions": {"Subpath": "tools"}}
+        for running in (True, False):
+            fake.running = fake.connected = running
+            fake.image = OLD_IMAGE if running else IMAGE
+            fake.host_config["Mounts"] = [dict(home, VolumeOptions={"Subpath": "alternate-home"}), sibling]
+            with self.subTest(running=running):
+                self.assert_blocked("home uses a subdirectory", apply=True, recovering=not running)
+                self.assertEqual(fake.actions, [])
+            for options in ({}, {"Subpath": "."}, {"Subpath": ""}):
+                fake.host_config["Mounts"] = [dict(home, VolumeOptions=options), sibling]
+                self.assertEqual(self.converge(recovering=not running), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(apply=True, recovering=True), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, ["start"])
+
+    def test_replacement_home_subpath_is_rejected_before_start(self):
+        fake = self.fixture
+        fake.running = fake.connected = False
+        fake.replacement_mounts = [{"Target": "/home/box", "Type": "volume", "Source": VOLUME,
+                                    "VolumeOptions": {"Subpath": "alternate-home"}}]
+        self.assert_blocked("home uses a subdirectory", apply=True, recovering=True)
+        self.assertEqual(fake.actions, ["rebuild"])
+        self.assertEqual(fake.container, NEW)
+        self.assertFalse(fake.running)
 
     def test_size_drift_plan_status_and_idempotent_resize(self):
         fake = self.fixture

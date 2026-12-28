@@ -276,7 +276,7 @@ class DeploymentTests(unittest.TestCase):
         scripts.mkdir()
         (self.work / "worker").mkdir()
         shutil.copyfile(REPO / "worker/codex_guard.py", self.work / "worker/codex_guard.py")
-        for name in ("deploy.py", "archive.py", "host.py", "ssh.py"):
+        for name in ("deploy.py", "archive.py", "box.py", "host.py", "ssh.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         driver = scripts / "host.py"
         driver.write_text(driver.read_text().replace("/var/run/docker.sock", str(self.work / "docker.sock"), 1))
@@ -671,8 +671,7 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.fork = self.releases / FIRST
         self.copy_release(self.fork)
         path = self.fork / "scripts/box.py"
-        path.write_text(path.read_text().replace(box.REPO, "https://github.com/dimiboi/bb-box.git")
-                        .replace(box.PIN, "35585411761f25219d5031abb72f880705bbaea2"))
+        shutil.copyfile(REPO / "tests/fixtures/retained_box.py", path)
         desired = json.loads((REPO / "config/box.json").read_text())
         self.box = Fixture(desired)
         self.policy = host.browser_profile(REPO)
@@ -686,8 +685,19 @@ class UpstreamTransitionTests(unittest.TestCase):
         }
         self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
                      for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
-        self.bb_env = self.root / "bb.env"
+        (self.root / "config").mkdir()
+        self.bb_env = self.root / "config/bb.env"
         self.bb_env.touch(mode=0o600)
+        (self.root / "config/engine.env").write_text("EXTRA_BLOCKED_CIDRS=\n")
+        for path in ("engine/server/ca.pem", "engine/server/server.pem",
+                     "engine/server/server-key.pem", "engine/issuer/ca.key"):
+            key_file = self.root / path
+            key_file.parent.mkdir(parents=True, exist_ok=True)
+            key_file.touch(mode=0o600)
+        (self.root / "config/engine.env").chmod(0o600)
+        socket = self.root / "socket"
+        socket.touch()
+        self.other_worker = None
         self.tags = {self.model[s]["image"]: item["Image"] for s, item in self.live.items()}
         self.events = []
         self.output = self.enterContext(patch("sys.stdout", new=io.StringIO()))
@@ -697,9 +707,9 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.enterContext(patch.object(box.subprocess, "run", new=self.run_box))
         self.enterContext(patch.object(box.time, "sleep"))
         self.enterContext(patch.multiple(
-            host, environment=lambda _: {"bb-engine": os.devnull, "bb": self.bb_env}, docker=self.docker,
+            host, SOCKET=str(socket), docker=self.docker,
             command=self.command, inventory=lambda *a, **kw: self.live,
-            worker_id=self.worker_id, bridge=lambda: "network", engine_volume=lambda *a: None,
+            bridge=lambda: "network", engine_volume=lambda *a: None,
             check_state=lambda *a: None, check_codex=self.check_codex,
             converge_controller=lambda *a, **kw: False, _wait_box_cli=lambda: None,
             recovery_matches=lambda _: True, check_auth=lambda: None, verify=lambda *a: None,
@@ -738,16 +748,21 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.events.extend(("box", action) for action in self.box.actions[count:])
         return result
 
-    def worker_id(self, *, allow_stopped=False):
-        host.require(allow_stopped or self.box.running, "Managed BB Box worker is stopped")
-        return self.box.container, BOX_ID
-
     def check_codex(self, *args, **kwargs):
         self.assertTrue(self.live["bb"]["State"]["Running"])
 
     def docker(self, *args, **kwargs):
         if args[:2] == ("compose", "version"):
             return ""
+        if args[:2] == ("network", "ls"):
+            return host.NETWORK
+        if args[:3] == ("ps", "-aq", "--no-trunc"):
+            workers = {BOX_ID: self.box.container}
+            if self.other_worker:
+                workers["other-box"] = self.other_worker
+            selector = args[-1].split("=", 2)
+            ids = [workers[selector[2]]] if len(selector) == 3 else workers.values()
+            return "\n".join(ids)
         if args == ("inspect", self.box.container):
             return json.dumps(self.box.dispatch(("docker", *args), None))
         if args[0] == "compose":
@@ -820,11 +835,14 @@ class UpstreamTransitionTests(unittest.TestCase):
     def test_recover_refuses_retained_fork_before_publication(self):
         self.assert_refuses_fork("recover", FIRST)
 
-    def test_explicit_adoption_preserves_unfinished_home_copy(self):
+    def make_current_unmanaged(self):
         record = self.releases / (FIRST + ".json")
         metadata = json.loads(record.read_text())
         del metadata["worker"]
         record.write_text(json.dumps(metadata))
+
+    def test_explicit_adoption_preserves_unfinished_home_copy(self):
+        self.make_current_unmanaged()
         receipt = self.root / "migrations" / BOX_ID / "receipt.json"
         receipt.parent.mkdir(parents=True)
         receipt.write_bytes(b"private bytes which the deployer must not parse")
@@ -842,6 +860,46 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(self.box.machine, MACHINE)
         self.assertEqual(self.box.actions, ["config", "rebuild"])
 
+    def test_adoption_requires_unambiguous_selection_and_an_eligible_home(self):
+        self.make_current_unmanaged()
+        self.other_worker = "3" * 64
+        self.bb_env.write_text("BB_MANAGE_WORKER=1\n")
+        self.assert_deploy_refused_without_writes("deploy", SystemExit, "Expected exactly one BB Box")
+        self.bb_env.write_text(f"BB_MANAGE_WORKER=1\nBB_BOX_ID={BOX_ID}\n")
+        with patch.object(self.box, "extra_mounts", [{"Destination": "/home/box/private"}]):
+            self.assert_deploy_refused_without_writes("deploy", RuntimeError, "own writable BB Box volume")
+        self.deploy("deploy")
+        self.assertEqual(self.other_worker, "3" * 64)
+        self.assertEqual(self.box.actions, ["config", "rebuild"])
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+        self.assertEqual(host.pointer(self.root, "previous"), FIRST)
+        self.assertEqual((self.box.container, self.box.machine), (NEW, MACHINE))
+
+    def test_managed_worker_cannot_be_abandoned_or_rolled_back_before_adoption(self):
+        self.make_current_unmanaged()
+        self.bb_env.write_text("BB_MANAGE_WORKER=1\n")
+        self.deploy("deploy")
+        self.bb_env.write_text("BB_MANAGE_WORKER=0\n")
+        self.assert_deploy_refused_without_writes("deploy", SystemExit, "Refusing to abandon")
+        self.bb_env.write_text("BB_MANAGE_WORKER=1\n")
+        self.assert_deploy_refused_without_writes("rollback", SystemExit, "adoption boundary")
+
+    def assert_deploy_refused_without_writes(self, action, exception, message):
+        releases = host.files(self.releases)
+        pointers = [host.pointer(self.root, name) for name in ("current", "previous")]
+        before = json.loads(json.dumps(self.live))
+        tags = self.tags.copy()
+        events = self.events[:]
+        actions = self.box.actions[:]
+        with self.assertRaisesRegex(exception, message):
+            self.deploy(action)
+        self.assertEqual(self.box.actions, actions)
+        self.assertEqual(self.events, events)
+        self.assertEqual(self.live, before)
+        self.assertEqual(self.tags, tags)
+        self.assertEqual(host.files(self.releases), releases)
+        self.assertEqual([host.pointer(self.root, name) for name in ("current", "previous")], pointers)
+
     def test_managed_recovery_starts_same_worker_without_migration(self):
         self.deploy("deploy")
         self.events.clear()
@@ -854,16 +912,111 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertTrue(self.box.running)
 
     def test_rollback_refuses_retained_fork_after_publication(self):
+        self.publish_second(drift=True)
+        self.box.image = IMAGE
+        self.assert_refuses_fork("rollback", SECOND)
+
+    def publish_second(self, *, drift=False):
         self.copy_release(self.releases / SECOND)
-        for service in self.live:
-            self.live[service]["Image"] = "sha256:" + "7" * 64
+        if drift:
+            for service in self.live:
+                self.live[service]["Image"] = "sha256:" + "7" * 64
         self.save_release(SECOND)
         current = self.root / "current"
         current.unlink()
         current.symlink_to("releases/" + SECOND)
         (self.root / "previous").symlink_to("releases/" + FIRST)
+
+    def use_compatible_retained_source(self):
+        release_box = host.release_module(self.fork, "box")
+        self.box.pin = release_box.SOURCE
+        self.box.resolved = f"{release_box.REPO}@{release_box.PIN} ({release_box.PIN[:12]})"
+        self.box.tag = host._release_metadata(self.releases, FIRST)["worker"]["tag"]
+        self.box.tag_image = self.box.rebuild_image = OLD_IMAGE
+        self.box.config["backends"][0]["fields"]["linux-image"] = self.box.tag
+
+    def assert_refuses_unsafe_retained_worker(self, action):
+        for changes, message in (
+            ({"extra_mounts": [{"Type": "bind", "Destination": "/home/box/private"}]},
+             "own writable BB Box volume"),
+            ({"install": "foreign", "volume_install": "foreign"}, "live BB Box installation"),
+            ({"machine": "foreign-machine"}, "BB Box machine ID changed"),
+        ):
+            with self.subTest(action=action, changes=changes), patch.multiple(self.box, **changes):
+                self.assert_deploy_refused_without_writes(action, RuntimeError, message)
+
+    def test_retained_recovery_applies_current_guard_before_start(self):
+        self.use_compatible_retained_source()
+        self.box.running = self.box.connected = False
+        self.assert_refuses_unsafe_retained_worker("recover")
+        self.deploy("recover")
+        self.assertEqual(self.box.actions, ["start"])
+        self.assertEqual((self.box.container, self.box.image, self.box.machine),
+                         (OLD, OLD_IMAGE, MACHINE))
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertIsNone(host.pointer(self.root, "previous"))
+
+    def test_retained_rollback_applies_current_guard_before_rebuild(self):
+        self.publish_second()
+        self.use_compatible_retained_source()
         self.box.image = IMAGE
-        self.assert_refuses_fork("rollback", SECOND)
+        self.assert_refuses_unsafe_retained_worker("rollback")
+        self.deploy("rollback")
+        self.assertEqual(self.box.actions, ["rebuild"])
+        self.assertEqual((self.box.container, self.box.image, self.box.machine, self.box.rebuilt_from),
+                         (NEW, OLD_IMAGE, MACHINE, OLD))
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertEqual(host.pointer(self.root, "previous"), SECOND)
+
+    def test_retained_recovery_rechecks_the_home_after_preview(self):
+        self.use_compatible_retained_source()
+        self.box.running = self.box.connected = False
+
+        def changed_mount(*args, **kwargs):
+            if kwargs.get("apply"):
+                self.box.extra_mounts.append({"Type": "bind", "Destination": "/home/box/private"})
+            return False
+
+        with patch.object(host, "converge_controller", side_effect=changed_mount):
+            with self.assertRaisesRegex(RuntimeError, "own writable BB Box volume"):
+                self.deploy("recover")
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(set(self.events), {("idle",)})
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertIsNone(host.pointer(self.root, "previous"))
+
+    def test_retained_rollback_verifies_replacement_before_publication(self):
+        self.publish_second()
+        self.use_compatible_retained_source()
+        self.box.image = IMAGE
+        self.box.replacement_mounts = [{"Type": "volume", "Target": "/home/box",
+                                       "VolumeOptions": {"Subpath": "alternate-home"}}]
+        before = host.files(self.releases)
+        with self.assertRaisesRegex(RuntimeError, "home uses a subdirectory"):
+            self.deploy("rollback")
+        self.assertEqual(self.box.actions, ["rebuild"])
+        self.assertEqual(host.files(self.releases), before)
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+        self.assertEqual(host.pointer(self.root, "previous"), FIRST)
+
+    def test_retained_restore_reconciliation_checks_the_live_installation(self):
+        self.use_compatible_retained_source()
+        (self.fork / "docker-compose.yaml").touch()
+        self.box.running = self.box.connected = False
+        manifest = {"releases": {"current": FIRST}, "engine": {"present": False},
+                    "worker": {"present": True, "box": BOX_ID, "container": OLD,
+                               "image": OLD_IMAGE, "machine": MACHINE},
+                    "images": [{"id": OLD_IMAGE, "tags": [self.box.tag]}]}
+        with patch.object(host, "_wait_controller_health"):
+            with patch.multiple(self.box, install="foreign", volume_install="foreign"):
+                with self.assertRaisesRegex(RuntimeError, "live BB Box installation"):
+                    host._restore_release_containers(self.root, manifest, {"container": OLD})
+                self.assertEqual(self.box.actions, [])
+            result = host._restore_release_containers(self.root, manifest, {"container": OLD})
+        self.assertEqual(self.box.actions, ["start"])
+        self.assertEqual(result["container"], OLD)
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertIsNone(host.pointer(self.root, "previous"))
 
     def assert_refuses_fork(self, action, current):
         for offline in (False, True):
@@ -874,6 +1027,7 @@ class UpstreamTransitionTests(unittest.TestCase):
                 before = json.loads(json.dumps(self.live))
                 tags = self.tags.copy()
                 self.events.clear()
+                self.box.reads.clear()
                 with self.assertRaisesRegex(RuntimeError, "differs from the pin"):
                     self.deploy(action)
                 if offline:
@@ -894,6 +1048,8 @@ class UpstreamTransitionTests(unittest.TestCase):
                     self.assertFalse(any(tag.startswith("bb-deploy/" + service + ":")
                                          for tag in self.tags))
                 self.assertEqual(self.box.actions, [])
+                self.assertIn(("plugin", "source", "bb-box"), self.box.reads)
+                self.assertNotIn(("box", "install-id"), self.box.reads)
                 self.assertEqual(self.box.running, not offline)
                 self.assertEqual(self.box.container, OLD)
                 self.assertEqual(self.box.pin, box.SOURCE)
