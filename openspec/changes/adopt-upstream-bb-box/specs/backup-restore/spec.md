@@ -6,10 +6,10 @@
 
 When a backup includes a worker and a current release, capture SHALL record a checksummed compatibility result bound to that release. A match MUST require both the requested and resolved live BB Box sources to agree with the verified current release's declared pin. Capture SHALL distinguish a known mismatch from missing evidence and identify either as manual recovery only in the output and restore guide.
 
-#### Scenario: A pre-deploy backup spans the plugin transition
+#### Scenario: A pre-deploy backup detects source drift
 
-- **GIVEN** BB already runs upstream but the current release still declares a different pin
-- **WHEN** the upstream candidate takes its pre-deploy backup with both source fields available
+- **GIVEN** the installed source differs from the current release's declared pin
+- **WHEN** the candidate takes its pre-deploy backup with both source fields available
 - **THEN** the backup records `mismatch` against the captured current release regardless of the candidate revision
 - **AND** a fully verified capture is preserved and can satisfy the pre-deploy backup requirement
 
@@ -21,14 +21,14 @@ When a backup includes a worker and a current release, capture SHALL record a ch
 
 #### Scenario: The previous release uses another pin
 
-- **WHEN** both source fields match the captured current release and only the previous release requires the fork
+- **WHEN** both source fields match the captured current release and only the previous release declares a different pin
 - **THEN** the backup records `match` for the current release
 
 ### Requirement: Worker restore through a release requires evidence of a matching source
 
 When a selected backup contains a worker and a current release, ordinary restore MUST require a verified `match` bound to that backup's current release. It SHALL reject incompatible or unverifiable selections before taking a pre-restore snapshot or changing live state. Backups without a worker or without a current release SHALL retain their existing restore checks.
 
-#### Scenario: An older or mixed backup cannot prove compatibility
+#### Scenario: A worker backup cannot prove compatibility
 
 - **WHEN** the selected worker backup has a current release and its evidence is missing, malformed, unknown, mismatched or bound to another release
 - **THEN** restore refuses the selection and directs the operator to manual recovery

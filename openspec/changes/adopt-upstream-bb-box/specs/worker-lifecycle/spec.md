@@ -48,7 +48,7 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 
 #### Scenario: Incompatible installed plugin
 
-- **WHEN** an existing installation uses a fork or another incompatible BB Box pin
+- **WHEN** an existing installation uses an incompatible BB Box pin
 - **THEN** managed deployment refuses to switch the source or revision and preserves the installed plugin and its records
 - **AND** an unmanaged installation stays unmanaged and a previously managed worker cannot be abandoned to bypass the check
 
@@ -59,7 +59,7 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 
 ### Requirement: The mounted home determines replacement eligibility
 
-Before rebuild or managed recovery, deployment MUST verify home-volume support, the live BB Box installation ID, matching worker and volume ownership, and the recorded enrollment. Exactly one writable `bbbox-<box-id>-home` volume MUST cover `/home/box` without overlapping mounts. Explicit selection and adoption MUST NOT bypass these checks. Deployment SHALL provide no command to copy or resume a container home migration.
+Before rebuild or managed recovery, deployment MUST verify home-volume support, the live BB Box installation ID, matching worker and volume ownership, and the recorded enrollment. Exactly one writable `bbbox-<box-id>-home` volume MUST expose its root at `/home/box` without overlapping mounts. Explicit selection and adoption MUST NOT bypass these checks. Deployment SHALL provide no command to copy or resume a container home migration.
 
 #### Scenario: A volume exists alongside a legacy home
 
@@ -69,7 +69,7 @@ Before rebuild or managed recovery, deployment MUST verify home-volume support, 
 
 #### Scenario: Mount or ownership cannot be verified
 
-- **WHEN** the home mount is ambiguous, read-only, the wrong type or name, or lacks matching ownership labels
+- **WHEN** the home mount is ambiguous, read-only, exposes only a volume subdirectory, has the wrong type or name, or lacks matching ownership labels
 - **THEN** managed deployment rejects the worker before rebuilding it or starting it through recovery
 
 #### Scenario: Docker labels agree but belong to another installation

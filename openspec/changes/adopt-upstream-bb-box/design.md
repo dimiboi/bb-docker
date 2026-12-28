@@ -2,7 +2,7 @@
 
 ## Context
 
-BB 0.52.0 records both the requested Git source and the resolved revision. It cannot switch an existing commit-pinned managed install to a different source while preserving its state. The owner already completed that transition separately. The current NAS controller runs upstream BB Box with the original worker and home. Its last verified deployment still carries the fork's source check.
+BB 0.52.0 records both the requested Git source and the resolved revision. It cannot switch an existing commit-pinned managed install to a different source while preserving its state. The owner prepares the single existing installation separately. The supported starting points are fresh installs and verified upstream releases. Managed workers must have their own mounted homes. Controller-only configurations remain supported.
 
 The other migration in this repository copies a worker's writable-layer home to a volume. It serves a different purpose and cannot change the plugin source. The supported installation already uses its own labelled home volume.
 
@@ -10,7 +10,7 @@ The other migration in this repository copies a worker's writable-layer home to 
 
 Use the same upstream revision for fresh installs, existing managed workers, production builds and VM tests. Reduce worker management to creation, verification, reconciliation, guarded replacement and recovery.
 
-Keep controller-only installs, explicit adoption, backup schema 1, existing retention, the development engine and sandbox policies. Exclude automatic plugin upgrades, database edits, NAS-specific exceptions, new recovery commands, deletion of old state and production operations.
+Keep controller-only installs, explicit adoption, backup schema 1, existing retention, the development engine and sandbox policies. Exclude support for pre-baseline release helpers, automatic plugin upgrades, database edits, NAS-specific exceptions, new recovery commands, deletion of old state and production operations.
 
 ## Decisions
 
@@ -41,13 +41,13 @@ Remove the recipe, client and host dispatch, migration module, special worker an
 
 Before rebuilding or starting an existing managed worker, obtain the installation ID from `bb box install-id --json`. Require the worker and volume installation labels to match that live value as well as the expected box, home role and recorded enrollment. Reject an unavailable or malformed ID. Two Docker labels can agree with each other while identifying a different installation.
 
-Check Docker mounts and `HostConfig.Tmpfs` by normalized path component. The sole mount overlapping `/home/box` must be the writable volume `bbbox-<box-id>-home` at that exact location. Ancestor mounts and nested mounts can hide content from the volume backup. A sibling such as `/home/box-tools` is unrelated. Recheck before replacement and verify the result, including lineage, home and reconnection.
+Check Docker mounts and `HostConfig.Tmpfs` by normalized path component. The sole mount overlapping `/home/box` must expose the writable root of the volume `bbbox-<box-id>-home` at that exact location. Volume subpaths would change file locations during a rebuild. Ancestor mounts and nested mounts can hide content from the volume backup. A sibling such as `/home/box-tools` is unrelated. Recheck before replacement and verify the result, including lineage, home and reconnection.
 
 Do not treat an interrupted migration as a successful adoption. Keep the existing first-adoption refusal for evidence of an unfinished copy, with guidance to preserve state for manual recovery. It needs no receipt parsing or resume command. Leave historical files private and untouched. Retain archive validation and readback shared by backup and restore, including ownership, hardlinks, extended attributes and the narrow archive-bit exception. The worker startup logic that preserves personal OpenSpec launchers is independent of home copying.
 
 ### Limit recovery before the plugin can be checked
 
-Keep release selection unchanged. Plan and deploy use the candidate. Status and recover use the verified current release. Rollback uses its recorded predecessor. Exercise the actual retained-module loader in an offline test with a fork-pinned current release, both upstream CLI source fields and the original volume-backed worker on its prior image. A fresh VM alone cannot reproduce this combination.
+Keep release selection unchanged. Plan and deploy use the candidate. Status and recover use the verified current release. Rollback uses its recorded predecessor. Exercise updates between supported releases with the original worker on its prior image. Test source drift independently of the upgrade path. A retained release must meet the baseline worker contract to manage a worker.
 
 With a reachable controller, reject incompatible pins before changing the worker, engine, tags or release pointers. When the controller is stopped, allow only the verified controller and its required loader to be prepared and started before checking sign-in, idleness and the selected pin. Defer both preservation and target retags for the engine and engine policy until those checks pass. Preserve the existing boot hook's sole exception for an exactly identified container that failed to start because its AppArmor profile was missing and whose loader is now ready. A normally stopped worker stays stopped on refusal. Report what restarted and leave pointers unchanged.
 
@@ -75,15 +75,12 @@ The full guest creates a managed worker through deployment. After engine provisi
 
 ## Risks / Trade-offs
 
-- **Incompatible release history** → Until the first upstream release is published, recovery still selects the fork. After publication, rollback can still select it. Keep strict source checks and follow the interruption procedure below.
-- **Restricted backup use** → Older managed backups without evidence require manual recovery. Use the new reviewed checkout for restore because older clients lack the guard. Preserve separate transition material outside automatic rotation and protect later work, including linked worktrees under excluded home paths.
+- **Incompatible release history** → Recovery and rollback require compatible releases. A pre-baseline release is outside the supported history.
+- **Restricted backup use** → Managed backups without evidence require manual recovery. Keep independent backups outside automatic rotation and protect work excluded from captures, including linked worktrees under excluded home paths.
 - **Loss of automatic migration** → Operators with unsupported homes must preserve the original worker and independently protect their files before considering any separate migration. Removing the tool does not authorize cleanup.
 
 ## Migration Plan
 
-These are owner operations after review and merge.
+The owner is responsible for establishing the baseline outside this change. Preserve the installation and backups if the plugin source, release metadata, identity, mounted home or policy cannot be verified. Do not deploy over uncertain state.
 
-1. Before deployment, compare both fields from `bb plugin source bb-box` with the exact upstream pin. Check the installation ID, worker identity, enrollment, mounts, retained images and backups. Protect excluded files separately. Review `just plan` and stop on unexplained drift or a proposed new machine for the existing box.
-2. Deploy in an idle window. Expect a new worker image and likely container replacement. The first automatic capture may pair upstream data with a fork-era current release. Keep that capture for manual recovery.
-3. If interrupted, determine which release is current and which services stopped. Preserve both generations. Ordinary deploy rejects stopped services. When the selected pin is incompatible, have the owner verify exact retained image IDs, container identities, mounts and policies before restarting only the confirmed original services needed for checks. With BB healthy, recheck the upstream source, sign-in, idle queues, installation, enrollment, home and effective sandbox policy. Start the same stopped worker through BB Box, verify engine access, then review the plan and retry the same upstream candidate. Stop for manual investigation if any image is missing, a replacement is uncertain or any check fails. Never repin the plugin or switch back to stale controller data.
-4. After publication verify the original machine, home, worktrees, sign-ins, sandbox and rootless engine. Confirm `just status` passes and repeat deployment is idle. Take a fresh manual backup, verify a `match` bound to the new current release and retain its images. Use rollback only with a compatible predecessor.
+For ordinary updates, review `just plan`, verify the requested and resolved BB Box source, check retained images and protect excluded files. Deploy when idle. Confirm `just status`, the original machine, home, worktrees, sign-ins, sandbox and rootless engine. Check that repeating deployment is idle. Verify a fresh backup records a `match` for its own current release. Retain the images needed for recovery and use rollback only with a compatible predecessor.
