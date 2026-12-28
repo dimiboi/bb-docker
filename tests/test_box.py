@@ -349,14 +349,14 @@ class BoxTest(unittest.TestCase):
                 self.assert_blocked("host Docker socket mount", apply=True)
         self.assertEqual(self.fixture.actions, [])
 
-    def test_verify_existing_requires_ready_connected_or_stopped_enrollment(self):
+    def test_preview_requires_ready_connected_or_stopped_enrollment(self):
         fake = self.fixture
-        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
+        fake.image = IMAGE
+        self.assertEqual(self.converge(), (OLD, BOX_ID, MACHINE))
         fake.connected = False
-        with self.assertRaisesRegex(RuntimeError, "existing BB machine"):
-            box.verify_existing(OLD, BOX_ID)
+        self.assert_blocked("existing BB machine")
         fake.running = False
-        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
+        self.assertEqual(self.converge(recovering=True), (OLD, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, [])
 
     def test_rebuild_preserves_config_and_waits_for_same_machine(self):
@@ -391,7 +391,7 @@ class BoxTest(unittest.TestCase):
         fake = self.fixture
         for field, value, diagnostic in (
             ("duplicate_plugin", True, "identity is ambiguous"),
-            ("pin", f"git:https://github.com/dimiboi/bb-box.git@{box.PIN}", "differs from the pin"),
+            ("pin", f"git:https://github.com/unmanaged/box.git@{box.PIN}", "differs from the pin"),
             ("pin", f"git:{box.REPO}@v0.6.1", "differs from the pin"),
             ("pin", f"git:{box.REPO}@" + "a" * 40, "differs from the pin"),
             ("resolved", f"{box.REPO}@{'a' * 40} ({'a' * 12})", "differs from the pin"),
@@ -424,7 +424,6 @@ class BoxTest(unittest.TestCase):
 
     def test_machine_rename_preserves_enrollment_during_rebuild(self):
         self.fixture.display_name = "renamed-by-owner"
-        self.assertEqual(box.verify_existing(OLD, BOX_ID), MACHINE)
         self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
         self.assertEqual(self.converge(status=True), (NEW, BOX_ID, MACHINE))
         self.assert_blocked("machine ID changed", saved="other-machine")

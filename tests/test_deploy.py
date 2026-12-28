@@ -619,25 +619,6 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn(".staging-", " ".join(
             path.name for path in (self.host / "backups").iterdir()))
 
-    def test_old_release_box_module_without_actions_out_is_supported(self):
-        from scripts import host
-        calls = []
-
-        def converge(src, tag, image_id, worker, box_id, machine_id, *, apply,
-                     reserve=None, status=False, migrating=False, recovering=False,
-                     expected_seccomp=None):
-            calls.append((src, apply, status))
-            return worker, box_id, machine_id
-
-        actions = []
-        result = host.boxes_preview(
-            types.SimpleNamespace(converge=converge), Path("release"),
-            "tag", None, "worker", "box", "machine", apply=False, reserve=4608,
-            status=True, expected_seccomp=None, actions_out=actions)
-        self.assertEqual(result, ("worker", "box", "machine"))
-        self.assertEqual(calls, [(Path("release"), False, True)])
-        self.assertEqual(actions, [])
-
     def test_refuses_active_second_page_and_private_archive(self):
         self.revision(FIRST)
         self.run_action("deploy")
@@ -661,17 +642,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse((self.host / "releases").exists())
 
 
-class UpstreamTransitionTests(unittest.TestCase):
+class UpstreamDeploymentTests(unittest.TestCase):
     def setUp(self):
         scratch = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(scratch).resolve()
         self.releases = self.root / "releases"
         self.releases.mkdir()
         (self.root / "data").mkdir()
-        self.fork = self.releases / FIRST
-        self.copy_release(self.fork)
-        path = self.fork / "scripts/box.py"
-        shutil.copyfile(REPO / "tests/fixtures/retained_box.py", path)
+        self.baseline = self.releases / FIRST
+        self.copy_release(self.baseline)
         desired = json.loads((REPO / "config/box.json").read_text())
         self.box = Fixture(desired)
         self.policy = host.browser_profile(REPO)
@@ -700,6 +679,7 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.other_worker = None
         self.tags = {self.model[s]["image"]: item["Image"] for s, item in self.live.items()}
         self.events = []
+        self.controller = types.SimpleNamespace(converge=lambda *a, **kw: False)
         self.output = self.enterContext(patch("sys.stdout", new=io.StringIO()))
         self.save_release(FIRST)
         (self.root / "current").symlink_to("releases/" + FIRST)
@@ -711,11 +691,11 @@ class UpstreamTransitionTests(unittest.TestCase):
             command=self.command, inventory=lambda *a, **kw: self.live,
             bridge=lambda: "network", engine_volume=lambda *a: None,
             check_state=lambda *a: None, check_codex=self.check_codex,
-            converge_controller=lambda *a, **kw: False, _wait_box_cli=lambda: None,
+            release_module=lambda *a: self.controller, _wait_box_cli=lambda: None,
             recovery_matches=lambda _: True, check_auth=lambda: None, verify=lambda *a: None,
             firewall_policy=lambda *a: "firewall", check_engine_policies=lambda *a: None,
             inputs=lambda *a, **kw: {s: "input" for s in self.live},
-            worker_inputs=lambda src: "d" * 64 if (src / "fork-fixture").exists() else "e" * 64,
+            worker_inputs=lambda src: "d" * 64 if (src / "baseline-fixture").exists() else "e" * 64,
             unpack=self.copy_release, limit_mismatch=lambda *a: False,
             runtime_mismatch=lambda *a: None, idle=lambda: self.events.append(("idle",)),
             _create_backup=lambda *a, **kw: self.events.append(("backup",)) or "verified"))
@@ -724,10 +704,10 @@ class UpstreamTransitionTests(unittest.TestCase):
         for name in ("scripts", "config", "security"):
             shutil.copytree(REPO / name, destination / name, ignore=shutil.ignore_patterns("__pycache__"))
 
-    def save_release(self, revision):
+    def save_release(self, revision, *, pin=box.PIN):
         src = self.releases / revision
         if revision == FIRST:
-            (src / "fork-fixture").touch()
+            (src / "baseline-fixture").touch()
         key = ("d" if revision == FIRST else "e") * 64
         tag = "bb-deploy/worker:" + key
         image = OLD_IMAGE if revision == FIRST else IMAGE
@@ -737,6 +717,7 @@ class UpstreamTransitionTests(unittest.TestCase):
             archive=host.digest(host.files(src)), network="network", box=BOX_ID, firewall="firewall",
             previous=None if revision == FIRST else FIRST, inputs={s: "input" for s in self.live},
             images={s: item["Image"] for s, item in self.live.items()},
+            bbBoxSource={"origin": box.REPO, "commit": pin},
             worker=dict(inputs=key, image=image, tag=tag, machine=MACHINE))))
         record.chmod(0o600)
 
@@ -798,7 +779,7 @@ class UpstreamTransitionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
             host.deploy(self.root, action, SECOND, Path(tmp))
 
-    def test_existing_upstream_worker_on_fork_release_is_rebuilt_guardedly(self):
+    def test_compatible_worker_update_preserves_home_installation_and_enrollment(self):
         self.deploy("plan")
         self.assertIn("compare the BB Box worker image after the build", self.output.getvalue())
         self.assertEqual(self.box.container, OLD)
@@ -818,7 +799,6 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual((self.root / "previous").readlink().name, FIRST)
         published = host._release_metadata(self.releases, SECOND)
         self.assertEqual(published["bbBoxSource"], {"origin": box.REPO, "commit": box.PIN})
-        self.assertNotIn("bbBoxSource", host._release_metadata(self.releases, FIRST))
         self.events.clear()
         self.deploy("deploy")
         self.assertEqual(set(self.events), {("idle",)})
@@ -832,13 +812,14 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertIsNone(host.pointer(self.root, "previous"))
         self.assertFalse((self.releases / (SECOND + ".json")).exists())
 
-    def test_recover_refuses_retained_fork_before_publication(self):
-        self.assert_refuses_fork("recover", FIRST)
+    def test_recover_refuses_an_incompatible_source(self):
+        self.assert_refuses_incompatible_source("recover", FIRST)
 
     def make_current_unmanaged(self):
         record = self.releases / (FIRST + ".json")
         metadata = json.loads(record.read_text())
         del metadata["worker"]
+        del metadata["bbBoxSource"]
         record.write_text(json.dumps(metadata))
 
     def test_explicit_adoption_preserves_unfinished_home_copy(self):
@@ -911,10 +892,10 @@ class UpstreamTransitionTests(unittest.TestCase):
                          (NEW, IMAGE, MACHINE))
         self.assertTrue(self.box.running)
 
-    def test_rollback_refuses_retained_fork_after_publication(self):
+    def test_rollback_refuses_an_incompatible_source(self):
         self.publish_second(drift=True)
         self.box.image = IMAGE
-        self.assert_refuses_fork("rollback", SECOND)
+        self.assert_refuses_incompatible_source("rollback", SECOND)
 
     def publish_second(self, *, drift=False):
         self.copy_release(self.releases / SECOND)
@@ -927,15 +908,12 @@ class UpstreamTransitionTests(unittest.TestCase):
         current.symlink_to("releases/" + SECOND)
         (self.root / "previous").symlink_to("releases/" + FIRST)
 
-    def use_compatible_retained_source(self):
-        release_box = host.release_module(self.fork, "box")
-        self.box.pin = release_box.SOURCE
-        self.box.resolved = f"{release_box.REPO}@{release_box.PIN} ({release_box.PIN[:12]})"
+    def use_baseline_worker_image(self):
         self.box.tag = host._release_metadata(self.releases, FIRST)["worker"]["tag"]
         self.box.tag_image = self.box.rebuild_image = OLD_IMAGE
         self.box.config["backends"][0]["fields"]["linux-image"] = self.box.tag
 
-    def assert_refuses_unsafe_retained_worker(self, action):
+    def assert_refuses_unsafe_worker(self, action):
         for changes, message in (
             ({"extra_mounts": [{"Type": "bind", "Destination": "/home/box/private"}]},
              "own writable BB Box volume"),
@@ -945,10 +923,10 @@ class UpstreamTransitionTests(unittest.TestCase):
             with self.subTest(action=action, changes=changes), patch.multiple(self.box, **changes):
                 self.assert_deploy_refused_without_writes(action, RuntimeError, message)
 
-    def test_retained_recovery_applies_current_guard_before_start(self):
-        self.use_compatible_retained_source()
+    def test_compatible_recovery_checks_worker_before_start(self):
+        self.use_baseline_worker_image()
         self.box.running = self.box.connected = False
-        self.assert_refuses_unsafe_retained_worker("recover")
+        self.assert_refuses_unsafe_worker("recover")
         self.deploy("recover")
         self.assertEqual(self.box.actions, ["start"])
         self.assertEqual((self.box.container, self.box.image, self.box.machine),
@@ -956,11 +934,35 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), FIRST)
         self.assertIsNone(host.pointer(self.root, "previous"))
 
-    def test_retained_rollback_applies_current_guard_before_rebuild(self):
+    def test_recovery_checks_the_pin_recorded_by_the_selected_release(self):
+        pin = "9" * 40
+        self.save_release(FIRST, pin=pin)
+        self.use_baseline_worker_image()
+        self.box.pin = f"git:{box.REPO}@{pin}"
+        self.box.resolved = f"{box.REPO}@{pin} ({pin[:12]})"
+        self.box.running = self.box.connected = False
+        self.deploy("recover")
+        self.assertEqual(self.box.actions, ["start"])
+        self.assertEqual(host._release_metadata(self.releases, FIRST)["bbBoxSource"],
+                         {"origin": box.REPO, "commit": pin})
+
+    def test_managed_operations_refuse_an_undeclared_release(self):
+        path = self.releases / (FIRST + ".json")
+        saved = json.loads(path.read_text())
+        del saved["bbBoxSource"]
+        path.write_text(json.dumps(saved))
+        for action in ("plan", "deploy"):
+            with self.subTest(action=action):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "recorded upstream BB Box pin")
+        self.box.running = self.box.connected = False
+        self.live["bb"]["State"]["Running"] = False
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "recorded upstream BB Box pin")
+
+    def test_compatible_rollback_checks_worker_before_rebuild(self):
         self.publish_second()
-        self.use_compatible_retained_source()
+        self.use_baseline_worker_image()
         self.box.image = IMAGE
-        self.assert_refuses_unsafe_retained_worker("rollback")
+        self.assert_refuses_unsafe_worker("rollback")
         self.deploy("rollback")
         self.assertEqual(self.box.actions, ["rebuild"])
         self.assertEqual((self.box.container, self.box.image, self.box.machine, self.box.rebuilt_from),
@@ -968,8 +970,8 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), FIRST)
         self.assertEqual(host.pointer(self.root, "previous"), SECOND)
 
-    def test_retained_recovery_rechecks_the_home_after_preview(self):
-        self.use_compatible_retained_source()
+    def test_recovery_rechecks_the_home_after_preview(self):
+        self.use_baseline_worker_image()
         self.box.running = self.box.connected = False
 
         def changed_mount(*args, **kwargs):
@@ -977,7 +979,7 @@ class UpstreamTransitionTests(unittest.TestCase):
                 self.box.extra_mounts.append({"Type": "bind", "Destination": "/home/box/private"})
             return False
 
-        with patch.object(host, "converge_controller", side_effect=changed_mount):
+        with patch.object(self.controller, "converge", side_effect=changed_mount):
             with self.assertRaisesRegex(RuntimeError, "own writable BB Box volume"):
                 self.deploy("recover")
         self.assertEqual(self.box.actions, [])
@@ -985,9 +987,9 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), FIRST)
         self.assertIsNone(host.pointer(self.root, "previous"))
 
-    def test_retained_rollback_verifies_replacement_before_publication(self):
+    def test_rollback_verifies_replacement_before_publication(self):
         self.publish_second()
-        self.use_compatible_retained_source()
+        self.use_baseline_worker_image()
         self.box.image = IMAGE
         self.box.replacement_mounts = [{"Type": "volume", "Target": "/home/box",
                                        "VolumeOptions": {"Subpath": "alternate-home"}}]
@@ -999,9 +1001,10 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), SECOND)
         self.assertEqual(host.pointer(self.root, "previous"), FIRST)
 
-    def test_retained_restore_reconciliation_checks_the_live_installation(self):
-        self.use_compatible_retained_source()
-        (self.fork / "docker-compose.yaml").touch()
+    def test_restore_reconciliation_checks_the_live_installation(self):
+        self.use_baseline_worker_image()
+        (self.baseline / "docker-compose.yaml").touch()
+        self.save_release(FIRST)
         self.box.running = self.box.connected = False
         manifest = {"releases": {"current": FIRST}, "engine": {"present": False},
                     "worker": {"present": True, "box": BOX_ID, "container": OLD,
@@ -1018,7 +1021,10 @@ class UpstreamTransitionTests(unittest.TestCase):
         self.assertEqual(host.pointer(self.root, "current"), FIRST)
         self.assertIsNone(host.pointer(self.root, "previous"))
 
-    def assert_refuses_fork(self, action, current):
+    def assert_refuses_incompatible_source(self, action, current):
+        other_pin = "9" * 40
+        self.box.pin = f"git:{box.REPO}@{other_pin}"
+        self.box.resolved = f"{box.REPO}@{other_pin} ({other_pin[:12]})"
         for offline in (False, True):
             with self.subTest(offline=offline):
                 self.box.running = not offline
@@ -1052,7 +1058,7 @@ class UpstreamTransitionTests(unittest.TestCase):
                 self.assertNotIn(("box", "install-id"), self.box.reads)
                 self.assertEqual(self.box.running, not offline)
                 self.assertEqual(self.box.container, OLD)
-                self.assertEqual(self.box.pin, box.SOURCE)
+                self.assertEqual(self.box.pin, f"git:{box.REPO}@{other_pin}")
                 self.assertEqual((self.root / "current").readlink().name, current)
                 self.assertEqual(host.pointer(self.root, "previous"), FIRST if current == SECOND else None)
 

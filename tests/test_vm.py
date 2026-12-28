@@ -313,7 +313,7 @@ class VMTests(unittest.TestCase):
         self.vm.verify_box_source()
         ssh.assert_called_once_with("docker exec bb bb plugin source bb-box --json", capture=True)
         for changes in (
-            {"requested": f"git:https://github.com/dimiboi/bb-box.git@{pin}"},
+            {"requested": f"git:https://github.com/unmanaged/box.git@{pin}"},
             {"requested": f"git:{origin}@v0.6.1"},
             {"resolved": f"{origin}@{'a' * 40} ({'a' * 12})"},
             {"resolved": None},

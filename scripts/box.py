@@ -63,8 +63,10 @@ def _bb(action, *args, timeout=30):
                           timeout=timeout), action)
 
 
-def check_plugin():
+def check_plugin(pin=PIN):
     """Read the pinned plugin's state. Refuse an unsafe repin before writes."""
+    _require(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{40}", pin),
+             "Expected a full upstream BB Box commit")
     listed = _object(_bb("Read installed BB plugins", "plugin", "list"), "Plugin list")
     plugins = [row for row in _rows(listed.get("plugins"), "Plugin list")
                if row.get("id") == PLUGIN]
@@ -73,8 +75,8 @@ def check_plugin():
     _require(len(plugins) == 1, "BB Box plugin identity is ambiguous")
     source = _object(_bb("Read BB Box plugin source", "plugin", "source", PLUGIN),
                      "BB Box plugin source")
-    _require(source.get("requested") == SOURCE
-             and source.get("resolved") == f"{REPO}@{PIN} ({PIN[:12]})",
+    _require(source.get("requested") == f"git:{REPO}@{pin}"
+             and source.get("resolved") == f"{REPO}@{pin} ({pin[:12]})",
              "Existing BB Box plugin differs from the pin. BB 0.52.0 cannot change "
              "its Git commit in place while preserving plugin state.")
     enabled, state = plugins[0].get("enabled"), plugins[0].get("status")
@@ -85,14 +87,14 @@ def check_plugin():
     return state
 
 
-def _ensure_plugin(state, *, fresh):
+def _ensure_plugin(state, *, pin, fresh):
     if state == "missing":
-        _bb("Install pinned BB Box plugin", "plugin", "install", "--yes", SOURCE,
+        _bb("Install pinned BB Box plugin", "plugin", "install", "--yes", f"git:{REPO}@{pin}",
             timeout=1800)
-        state = check_plugin()
+        state = check_plugin(pin)
     if state == "disabled":
         _bb("Enable BB Box plugin", "plugin", "enable", PLUGIN)
-        state = check_plugin()
+        state = check_plugin(pin)
     _require(state == "running" or (fresh and state == "needs-configuration"),
              "Could not verify the pinned BB Box plugin")
 
@@ -407,15 +409,6 @@ def _require_home(worker):
              "and independently back up its files for manual review.")
 
 
-def verify_existing(worker, box_id, machine_id="", *, wait=False, require_running=False):
-    """Verify the live worker independently of the selected release's reconciler."""
-    original = _inspect_worker(worker, box_id, apparmor="bb-box-nested-v1")
-    _require_home(original)
-    _verify_volume(original, box_id)
-    _require(not require_running or original.running, "Managed BB Box worker is not running")
-    return _existing_machine(original, box_id, machine_id, apply=wait)
-
-
 def _check_creation():
     _require(not _worker_ids(), "Found a BB Box container without a selected worker")
     _require(not any(row.get("name") == WORKER_NAME for row in _bb_machines()),
@@ -441,7 +434,7 @@ def _rebuild(original, box_id, image_id):
 
 def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=None,
              status=False, recovering=False, expected_seccomp=None,
-             actions_out=None):
+             actions_out=None, pin=PIN):
     """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs."""
     _require(not (apply and status), "BB Box status is check-only")
     _require(isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", tag),
@@ -463,7 +456,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     effective_reserve = desired["backends"][0]["fields"].get("reserve-memory-mib")
     print(f"BB Box reserve {effective_reserve} MiB" + (" (host override)" if reserve is not None else ""))
     apparmor = desired["backends"][0]["fields"].get("sandbox-apparmor-profile")
-    plugin = check_plugin()
+    plugin = check_plugin(pin)
     original = None
     if worker:
         original = _inspect_worker(worker, box_id, apparmor)
@@ -525,7 +518,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     _check_image(tag, image_id)
     if plugin in ("missing", "disabled"):
         print(actions[0])
-        _ensure_plugin(plugin, fresh=original is None)
+        _ensure_plugin(plugin, pin=pin, fresh=original is None)
         live = _read_config()
         draft = _config_draft(live, desired)
         if original:
@@ -539,13 +532,13 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         live = _apply_config(draft)
 
     if not original:
-        plugin = check_plugin()
+        plugin = check_plugin(pin)
         if plugin == "needs-configuration":
             # BB keeps the setup status until activation even after config apply.
             _check_creation()
             print("Reload the configured BB Box plugin")
             _bb("Reload BB Box plugin", "plugin", "reload", PLUGIN, timeout=120)
-            plugin = check_plugin()
+            plugin = check_plugin(pin)
         _require(plugin == "running", "Could not verify the configured BB Box plugin")
 
     if original and size_changed:

@@ -95,26 +95,6 @@ class ComposeConfigTests(OfflineTest):
     def mount(service, target):
         return next(volume for volume in service["volumes"] if volume["target"] == target)
 
-    def test_recovery_of_retained_worker_requires_recovery_interface(self):
-        class Retained:
-            def converge(self):
-                pass
-
-        class Managed:
-            def converge(self, recovering=False):
-                pass
-
-        item = {"State": {"Running": False}}
-        with patch.object(host, "inspect", return_value=item):
-            with self.assertRaisesRegex(SystemExit, "manual review"):
-                host.recovery_options(Retained(), BOX_ID, "machine")
-            with self.assertRaisesRegex(SystemExit, "manual review"):
-                host.recovery_options(Managed(), BOX_ID, "")
-            self.assertEqual(host.recovery_options(Managed(), BOX_ID, "machine"),
-                             {"recovering": True})
-            item["State"]["Running"] = True
-            self.assertEqual(host.recovery_options(Retained(), BOX_ID, "machine"), {})
-
     def test_engine_and_loader_drift_in_status_and_plan(self):
         # Exercise the host decision with Docker inventory and Compose rendering
         # stubbed at the boundary. No privileged mounts or devices are created.

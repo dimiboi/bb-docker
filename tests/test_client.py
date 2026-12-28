@@ -218,11 +218,10 @@ class CodexPolicyTests(unittest.TestCase):
             self.live["homes"][new["endpoint"]] = True
             self.host.check_codex(new, "worker", "box", prior=new)
 
-    def test_upgrade_from_retained_glob_and_installed_drift(self):
-        self.policy.write_text(self.original.replace("127.0.0.1-38886", "*"))
-        old = self.host.codex_target(self.root, retained=True)
-        with self.assertRaises(SystemExit):
-            self.host.codex_target(self.root)
+    def test_upgrade_from_an_exact_policy_and_installed_drift(self):
+        self.policy.write_text(self.original.replace(
+            '  "/etc', '  "/home/box/.bb-machines/future.example-38886/auth.json",\n  "/etc'))
+        old = self.host.codex_target(self.root)
         with patch.object(self.host, "codex_inventory", return_value=self.live):
             self.live["policy"] = old["policy"]
             self.host.check_codex(self.target, "worker", "box", prior=old)
@@ -319,6 +318,12 @@ class CodexPolicyTests(unittest.TestCase):
         (release / self.host.CODEX_POLICY).parent.mkdir(parents=True)
         (release / self.host.CODEX_POLICY).write_text(self.original)
         (release / "docker-compose.yaml").touch()
+        metadata = release.with_suffix(".json")
+        metadata.write_text(json.dumps({
+            "archive": self.host.digest(self.host.files(release)),
+            "bbBoxSource": {"origin": self.host.managed_box.REPO, "commit": self.host.managed_box.PIN},
+        }))
+        metadata.chmod(0o600)
         manifest = {"releases": {"current": revision},
                     "worker": {"present": True, "box": "example", "image": image}}
         with patch.object(self.host, "environment", return_value={}), patch.object(

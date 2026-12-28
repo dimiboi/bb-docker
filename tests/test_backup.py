@@ -595,7 +595,7 @@ class BackupTest(unittest.TestCase):
         path.write_text(json.dumps(record))
 
     def test_capture_binds_complete_observation_to_current_instead_of_candidate_or_previous(self):
-        self.declare_source(PREV, {"origin": "https://github.com/dimiboi/bb-box.git", "commit": "5" * 40})
+        self.declare_source(PREV, {"origin": box.REPO, "commit": "5" * 40})
         backup_id = self.backup(sha="c" * 40)
         directory = self.backup_dir(backup_id)
         manifest = host._validate_backup(directory, backup_id)
@@ -611,8 +611,8 @@ class BackupTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "checksum"):
             host._validate_backup(directory, backup_id)
 
-    def test_mixed_pre_deploy_backup_verifies_and_reports_manual_recovery(self):
-        self.declare_source(REV, {"origin": "https://github.com/dimiboi/bb-box.git", "commit": "5" * 40})
+    def test_incompatible_pre_deploy_backup_verifies_and_reports_manual_recovery(self):
+        self.declare_source(REV, {"origin": box.REPO, "commit": "5" * 40})
         backup_id = self.backup(reason="pre-deploy-ccccccc", sha="c" * 40, automatic=True)
         directory = self.backup_dir(backup_id)
         self.assertEqual(host._validate_backup(directory, backup_id)["bbBoxCompatibility"],

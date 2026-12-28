@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import importlib.util
 from importlib.resources import files as package_files
-from inspect import signature
 import io
 import ipaddress
 import json
@@ -24,7 +23,7 @@ import time
 
 from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
                              open_archive_stream)
-from scripts.box import verify_existing
+from scripts import box as managed_box
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -545,41 +544,6 @@ def image_id(tag):
     return value
 
 
-def recovery_options(boxes, worker, machine):
-    item = inspect(worker)
-    if item["State"]["Running"]:
-        return {}
-    require(machine and "recovering" in signature(boxes.converge).parameters,
-            "Retained release cannot recover this stopped worker. Preserve its state for manual review.")
-    return {"recovering": True}
-
-
-def boxes_preview(boxes, *args, actions_out=None, **kwargs):
-    # Older retained release modules do not accept newer preview outputs.
-    if "actions_out" in signature(boxes.converge).parameters:
-        kwargs["actions_out"] = actions_out
-    return boxes.converge(*args, **kwargs)
-
-
-def apply_retained_worker(boxes, src, tag, image, worker, box, machine, **options):
-    # Retain the selected release's pin and reconciliation, with today's
-    # ownership and home checks on each side of its worker operation.
-    require(boxes.check_plugin() == "running", "Existing worker requires running pinned BB Box")
-    machine = verify_existing(worker, box, machine, wait=True)
-    new_worker, new_box, new_machine = boxes.converge(
-        src, tag, image, worker, box, machine, apply=True, **options)
-    require((new_box, new_machine) == (box, machine), "Managed BB Box worker identity changed")
-    verify_existing(new_worker, box, machine, wait=True, require_running=True)
-    return new_worker, new_box, new_machine
-
-
-def converge_controller(controller, src, machine_id, **kwargs):
-    # Retained releases own their original concurrency policy on rollback.
-    if "machine_id" in signature(controller.converge).parameters:
-        kwargs["machine_id"] = machine_id
-    return controller.converge(src, **kwargs)
-
-
 def worker_image(releases, key, machine):
     # A build can outlive a failed apply. Keep its exact ID for a
     # retry or a later return to these inputs, even if the build cache is gone.
@@ -595,10 +559,9 @@ def worker_image(releases, key, machine):
 CODEX_POLICY = "security/codex-policy/requirements.toml"
 
 
-def codex_target(src, *, retained=False):
+def codex_target(src):
     raw = (src / CODEX_POLICY).read_bytes()
-    legacy = retained and not (src / "worker/codex_guard.py").exists()
-    names = codex_guard.endpoints(raw, retained=legacy)
+    names = codex_guard.endpoints(raw)
     url = json.loads((src / "config/controller.json").read_bytes())["generalSettings"]["machineServerUrl"]
     # BB Box uses JavaScript URL.host, which strips default ports and
     # normalizes numeric addresses. Accept canonical hostnames and IPv4.
@@ -610,12 +573,9 @@ def codex_target(src, *, retained=False):
         require(str(ipaddress.IPv4Address(hostname)) == hostname, "Expected canonical BB IPv4 address")
     endpoint = f"{hostname}-{match[3]}"
     require(endpoint in names, "Missing exact Codex deny_read entry for machineServerUrl")
-    if not retained:
-        require(names.issuperset(codex_guard.BOOTSTRAP_HOMES),
-                "Missing Codex denial for a BB bootstrap home")
-    if legacy:
-        print("Retained worker predates the enrollment guard. Restoring a deny glob restores the sandbox race.")
-    return dict(names=names, endpoint=endpoint, policy=hashlib.sha256(raw).hexdigest(), legacy=legacy)
+    require(names.issuperset(codex_guard.BOOTSTRAP_HOMES),
+            "Missing Codex denial for a BB bootstrap home")
+    return dict(names=names, endpoint=endpoint, policy=hashlib.sha256(raw).hexdigest())
 
 
 def stopped_codex_policy(worker, item):
@@ -676,12 +636,7 @@ def check_codex(target, worker, box, *, final=False, prior=None, replacement_ima
         return
     live = codex_inventory(worker, box, replacement_image=replacement_image)
     homes = live["homes"]
-    # The upstream image also seeds an unenrolled loopback package cache.
-    # Older retained releases only have an exact rule for the active endpoint.
-    extra = homes.keys() - target["names"]
-    if target["legacy"] and homes.get("127.0.0.1-38886") is False:
-        extra.discard("127.0.0.1-38886")
-    require(not extra, "Missing exact Codex denial for an existing BB machine home")
+    require(not homes.keys() - target["names"], "Missing exact Codex denial for an existing BB machine home")
     stopped_action = live.get("stopped_action")
     if stopped_action != "replace" and live["policy"] != target["policy"]:
         print("Installed Codex policy differs from target release", flush=True)
@@ -694,7 +649,7 @@ def check_codex(target, worker, box, *, final=False, prior=None, replacement_ima
     if final or prior:
         require(homes.get(target["endpoint"]), "Missing configured BB machine credential")
     if final or prior and live["policy"] == target["policy"]:
-        require(target["legacy"] or live["locked"], "BB enrollment directory is writable or missing")
+        require(live["locked"], "BB enrollment directory is writable or missing")
 
 
 def provider_version(worker, tool):
@@ -715,6 +670,14 @@ def _release_metadata(releases, revision):
     record = json.loads(path.read_text())
     require(record["archive"] == digest(files(releases / revision)), "Stored release has changed")
     return record
+
+
+def _managed_release_pin(record):
+    pin = record.get("bbBoxSource")
+    require(isinstance(pin, dict) and pin.get("origin") == managed_box.REPO
+            and isinstance(pin.get("commit"), str) and re.fullmatch(SHA, pin["commit"]),
+            "Managed release requires a recorded upstream BB Box pin")
+    return pin["commit"]
 
 
 def deploy(root, action, sha, tmp):
@@ -815,29 +778,28 @@ def deploy(root, action, sha, tmp):
 
     def check_controller():
         nonlocal controller_changed, box_actions
-        plugin = boxes.check_plugin()
+        plugin = managed_box.check_plugin(pin)
         require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
-        if rollback and worker:
-            verify_existing(worker, box, state["machine"])
         box_actions = []
-        _, _, state["machine"] = boxes_preview(
-            boxes, src, state["tag"], state["image"], worker, box,
-            state["machine"], apply=False, reserve=reserve, status=status,
-            expected_seccomp=expected_policy, actions_out=box_actions, **resume_worker)
-        controller_changed = converge_controller(controller, src, state["machine"], status=status)
+        _, _, state["machine"] = managed_box.converge(
+            src, state["tag"], state["image"], worker, box, state["machine"],
+            apply=False, reserve=reserve, status=status, pin=pin, recovering=recovering,
+            expected_seccomp=expected_policy, actions_out=box_actions)
+        controller_changed = controller.converge(src, machine_id=state["machine"], status=status)
 
     if managed:
+        if prior and not rollback:
+            _managed_release_pin(old)
         if not prior and worker:
             receipt = root / "migrations" / box / "receipt.json"
             require(not (receipt.exists() or receipt.is_symlink()),
                     "Unfinished worker home copy. Preserve the worker, volume and private files for manual review.")
-        codex = codex_target(src, retained=rollback)
-        deployed = codex_target(releases / current, retained=True) if prior and action not in ("status", "recover") else None
+        pin = _managed_release_pin(saved) if rollback else managed_box.PIN
+        codex = codex_target(src)
+        deployed = codex_target(releases / current) if prior and action not in ("status", "recover") else None
         expected_policy = browser_profile(src)
-        boxes = release_module(src, "box")
         controller = release_module(src, "controller")
-        resume_worker = (recovery_options(boxes, worker, prior["machine"])
-                         if restoring and prior and worker else {})
+        recovering = bool(restoring and prior and worker)
         key = worker_inputs(src)
         desired = saved.get("worker") if rollback else prior
         require(not rollback or desired and desired["inputs"] == key,
@@ -917,7 +879,7 @@ def deploy(root, action, sha, tmp):
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
         if managed:
-            print("BB Box", boxes.PIN[:12], "worker", state["image"])
+            print("BB Box", pin[:12], "worker", state["image"])
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
                                            for tool in ("codex", "claude", "pi")))
         print("Health checks passed")
@@ -1043,21 +1005,17 @@ def deploy(root, action, sha, tmp):
         idle()
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
         initial_machine = state["machine"]
-        converge_controller(controller, src, initial_machine, apply=True)
+        controller.converge(src, machine_id=initial_machine, apply=True)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
                 == expected_policy, "Controller worker policy differs from release")
         check_codex(codex, worker, box, prior=deployed,
                     replacement_image=state["image"])
         created = not worker
-        if rollback:
-            worker, box, state["machine"] = apply_retained_worker(
-                boxes, src, state["tag"], state["image"], worker, box, state["machine"],
-                reserve=reserve, expected_seccomp=expected_policy, **resume_worker)
-        else:
-            worker, box, state["machine"] = boxes.converge(
-                src, state["tag"], state["image"], worker, box, state["machine"],
-                apply=True, reserve=reserve, expected_seccomp=expected_policy)
+        worker, box, state["machine"] = managed_box.converge(
+            src, state["tag"], state["image"], worker, box, state["machine"],
+            apply=True, reserve=reserve, expected_seccomp=expected_policy,
+            pin=pin, recovering=recovering)
         if created:
             # Bind cold-boot recovery to the assigned ID on the very first release.
             idle()
@@ -1067,11 +1025,11 @@ def deploy(root, action, sha, tmp):
             verify(None, False)
             # HTTP health precedes plugin activation on a cold controller.
             _wait_box_cli()
-            boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
-                           apply=True, reserve=reserve, expected_seccomp=expected_policy)
+            managed_box.converge(src, state["tag"], state["image"], worker, box, state["machine"],
+                                 apply=True, reserve=reserve, expected_seccomp=expected_policy, pin=pin)
         if not initial_machine:
-            converge_controller(controller, src, state["machine"], apply=True)
-        converge_controller(controller, src, state["machine"], status=True)
+            controller.converge(src, machine_id=state["machine"], apply=True)
+        controller.converge(src, machine_id=state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
     verify(worker, engine)
     require(recovery_matches(src), "Recovery script differs after apply")
@@ -1089,9 +1047,9 @@ def deploy(root, action, sha, tmp):
     record = dict(archive=digest(files(src)), inputs=wanted, images=images, network=final_network,
                   box=box, firewall=firewall, previous=current if current != sha else previous)
     if managed:
-        require(boxes.check_plugin() == "running", "Could not verify running BB Box before publication")
+        require(managed_box.check_plugin(pin) == "running", "Could not verify running BB Box before publication")
         record["worker"] = state
-        record["bbBoxSource"] = {"origin": boxes.REPO, "commit": boxes.PIN}
+        record["bbBoxSource"] = {"origin": managed_box.REPO, "commit": pin}
     manifest = tmp / "manifest"
     manifest.write_text(json.dumps(record))
     manifest.replace(releases / (sha + ".json"))
@@ -1675,14 +1633,8 @@ def _observe_bb_box_source(root, current, *, bb_running):
     if not current or not bb_running:
         return "unknown"
     try:
-        pin = _release_metadata(root / "releases", current).get("bbBoxSource")
-        if not isinstance(pin, dict):
-            return "unknown"
-        origin, commit = pin.get("origin"), pin.get("commit")
-        if (not isinstance(origin, str) or not re.fullmatch(
-                r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git", origin)
-                or not isinstance(commit, str) or not re.fullmatch(SHA, commit)):
-            return "unknown"
+        commit = _managed_release_pin(_release_metadata(root / "releases", current))
+        origin = managed_box.REPO
         source = json.loads(docker("exec", "bb", "bb", "plugin", "source", "bb-box", "--json"))
         requested, resolved = source.get("requested"), source.get("resolved")
         if not all(isinstance(value, str) and value.strip() for value in (requested, resolved)):
@@ -2682,7 +2634,8 @@ def _restore_release_containers(root, manifest, worker_record):
         require(isinstance(worker_id_value, str) and CONTAINER_ID_FULL.fullmatch(worker_id_value),
                 "Restored backup has no worker container identity")
         image = manifest["worker"]["image"]
-        codex = codex_target(target, retained=True)
+        pin = _managed_release_pin(_release_metadata(root / "releases", revision))
+        codex = codex_target(target)
         check_codex(codex, worker_id_value, box_id, replacement_image=image)
         os.environ["BB_BOX_ID"] = box_id
     engine_enabled = "bb-engine" in env
@@ -2725,7 +2678,7 @@ def _restore_release_containers(root, manifest, worker_record):
 
         worker = dict(worker_record)
         if manifest["worker"].get("present"):
-            boxes = release_module(target, "box")
+            require(managed_box.check_plugin(pin) == "running", "Restore requires running pinned BB Box")
             tags = [tag for record in manifest["images"] if record["id"] == image
                     for tag in record.get("tags", [])]
             if tags:
@@ -2740,10 +2693,9 @@ def _restore_release_containers(root, manifest, worker_record):
             require(managed, "Restored worker must remain managed")
             machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
             check_codex(codex, worker_id_value, box_id, replacement_image=image)
-            new_worker, new_box, new_machine = apply_retained_worker(
-                boxes, target, tag, image, worker_id_value, box_id, machine,
-                reserve=reserve, recovering=True,
-                expected_seccomp=expected_policy)
+            new_worker, new_box, new_machine = managed_box.converge(
+                target, tag, image, worker_id_value, box_id, machine, apply=True,
+                reserve=reserve, recovering=True, expected_seccomp=expected_policy, pin=pin)
             require(new_box == manifest["worker"]["box"]
                     and new_machine == manifest["worker"]["machine"],
                     "Restored worker identity differs from the backup")
