@@ -15,6 +15,7 @@ import tempfile
 import time
 
 from scripts.deploy import git, payload
+from vm.fixtures.box_source import ORIGIN, PIN, check_source
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home() / ".bb-docker-lima"
@@ -111,6 +112,10 @@ class VM:
             time.sleep(2)
         raise SystemExit("Expected one connected dev-box machine")
 
+    def verify_box_source(self):
+        result = self.ssh("docker exec bb bb plugin source bb-box --json", capture=True)
+        check_source(result.stdout)
+
     def worker_check(self, revision):
         worker = self.worker()
         self.ssh(f"docker exec -i -u box {worker} bash -s",
@@ -132,9 +137,11 @@ class VM:
         self.deploy(revision, "plan")
         self.deploy(revision)
         self.script("worker")
+        self.verify_box_source()
         self.deploy(revision)
         before = self.ids()
         self.deploy(revision)
+        self.verify_box_source()
         require(before and self.ids() == before, "Repeat deploy replaced containers")
         self.deploy(revision, "status")
         self.script("check")
@@ -150,15 +157,7 @@ def fixture_checkout(revision):
         try:
             git("-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", revision)
 
-            def fixture(path, change, *, replace=False, wrap=False):
-                paths = [path]
-                if wrap:
-                    # Preserve the original beside the wrapper in this temporary release.
-                    original_module = Path(path).with_suffix(".original.py")
-                    shutil.copyfile(path, original_module)
-                    git("add", "--force", "--", str(original_module))
-                    paths.append(str(original_module))
-                    replace = True
+            def fixture(path, change, *, replace=False):
                 with open(path, "w" if replace else "a") as out:
                     if not replace:
                         out.write("\n")
@@ -168,7 +167,7 @@ def fixture_checkout(revision):
                     else:
                         out.write(change + "\n")
                 git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
-                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", *paths)
+                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", path)
                 return git("rev-parse", "HEAD").decode().strip()
 
             yield fixture
@@ -243,6 +242,7 @@ def refuse_queued_upgrade(vm, current, candidate, *, browser=False):
 def lifecycle(vm, revision):
     vm.script("check", "seed")
     base = vm.ids()
+    worker = worker_state(vm)
     with fixture_checkout(revision) as fixture:
         upgraded = fixture("security/recover.sh", "# VM upgrade fixture")
         refuse_queued_upgrade(vm, revision, upgraded)
@@ -250,6 +250,7 @@ def lifecycle(vm, revision):
         running = vm.ids()
         require(running["bb"] != base["bb"], "Upgrade did not replace the controller")
         require(running == dict(base, bb=running["bb"]), "Upgrade replaced another service")
+        require(worker_state(vm) == worker, "Controller upgrade changed the reduced worker")
         failed = fixture("Dockerfile", "RUN exit 42")
         result = vm.deploy(failed, capture=True, check=False)
         require(result.returncode == 1 and b"bb build setup" in result.stdout
@@ -261,12 +262,16 @@ def lifecycle(vm, revision):
         vm.deploy(upgraded, "recover")
         current_release(vm, upgraded)
         vm.deploy(upgraded, "status")
+        require(worker_state(vm) == worker, "Controller recovery changed the reduced worker")
         vm.deploy(revision, "rollback")
     current_release(vm, revision)
     before = vm.ids()
     require(before["bb"] != running["bb"] and before == dict(base, bb=before["bb"]),
             "Rollback should replace only the controller")
+    require(worker_state(vm) == worker, "Rollback changed the reduced worker")
     cold_boot(vm, before)
+    require(worker_state(vm) == worker, "Cold boot changed the reduced worker")
+    vm.verify_box_source()
     vm.deploy(revision, "status")
     vm.script("check", "persist")
     vm.script("check")
@@ -278,9 +283,10 @@ class WorkerState:
     image: str
     box: str
     machine: str
+    home: str
 
 
-def managed_worker(vm, *, legacy=False):
+def worker_state(vm):
     worker = vm.worker()
     inspect = ('{{.Image}} {{index .Config.Labels "bbbox.box"}} '
                '{{range .Mounts}}{{if eq .Destination "/home/box"}}'
@@ -288,84 +294,13 @@ def managed_worker(vm, *, legacy=False):
     result = vm.ssh(f"docker inspect --format {shlex.quote(inspect)} {worker}", capture=True)
     image, box, *mounts = result.stdout.decode().split()
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", box), "Expected a BB Box ID")
-    expected = [] if legacy else [f"volume:bbbox-{box}-home:true"]
-    require(mounts == expected, "Worker has an unexpected home mount")
-    return WorkerState(worker, image, box, vm.connected_machine())
-
-
-def migrate_legacy_worker(vm, revision):
-    vm.deploy(revision)
-    vm.script("worker", "legacy")
-    vm.script("check", "seed-home")
-    legacy = managed_worker(vm, legacy=True)
-    receipt_path = f"{ROOT}/migrations/{legacy.box}/receipt.json"
-    vm.ssh("set -eu; cd /srv/bb; "
-           "sed -i 's/^BB_MANAGE_WORKER=0$/BB_MANAGE_WORKER=1/' config/bb.env; "
-           "printf '%s\\n' BB_WORKER_RESERVE_MIB=1024 >> config/bb.env")
-    with fixture_checkout(revision) as fixture:
-        fixtures = Path("vm/fixtures")
-        fixture("worker/build.sh", fixtures / "migration-build.sh", replace=True)
-        # Interrupt once after the verified copy, then after reconnection.
-        # The third attempt must adopt the replacement.
-        fixture("scripts/migrate.py", fixtures / "after_receipt.py", wrap=True)
-        migrated = fixture("scripts/box.py", fixtures / "after_replacement.py", wrap=True)
-        result = vm.deploy(migrated, capture=True, check=False)
-        require(result.returncode == 1 and b"Worker home is in its container" in result.stderr,
-                "Expected normal deploy to refuse the legacy worker")
-        current_release(vm, revision)
-        require(managed_worker(vm, legacy=True) == legacy, "Refused deploy changed the legacy worker")
-
-        def interrupted(message):
-            result = vm.deploy(migrated, "migrate-worker", capture=True, check=False)
-            require(result.returncode == 1 and message in result.stderr,
-                    f"Expected {message.decode()}: {result.stderr.decode().strip()}")
-            current_release(vm, revision)
-
-        interrupted(b"VM interruption after migration receipt")
-        status = vm.ssh(f"docker inspect --format '{{{{.State.Status}}}}' {legacy.container}", capture=True)
-        require(status.stdout.strip() == b"exited", "Receipt interruption did not leave the original stopped")
-        raw = vm.ssh(f"test \"$(stat -c %a {receipt_path})\" = 600 && cat {receipt_path}", capture=True).stdout
-        receipt = json.loads(raw)
-        require(receipt["box"] == legacy.box and receipt["worker"] == legacy.container
-                and receipt["machine_id"] == legacy.machine,
-                "Migration receipt does not identify the legacy worker")
-
-        interrupted(b"VM interruption after migration replacement")
-        replacement = managed_worker(vm)
-        require(replacement.container != legacy.container
-                and replacement.image != legacy.image and replacement.image == receipt["image"],
-                "Migration did not start a replacement on the receipt's worker image")
-        require((replacement.box, replacement.machine) == (legacy.box, legacy.machine),
-                "Migration changed the worker identity")
-        vm.script("check", "seed-engine")
-        vm.script("check", "persist")
-
-        before = vm.ids()
-        result = vm.deploy(migrated, capture=True, check=False)
-        require(result.returncode == 1 and b"Unfinished worker migration" in result.stderr,
-                "Ordinary deploy bypassed migration receipt verification")
-        require(vm.ids() == before, "Refused ordinary deploy changed containers")
-        vm.deploy(migrated, "migrate-worker")
-        current_release(vm, migrated)
-        resumed = vm.ids()
-        require(resumed.get("bb-security") == before.get("bb-security"),
-                "Resumed migration replaced bb-security")
-        require(managed_worker(vm) == replacement, "Resumed migration replaced the worker")
-        before = vm.ids()
-        vm.deploy(migrated)
-        require(vm.ids() == before and managed_worker(vm) == replacement,
-                "Repeat deploy replaced containers")
-        require(vm.ssh(f"cat {receipt_path}", capture=True).stdout == raw, "Migration receipt changed on resume")
-        vm.ssh(f"docker exec bb bb box stop {replacement.box} --machine")
-        vm.deploy(migrated, "recover")
-        require(managed_worker(vm) == replacement, "Recovery changed the stopped worker identity")
-        vm.deploy(migrated, "status")
-        vm.script("check", "persist")
-    print("Legacy worker migration resumed through both interruptions", flush=True)
+    home = f"bbbox-{box}-home"
+    require(mounts == [f"volume:{home}:true"], "Worker has an unexpected home mount")
+    return WorkerState(worker, image, box, vm.connected_machine(), home)
 
 
 def backup_restore(vm, revision):
-    before = managed_worker(vm)
+    before = worker_state(vm)
     marker = "/home/box/.npm/_cacache/vm-preserved"
     vm.ssh(f"docker exec -u box {before.container} sh -ec "
            "'mkdir -p \"$HOME/.npm/_cacache\" && printf vm-preserved > \"$HOME/.npm/_cacache/vm-preserved\"'",
@@ -378,6 +313,9 @@ def backup_restore(vm, revision):
     require(backup_id in backups, "Manual backup directory is missing")
     manifest_raw = vm.ssh(f"cat /srv/bb/backups/{backup_id}/manifest.json", capture=True).stdout
     manifest = json.loads(manifest_raw)
+    require(manifest["releases"]["current"] == revision and
+            manifest.get("bbBoxCompatibility") == {"release": revision, "status": "match"},
+            "Manual backup did not record the source match for its current release")
     require(".npm/_cacache" in manifest["excludes"]["workerHome"],
             "Backup manifest does not record worker-home exclusions")
     require(manifest["includeImages"] is False,
@@ -394,9 +332,9 @@ def backup_restore(vm, revision):
     current_release(vm, revision)
     vm.deploy(revision)
     vm.deploy(revision, "status")
-    restored = managed_worker(vm)
-    require((restored.box, restored.machine) == (before.box, before.machine),
-            "Full restore changed the worker machine identity")
+    restored = worker_state(vm)
+    require((restored.box, restored.machine, restored.home) == (before.box, before.machine, before.home),
+            "Full restore changed the worker machine identity or home")
     vm.ssh(f"docker exec -u box {restored.container} sh -ec "
            f"'test \"$(cat {marker})\" = vm-preserved'", capture=True)
     vm.script("check", "persist")
@@ -414,7 +352,13 @@ def full_lifecycle(vm, revision):
     require(not vm.ids(), "Fresh plan started containers")
     vm.ssh("test ! -e /srv/bb/current")
     vm.deploy(revision)
-    base = managed_worker(vm)
+    base = worker_state(vm)
+    vm.verify_box_source()
+    labels = vm.ssh(f"docker image inspect --format '{{{{json .Config.Labels}}}}' {base.image}", capture=True)
+    provenance = json.loads(labels.stdout)
+    require(provenance.get("org.opencontainers.image.base.name") == ORIGIN.removesuffix(".git")
+            and provenance.get("io.getbb.worker.bb-box-revision") == PIN,
+            "The worker image does not identify the pinned upstream BB Box source")
     require(vm.machine_url() == MACHINE_URL, "Fresh deploy did not set the machine server URL")
     limit = json.loads(git("show", revision + ":config/controller.json"))["concurrency"]["global"]
     limits = json.loads(vm.ssh("docker exec bb bb concurrency-limit status --json", capture=True).stdout)
@@ -424,9 +368,10 @@ def full_lifecycle(vm, revision):
     before = vm.ids()
     vm.deploy(revision)
     require(vm.ids() == before, "Repeat deploy after initial enrollment changed containers")
+    vm.verify_box_source()
     vm.script("worker", "full")
     vm.deploy(revision)
-    require(managed_worker(vm) == base, "Engine provisioning replaced the worker")
+    require(worker_state(vm) == base, "Engine provisioning replaced the worker")
     vm.script("check")
     vm.worker_check(revision)
     vm.claude_check(revision)
@@ -444,15 +389,24 @@ def full_lifecycle(vm, revision):
             require(result.returncode == 1 and b"Missing exact Codex deny_read" in result.stderr,
                     "Expected rejection before changing the enrollment endpoint")
         current_release(vm, revision)
-        require(managed_worker(vm) == base and vm.machine_url() == MACHINE_URL,
+        require(worker_state(vm) == base and vm.machine_url() == MACHINE_URL,
                 "Uncovered endpoint changed the worker or controller")
     vm.script("check", "seed")
+    vm.ssh(f"docker exec bb bb box stop {base.box} --machine")
+    status = vm.ssh(f"docker inspect --format '{{{{.State.Status}}}}' {base.container}", capture=True)
+    require(status.stdout.strip() == b"exited", "The managed worker did not stop")
+    vm.deploy(revision, "recover")
+    current_release(vm, revision)
+    require(worker_state(vm) == base, "Recovery changed the managed worker or its mounted home")
+    vm.script("check", "persist")
+    vm.script("check")
+    print("Stopped worker recovered with its original home and mTLS engine access", flush=True)
     backup_restore(vm, revision)
 
     before = vm.ids()
     vm.deploy(revision, "plan")
     vm.deploy(revision)
-    require(vm.ids() == before and managed_worker(vm) == base, "Repeat deploy replaced containers")
+    require(vm.ids() == before and worker_state(vm) == base, "Repeat deploy replaced containers")
     vm.deploy(revision, "status")
 
     def drift(active):
@@ -469,14 +423,15 @@ def full_lifecycle(vm, revision):
         upgraded = fixture(str(policy), f'{entries}  "{future_home}/auth.json",\n]{closing.rstrip()}', replace=True)
         vm.deploy(upgraded, "plan")
         current_release(vm, revision)
-        require(vm.ids() == before and managed_worker(vm) == base, "Upgrade plan changed running services")
+        require(vm.ids() == before and worker_state(vm) == base, "Upgrade plan changed running services")
         refuse_queued_upgrade(vm, revision, upgraded, browser=True)
         vm.deploy(upgraded)
         current_release(vm, upgraded)
-        running = managed_worker(vm)
+        running = worker_state(vm)
         require(running.container != base.container and running.image != base.image,
                 "Upgrade did not replace the worker with a new image")
-        require((running.box, running.machine) == (base.box, base.machine), "Upgrade changed worker identity")
+        require((running.box, running.machine, running.home) == (base.box, base.machine, base.home),
+                "Upgrade changed worker identity or home")
         vm.ssh(f"docker exec -u box {running.container} test ! -e {shlex.quote(future_home)}")
         vm.script("check", "persist")
         vm.worker_check(upgraded)
@@ -490,7 +445,7 @@ def full_lifecycle(vm, revision):
         vm.deploy(upgraded)
         require(vm.machine_url() == MACHINE_URL, "Deploy did not correct settings drift")
         vm.deploy(upgraded, "status")
-        require(managed_worker(vm) == running, "Drift correction replaced the worker")
+        require(worker_state(vm) == running, "Drift correction replaced the worker")
 
         before_failure = vm.ids()
         failed = fixture("worker/Dockerfile", "RUN exit 42")
@@ -504,19 +459,20 @@ def full_lifecycle(vm, revision):
         vm.deploy(upgraded, "recover")
         current_release(vm, upgraded)
         require(vm.machine_url() == MACHINE_URL, "Recovery did not restore current settings")
-        require(managed_worker(vm) == running, "Recovery changed the active worker")
+        require(worker_state(vm) == running, "Recovery changed the active worker")
         vm.deploy(upgraded, "status")
 
         vm.deploy(upgraded, "rollback")
     current_release(vm, revision)
-    restored = managed_worker(vm)
+    restored = worker_state(vm)
     require(restored.container != running.container and restored.image == base.image,
             "Rollback did not restore the original worker image")
-    require((restored.box, restored.machine) == (base.box, base.machine), "Rollback changed worker identity")
+    require((restored.box, restored.machine, restored.home) == (base.box, base.machine, base.home),
+            "Rollback changed worker identity or home")
     vm.script("check", "persist")
     vm.worker_check(revision)
     cold_boot(vm, vm.ids())
-    require(managed_worker(vm) == restored, "Cold boot changed worker identity or image")
+    require(worker_state(vm) == restored, "Cold boot changed worker identity or image")
     vm.deploy(revision, "status")
     vm.script("check", "persist")
     vm.script("check")
@@ -526,24 +482,21 @@ def full_lifecycle(vm, revision):
 def e2e(revision, *, full=False):
     mode = "full" if full else "fast"
     prefix = "bb-e2e-full-" if full else "bb-e2e-"
-    if full:
-        cases = [lambda vm: full_lifecycle(vm, revision)]
-    else:
-        def normal(vm):
+    vm = VM(prefix + secrets.token_hex(4))
+    require(not vm.directory.exists(), "Test VM already exists")
+    print(f"Testing {revision} in {vm.name}", flush=True)
+    try:
+        vm.start()
+        vm.script("provision", mode)
+        if full:
+            full_lifecycle(vm, revision)
+        else:
             vm.test(revision)
             lifecycle(vm, revision)
-        cases = [normal, lambda vm: migrate_legacy_worker(vm, revision)]
-    for case in cases:
-        vm = VM(prefix + secrets.token_hex(4))
-        require(not vm.directory.exists(), "Test VM already exists")
-        try:
-            vm.start()
-            vm.script("provision", mode)
-            case(vm)
-        finally:
-            if vm.owned():
-                vm.stop(destroy=True)
-    print(f"{mode} deployment, rollback and cold boot passed", flush=True)
+    finally:
+        if vm.owned():
+            vm.stop(destroy=True)
+    print(f"{mode} deployment, recovery, rollback and cold boot passed", flush=True)
 
 
 def main():

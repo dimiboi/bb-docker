@@ -5,25 +5,21 @@ cd /srv/bb
 umask 077
 bb() { docker exec bb bb "$@"; }
 provision_worker() (
-    home_volume=$1
-    pin=35585411761f25219d5031abb72f880705bbaea2
+    pin=6f4e3ff86e853e7d385956ea6c1a3bce7885d413
     if ! bb box backend list >/dev/null 2>&1; then
-        bb plugin install --yes "git:https://github.com/dimiboi/bb-box.git@$pin"
+        bb plugin install --yes "git:https://github.com/ahkohd/bb-box.git@$pin"
     fi
+    bb plugin source bb-box --json | python3 -I current/vm/fixtures/box_source.py
     bb settings general machineServerUrl http://bb.local:38886
-    if [ "$home_volume" = false ] && [ -n "$(docker ps -aq --filter label=bbbox.box)" ]; then
-        echo "Legacy fixture requires a fresh VM with no worker" >&2
-        exit 1
-    fi
     if [ -z "$(docker ps -aq --filter label=bbbox.box)" ]; then
         if ! docker image inspect bb-test/worker:1 >/dev/null 2>&1; then
             # Only send the two startup scripts to the builder, never the controller home.
             context=$(mktemp -d)
             trap 'rm -rf "$context"' EXIT
-            cp "data/.bb/plugins/cache/git/github.com/dimiboi/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
-            docker build -q -t bb-test/worker:1 -f current/vm/fixtures/legacy.Dockerfile "$context"
+            cp "data/.bb/plugins/cache/git/github.com/ahkohd/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
+            docker build -q -t bb-test/worker:1 -f current/vm/fixtures/reduced.Dockerfile "$context"
         fi
-        python3 -I current/vm/fixtures/box_config.py "$home_volume" <current/docs/box.example.json |
+        python3 -I current/vm/fixtures/box_config.py <current/docs/box.example.json |
             docker exec -i bb sh -ec 'cat >/tmp/box.json'
         bb box config check /tmp/box.json
         bb box config apply /tmp/box.json
@@ -32,8 +28,7 @@ provision_worker() (
     fi
 )
 case ${1:-fast} in
-    fast) provision_worker true ;;
-    legacy) provision_worker false ;;
+    fast) provision_worker ;;
     full) ;; # The initial production deploy creates dev-box.
     *) exit 2 ;;
 esac

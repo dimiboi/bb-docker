@@ -13,7 +13,6 @@ POLICY = Path("/etc/codex/requirements.toml")
 # These are the controller and package-cache homes used by BB Box bootstrap.
 BOOTSTRAP_HOMES = ("bb.local-38886", "127.0.0.1-38886")
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
-LEGACY = str(MACHINES / "*" / "auth.json")
 REQUIRED = {
     "/etc/bb-sandbox-canary",
     "/home/box/.codex/auth.json",
@@ -28,7 +27,7 @@ def require(ok, message):
         raise SystemExit(message)
 
 
-def endpoints(raw, *, retained=False):
+def endpoints(raw):
     try:
         import tomllib
     except ImportError:
@@ -42,8 +41,6 @@ def endpoints(raw, *, retained=False):
     require(REQUIRED.issubset(rules), "Missing required Codex credential or canary denial")
     names = set()
     for path in rules:
-        if retained and path == LEGACY:
-            continue
         require(re.fullmatch(r"/[A-Za-z0-9._/-]+", path) and ".." not in Path(path).parts
                 and str(Path(path)) == path, "Codex deny_read requires exact absolute paths")
         if path.startswith(str(MACHINES) + "/"):

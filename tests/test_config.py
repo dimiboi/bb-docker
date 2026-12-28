@@ -20,6 +20,7 @@ BOX = "test-box"
 BOX_ID = "a" * 64
 OTHER_ID = "b" * 64
 PROFILE_ERROR = "unable to apply apparmor profile: no such file or directory"
+INSTALL = "install-fixture"
 
 
 class OfflineTest(unittest.TestCase):
@@ -94,20 +95,6 @@ class ComposeConfigTests(OfflineTest):
     @staticmethod
     def mount(service, target):
         return next(volume for volume in service["volumes"] if volume["target"] == target)
-
-    def test_recovery_of_retained_worker_requires_verified_mount(self):
-        class Retained:
-            def converge(self, migrating=False):
-                pass
-
-        item = {"State": {"Running": False}, "Mounts": []}
-        with patch.object(host, "inspect", return_value=item):
-            with self.assertRaisesRegex(SystemExit, "mounted home"):
-                host.recovery_options(Retained(), BOX_ID, BOX, "machine")
-            item["Mounts"].append(dict(Destination="/home/box", Type="volume",
-                                       Name=f"bbbox-{BOX}-home", RW=True))
-            self.assertEqual(host.recovery_options(Retained(), BOX_ID, BOX, "machine"),
-                             {"migrating": True})
 
     def test_engine_and_loader_drift_in_status_and_plan(self):
         # Exercise the host decision with Docker inventory and Compose rendering
@@ -400,6 +387,9 @@ class PolicyTests(OfflineTest):
 class RecoveryTests(OfflineTest):
     def setUp(self):
         super().setUp()
+        node = shutil.which("node")
+        if node:
+            (self.bin / "node").symlink_to(node)
         self.fake_commands(["docker", "sleep"], """
 import re
 
@@ -418,18 +408,33 @@ if operation == 'ps':
 elif operation == 'inspect':
     target = args[-1]
     if target == 'bb-security':
-        print('healthy')
+        print(os.environ['TEST_LOADER_HEALTH'])
+    elif target == 'bb-engine-policy' and os.environ.get('TEST_ENGINE_LOADER'):
+        print(os.environ['TEST_ENGINE_LOADER'])
+    elif target == 'bb-engine' and os.environ.get('TEST_ENGINE'):
+        print(os.environ['TEST_ENGINE'])
     elif target == os.environ['TEST_BOX_ID']:
-        print('|'.join((target, os.environ['TEST_STATUS'],
-                       json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
+        if '"configured":' in args[2]:
+            assert all(field in args[2] for field in (
+                '.Mounts', '.HostConfig.Mounts', '.HostConfig.Tmpfs', '.HostConfig.VolumesFrom', '.Config.Labels'))
+            print(os.environ['TEST_HOME_LAYOUT'])
+        else:
+            print('|'.join((target, os.environ['TEST_STATUS'],
+                           json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
     else:
         sys.exit(1)
+elif operation == 'volume' and args[1] == 'inspect':
+    assert args[-1] == 'bbbox-' + os.environ['BB_BOX_ID'] + '-home'
+    assert all(field in args[3] for field in ('.Name', '.Labels', '.Options'))
+    print(os.environ['TEST_HOME_METADATA'])
 elif operation != 'start':
     sys.exit(2)
 """)
 
     def recover(self, *, box=BOX, status="exited", profile="apparmor=bb-box-nested-v1",
-                error=PROFILE_ERROR, ambiguous=False):
+                error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader="",
+                extra_mounts=(), configured=None, inherited=None, tmpfs=None, home_storage=None,
+                worker_labels=None, volume_labels=None):
         self.log.unlink(missing_ok=True)
         boxes = [
             (f"/bbbox-{BOX}-0123abcd", BOX, BOX_ID),
@@ -439,25 +444,95 @@ elif operation != 'start':
         ]
         if ambiguous:
             boxes.append((f"/bbbox-{BOX}", BOX, OTHER_ID))
-        env = dict(self.env, BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
+        labels = {"bbbox.box": BOX, "bbbox.install": INSTALL}
+        layout = {
+            "mounts": [{"Destination": "/home/box", "Type": "volume", "RW": True,
+                        "Name": f"bbbox-{BOX}-home"}, *extra_mounts],
+            "configured": configured, "inherited": inherited, "tmpfs": tmpfs,
+            "labels": labels if worker_labels is None else worker_labels,
+        }
+        metadata = {"name": f"bbbox-{BOX}-home", "type": home_storage,
+                    "labels": {**labels, "bbbox.home": "true"} if volume_labels is None else volume_labels}
+        env = dict(self.env, PATH=f"{self.bin}:{os.defpath}",
+                   BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
                    DOCKER_CLI=str(self.bin / "docker"), TEST_BOXES=json.dumps(boxes),
                    TEST_BOX_ID=BOX_ID, TEST_STATUS=status, TEST_PROFILE=profile,
-                   TEST_ERROR=error)
+                   TEST_ERROR=error, TEST_LOADER_HEALTH=loader, TEST_ENGINE=engine,
+                   TEST_ENGINE_LOADER=engine_loader, TEST_HOME_LAYOUT=json.dumps(layout),
+                   TEST_HOME_METADATA=json.dumps(metadata))
         result = self.run_command([
             "/bin/sh", ROOT / "security/recover.sh", "/bin/sh", "-c", "echo controller",
         ], env=env)
         self.assert_ok(result)
         self.assertEqual(result.stdout.strip(), "controller")
-        return [args[1:] for args in self.commands("docker") if args[0] == "start"]
+        calls = self.commands("docker")
+        starts = [i for i, args in enumerate(calls) if args[0] == "start"]
+        for i in starts:
+            required_loader = "bb-engine-policy" if calls[i][-1] == OTHER_ID else "bb-security"
+            self.assertTrue(any(args[-1] == required_loader and args[0] == "inspect"
+                                for args in calls[:i]))
+        return [calls[i][1:] for i in starts]
 
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
     def test_only_selected_box_with_missing_profile_is_retried(self):
         self.assertEqual(self.recover(), [[BOX_ID]])
         for options in (
             {"box": ""}, {"box": "test.*"}, {"box": "unknown-box"}, {"ambiguous": True},
             {"status": "running"}, {"profile": "apparmor=unconfined"}, {"error": "OOM"},
+            {"error": ""}, {"error": "unable to apply apparmor profile: permission denied"},
+            {"error": "mount: no such file or directory"}, {"loader": "starting"},
         ):
             with self.subTest(**options):
                 self.assertEqual(self.recover(**options), [])
+
+    def test_engine_retry_requires_the_owned_healthy_loader_and_missing_profile(self):
+        loader = "bb-engine|policy|healthy"
+        engine = f"{OTHER_ID}|bb-engine|engine|exited|bb-rootless-v1|"
+        self.assertEqual(self.recover(box="", engine=engine + PROFILE_ERROR, engine_loader=loader),
+                         [[OTHER_ID]])
+        for data, health in (
+            (engine, loader),
+            (engine + "OOM", loader),
+            (engine.replace("|exited|", "|running|") + PROFILE_ERROR, loader),
+            (engine.replace("|engine|", "|other|") + PROFILE_ERROR, loader),
+            (engine + PROFILE_ERROR, "another-project|policy|healthy"),
+        ):
+            with self.subTest(engine=data, health=health):
+                self.assertEqual(self.recover(box="", engine=data, engine_loader=health), [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
+    def test_boot_retry_requires_a_persistent_home_root(self):
+        inherited = ["donor:rw"]
+        self.assertEqual(self.recover(inherited=inherited), [])
+        self.assertEqual(self.recover(home_storage="tmpfs"), [])
+        spec = {"Target": "/home/box", "Type": "volume", "Source": f"bbbox-{BOX}-home"}
+        self.assertEqual(self.recover(configured=[dict(spec, VolumeOptions={"Subpath": "alternate-home"})],
+                                      inherited=inherited), [])
+        self.assertEqual(self.recover(configured=[spec], inherited=inherited), [[BOX_ID]])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
+    def test_boot_retry_requires_matching_home_ownership_labels(self):
+        labels = {"bbbox.box": BOX, "bbbox.install": INSTALL, "bbbox.home": "true"}
+        self.assertEqual(self.recover(volume_labels=labels), [[BOX_ID]])
+        for key, foreign in (("bbbox.box", "other-box"), ("bbbox.install", "other-install"),
+                             ("bbbox.home", "false")):
+            for invalid in ({**labels, key: foreign}, {k: v for k, v in labels.items() if k != key}):
+                with self.subTest(labels=invalid):
+                    self.assertEqual(self.recover(volume_labels=invalid), [])
+        self.assertEqual(self.recover(worker_labels={"bbbox.box": BOX}), [])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the worker recovery check")
+    def test_boot_retry_refuses_mount_overlap_and_accepts_siblings(self):
+        for path in ("/", "//home/./", "/home/box/cache", "/home/box-tools"):
+            allowed = [[BOX_ID]] if path == "/home/box-tools" else []
+            cases = (
+                {"extra_mounts": [{"Type": "bind", "Destination": path}]},
+                {"configured": [{"Type": "bind", "Target": path}]},
+                {"tmpfs": {path: "rw"}},
+            )
+            for layout in cases:
+                with self.subTest(path=path, layout=layout):
+                    self.assertEqual(self.recover(**layout), allowed)
 
 
 class FirewallTests(OfflineTest):

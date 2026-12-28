@@ -57,6 +57,13 @@
   [ "$id" = "$box" ] && [ "$status" = exited ] || exit 0
   case $security in *\"apparmor=bb-box-nested-v1\"*) ;; *) exit 0;; esac
   case $error in *'unable to apply apparmor profile'*'no such file or directory'*) ;; *) exit 0;; esac
+  # A start retry must still use the worker's own named home at the volume root.
+  home=bbbox-$box_id-home
+  mount_format='{"mounts":{{json .Mounts}},"configured":{{json .HostConfig.Mounts}},"tmpfs":{{json .HostConfig.Tmpfs}},"inherited":{{json .HostConfig.VolumesFrom}},"labels":{{json .Config.Labels}}}'
+  volume_format='{"name":{{json .Name}},"labels":{{json .Labels}},"type":{{if .Options}}{{json (index .Options "type")}}{{else}}null{{end}}}'
+  layout=$("$docker_cmd" inspect --format "$mount_format" "$id" 2>/dev/null) || exit 0
+  volume=$("$docker_cmd" volume inspect --format "$volume_format" "$home" 2>/dev/null) || exit 0
+  printf '[%s,%s]\n' "$layout" "$volume" | node "$(dirname "$0")/check-worker-home.cjs" "$box_id" || exit 0
   "$docker_cmd" start "$id" >/dev/null || echo "BB Box recovery failed" >&2
 ) || :
 exec "$@"

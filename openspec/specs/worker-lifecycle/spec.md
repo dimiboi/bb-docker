@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define when deployment can take responsibility for a worker, replace its container or resume a home migration without losing the worker's identity or files.
+Define when deployment can manage, replace or recover a worker while preserving its mounted home, machine identity and files.
 
 ## Requirements
 
@@ -13,7 +13,7 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 #### Scenario: Fresh installation uses the default
 
 - **WHEN** a fresh deployment proceeds without an opt-out
-- **THEN** deployment installs the pinned BB Box plugin and creates a worker with its own home volume
+- **THEN** deployment installs and verifies the pinned upstream BB Box plugin and creates an unprivileged worker with its own home volume
 
 #### Scenario: Controller-only installation
 
@@ -27,8 +27,9 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 
 #### Scenario: Incompatible installed plugin
 
-- **WHEN** the installed BB Box revision has no supported state-preserving upgrade to the required revision
-- **THEN** the operator MUST leave the installation unmanaged and retain the installed plugin and its records
+- **WHEN** an existing installation uses an incompatible BB Box pin
+- **THEN** managed deployment refuses to switch the source or revision and preserves the installed plugin and its records
+- **AND** an unmanaged installation stays unmanaged and a previously managed worker cannot be abandoned to bypass the check
 
 #### Scenario: Adoption cannot be undone by rollback
 
@@ -64,49 +65,41 @@ The plan SHALL preview managed worker changes against the candidate and status S
 
 ### Requirement: The mounted home determines replacement eligibility
 
-Before ordinary replacement, deployment MUST establish that the pinned BB Box version supports home volumes and the worker actually uses its own volume for its home. Adoption and explicit box selection alone establish neither the mount nor eligibility for replacement. Ordinary deployment MUST NOT bypass a pending migration.
+Before rebuild or managed recovery, deployment MUST verify home-volume support, the live BB Box installation ID, matching worker and volume ownership, and the recorded enrollment. Exactly one writable `bbbox-<box-id>-home` volume MUST expose its root at `/home/box` without overlapping mounts. Explicit selection and adoption MUST NOT bypass these checks. Deployment SHALL provide no command to copy or resume a container home migration.
 
 #### Scenario: A volume exists alongside a legacy home
 
 - **GIVEN** home volumes are enabled and a volume exists
 - **WHEN** the authoritative home remains in the container's writable layer
-- **THEN** ordinary deployment stops until the legacy home is migrated and verified
+- **THEN** managed deployment refuses replacement and leaves the container and volume intact
+
+#### Scenario: Mount or ownership cannot be verified
+
+- **WHEN** the home mount is ambiguous, read-only, exposes only a volume subdirectory, has the wrong type or name, or lacks matching ownership labels
+- **THEN** managed deployment rejects the worker before rebuilding it or starting it through recovery
+
+#### Scenario: Docker labels agree but belong to another installation
+
+- **WHEN** the worker and volume agree on an installation ID but it differs from the live BB Box ID or that ID cannot be verified
+- **THEN** deployment refuses to rebuild or start the worker even if the box name and home volume name match
+
+#### Scenario: An additional mount hides part of the home
+
+- **GIVEN** the expected volume is mounted at `/home/box` with matching installation, box and home labels
+- **WHEN** another mount, including a temporary filesystem, covers that same path, an ancestor or any descendant
+- **THEN** deployment refuses to rebuild or start the worker and preserves all mounts and data
+- **AND** a distinct sibling such as `/home/box-tools` alone does not trigger this refusal
+
+#### Scenario: First adoption encounters an unfinished copy
+
+- **WHEN** an existing migration receipt indicates an unfinished copy during first adoption
+- **THEN** deployment stops for manual review and leaves both the worker and saved state untouched
 
 #### Scenario: Ordinary recovery of a stopped managed worker
 
 - **WHEN** recovery needs to start a stopped managed worker
-- **THEN** it starts the worker through BB Box only with known ownership, its own mounted home, matching enrollment and no incomplete migration
-
-### Requirement: Migration verifies the copy before replacement
-
-For a compatible legacy installation, the operator MUST back up the installation before migration. Migration SHALL apply the reviewed release including controller settings, stop the worker through BB Box, privately archive its home and restore the archive to the box's own volume.
-
-#### Scenario: Copy qualifies for rebuild
-
-- **WHEN** migration compares the restored contents, ownership, permissions and links with the source
-- **THEN** only a verified copy qualifies for a private receipt and subsequent rebuild
-- **AND** completion requires the expected image, mounted volume and original machine identity
-
-### Requirement: Interrupted migration resumes only from verified state
-
-The operator SHALL retain the remaining worker and volume, release images and private migration files. A retry MUST use the same commit and verify the receipt before resuming automatically.
-
-#### Scenario: Interruption before replacement
-
-- **WHEN** a verified receipt exists and the original worker remains stopped
-- **THEN** migration rechecks the source and copy before replacement and requires manual review if the source changed or the copy differs
-
-#### Scenario: Interruption after replacement
-
-- **WHEN** the replacement already exists
-- **THEN** migration verifies its lineage before resuming startup and requires manual review for unproven lineage or mismatched machine identity
-- **AND** the operator MUST NOT discard an active replacement's home to repeat the copy
-
-#### Scenario: Partial volume lacks a valid receipt
-
-- **WHEN** an interrupted copy has no verified receipt
-- **THEN** recovery stops for manual review
-- **AND** the operator may free the volume name only after establishing that the original remains authoritative and independently preserving and verifying the partial volume
+- **THEN** it starts the worker through BB Box only with known ownership, its own verified mounted home and matching enrollment
+- **AND** if the image and effective policy already match, the same worker container reconnects
 
 ### Requirement: Image tools remain available under a mounted home
 
@@ -122,4 +115,27 @@ Deployment-owned tools, launchers and sandbox policies SHALL remain available fr
 
 - **WHEN** startup makes image-provided OpenSpec skills available in the mounted home
 - **THEN** it links missing entries and leaves existing personal files in place
+
+### Requirement: Managed BB Box and worker builds share upstream provenance
+
+A managed release SHALL pin the plugin and worker setup sources to the same reviewed full commit from `https://github.com/ahkohd/bb-box.git`. It MUST verify both the requested Git source and resolved revision through BB. Managed worker builds MUST verify the source archive's pinned SHA-256 before extraction and identify the upstream repository and revision in the image.
+
+#### Scenario: Existing upstream installation matches
+
+- **GIVEN** an existing worker uses a running plugin with the exact requested and resolved upstream pin
+- **WHEN** the operator previews and deploys a release using that pin
+- **THEN** deployment reuses the installed plugin without removing, reinstalling or repinning it
+- **AND** a worker image change follows the ordinary guarded rebuild path and preserves the installation, box, machine and home
+
+#### Scenario: Source identity is incomplete or inconsistent
+
+- **WHEN** an installed plugin has an ambiguous identity, a different requested source or a different resolved revision
+- **THEN** managed preview and deployment reject the mismatch before changing the plugin or worker
+- **AND** matching a version string or commit alone cannot authorize a different source
+
+#### Scenario: Worker source archive differs from the reviewed digest
+
+- **WHEN** the downloaded setup archive fails checksum verification
+- **THEN** the build stops before extracting sources or building an image
+- **AND** the running worker and current release remain unchanged
 

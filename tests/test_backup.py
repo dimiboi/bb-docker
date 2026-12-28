@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import archive, host
+from scripts import archive, box, host
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -102,6 +102,9 @@ class FakeDocker:
         self.worker_disconnected = False
         self.engine_has_workloads = True
         self.active_threads = False
+        self.box_source = {"requested": box.SOURCE, "resolved": f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"}
+        self.source_unavailable = False
+        self.machines_unavailable = False
         self.volume_sizes = {"bbbox-fixture-home": 7_045_000,
                              "bb-engine_data": 15_190_000}
         self.box_config = {
@@ -118,7 +121,7 @@ class FakeDocker:
             IMAGE_WORKER: {"tags": ["fixture/worker:1"], "size": 4096},
         }
         self.volumes = {
-            HOME_VOLUME: {"Name": HOME_VOLUME,
+            HOME_VOLUME: {"Name": HOME_VOLUME, "Driver": "local", "Options": None,
                           "Labels": {"bbbox.box": BOX, "bbbox.install": INSTALL,
                                      "bbbox.home": "true"},
                           "data": volume_tar({"marker": b"home-state\n"})},
@@ -448,14 +451,17 @@ class FakeDocker:
                 return result(json.dumps({"plugins": [
                     {"id": "bb-box", "enabled": True, "status": "running"}]}).encode())
             if command[4] == "source":
-                pin = "35585411761f25219d5031abb72f880705bbaea2"
-                return result(json.dumps({
-                    "requested": "git:https://github.com/dimiboi/bb-box.git@" + pin,
-                    "resolved": "https://github.com/dimiboi/bb-box.git@" + pin + " (" + pin[:12] + ")",
-                }).encode())
+                self.events.append("plugin-source")
+                if self.source_unavailable:
+                    return result(code=1, stderr=b"private CLI error")
+                return result(json.dumps(self.box_source).encode())
+        if command == ["exec", "bb", "bb", "box", "install-id", "--json"]:
+            return result(json.dumps({"installId": self.worker()["Config"]["Labels"]["bbbox.install"]}).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "config"]:
             return result(json.dumps(self.box_config).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "machines"]:
+            if self.machines_unavailable:
+                return result(code=1, stderr=b"private CLI error")
             if len(command) > 5 and command[5] == "rebuild":
                 worker = self.worker()
                 old_id, old_image = worker["Id"], worker["Image"]
@@ -540,8 +546,10 @@ class BackupTest(unittest.TestCase):
                 shutil.copyfile(REPO / name, target)
             record = self.root / "releases" / (revision + ".json")
             record.write_text(json.dumps({
+                "archive": host.digest(host.files(directory)),
                 "images": {"bb": IMAGE_BB, "bb-security": IMAGE_SEC},
                 "worker": {"image": IMAGE_WORKER, "tag": "fixture/worker:1"},
+                **({"bbBoxSource": {"origin": box.REPO, "commit": box.PIN}} if revision == REV else {}),
             }))
             record.chmod(0o600)
         (self.root / "docker.sock").touch()
@@ -579,6 +587,171 @@ class BackupTest(unittest.TestCase):
 
     def backup_dir(self, backup_id):
         return self.root / "backups" / backup_id
+
+    def declare_source(self, revision, source):
+        path = self.root / "releases" / (revision + ".json")
+        record = json.loads(path.read_text())
+        if source is None:
+            record.pop("bbBoxSource", None)
+        else:
+            record["bbBoxSource"] = source
+        path.write_text(json.dumps(record))
+
+    def test_capture_binds_complete_observation_to_current_instead_of_candidate_or_previous(self):
+        self.declare_source(PREV, {"origin": box.REPO, "commit": "5" * 40})
+        backup_id = self.backup(sha="c" * 40)
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["schema"], 1)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], MACHINE)
+        self.assertIn("scripts/deploy.py restore", (directory / "RESTORE.md").read_text())
+        start = self.fake.events.index("plugin-source")
+        self.assertEqual(self.fake.events[start + 1], "stop:worker")
+        raw = (directory / "manifest.json").read_text()
+        self.assertNotIn(box.SOURCE, raw)
+        self.assertNotIn(self.fake.box_source["resolved"], raw)
+        self.assertIn("manifest.json", (directory / "SHA256SUMS").read_text())
+        (directory / "manifest.json").write_text(raw.replace('"status": "match"', '"status": "unknown"'))
+        with self.assertRaisesRegex(SystemExit, "checksum"):
+            host._validate_backup(directory, backup_id)
+
+    def test_incompatible_pre_deploy_backup_verifies_and_reports_manual_recovery(self):
+        self.declare_source(REV, {"origin": box.REPO, "commit": "5" * 40})
+        backup_id = self.backup(reason="pre-deploy-ccccccc", sha="c" * 40, automatic=True)
+        directory = self.backup_dir(backup_id)
+        self.assertEqual(host._validate_backup(directory, backup_id)["bbBoxCompatibility"],
+                         {"release": REV, "status": "mismatch"})
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("Manual recovery only", guide)
+        self.assertIn("Manual recovery only", self.output.getvalue())
+        self.assertNotIn("scripts/deploy.py restore", guide)
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+
+    def test_incomplete_observations_are_unknown(self):
+        for scenario in ("unavailable CLI", "incomplete fields", "missing declaration", "changed pointer"):
+            with self.subTest(scenario=scenario):
+                def switch_pointer(*args, **kwargs):
+                    outcome = observe(*args, **kwargs)
+                    if scenario == "changed pointer":
+                        (self.root / "current").unlink()
+                        (self.root / "current").symlink_to("releases/" + PREV)
+                    return outcome
+
+                observe = host._observe_bb_box_source
+                with patch.object(host, "_observe_bb_box_source", side_effect=switch_pointer), patch.object(
+                        self.fake, "source_unavailable", scenario == "unavailable CLI"), patch.dict(
+                        self.fake.box_source, **({"resolved": None} if scenario == "incomplete fields" else {})):
+                    if scenario == "missing declaration":
+                        self.declare_source(REV, None)
+                    if scenario == "changed pointer":
+                        self.declare_source(REV, {"origin": box.REPO, "commit": box.PIN})
+                    backup_id = self.backup()
+                manifest = host._validate_backup(self.backup_dir(backup_id), backup_id)
+                self.assertEqual(manifest["bbBoxCompatibility"],
+                                 {"release": PREV if scenario == "changed pointer" else REV, "status": "unknown"})
+                self.assertNotIn("private CLI error", self.output.getvalue())
+
+    def test_source_matched_backup_without_enrollment_is_manual_only(self):
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        with patch.object(self.fake, "machines_unavailable", True):
+            backup_id = host.backup_action(self.root, REV, "manual")
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], "")
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("verified BB machine enrollment. Manual recovery only.", guide)
+        self.assertNotIn("scripts/deploy.py restore", guide)
+
+        events = list(self.fake.events)
+        paths = set(self.root.rglob("*"))
+        data = (self.root / "data" / "bb.db").read_bytes()
+        volume = self.fake.volumes[HOME_VOLUME]["data"]
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "docker") as docker:
+            with self.assertRaisesRegex(SystemExit, r"verified BB machine enrollment\. Manual recovery only"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            docker.assert_not_called()
+        self.assertEqual(self.fake.events, events)
+        self.assertFalse(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["data"], volume)
+        self.assertEqual(set(self.root.rglob("*")), paths)
+        self.assertEqual((self.root / "data" / "bb.db").read_bytes(), data)
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
+
+    def test_source_matched_backup_without_worker_home_is_manual_only(self):
+        volume = self.fake.volumes.pop(HOME_VOLUME)
+        with self.assertRaisesRegex(SystemExit, "home volume is missing"):
+            host.backup_action(self.root, REV, "manual")
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.events, [])
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        backup_id = host.backup_action(self.root, REV, "manual")
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertEqual(manifest["worker"]["machine"], MACHINE)
+        self.assertIs(manifest["worker"]["volumePresent"], False)
+        self.assertFalse((directory / "worker-home.tar.gz").exists())
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("does not include the worker home volume. Manual recovery only.", guide)
+        self.assertNotIn("scripts/deploy.py restore", guide)
+
+        self.fake.volumes[HOME_VOLUME] = volume
+        contents = volume["data"] = volume_tar({"marker": b"newer home\n"})
+        events = list(self.fake.events)
+        tree = set(self.root.rglob("*"))
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "docker") as docker:
+            with self.assertRaisesRegex(SystemExit, r"worker home volume\. Manual recovery only"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            docker.assert_not_called()
+        self.assertEqual(self.fake.events, events)
+        self.assertEqual(volume["data"], contents)
+        self.assertEqual(set(self.root.rglob("*")), tree)
+        self.assertEqual((self.root / "data/bb.db").read_text(), "controller state\n")
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
+
+    def test_restore_refuses_invalid_or_unbound_source_before_touching_live_state(self):
+        backup_id = self.backup()
+        directory = self.backup_dir(backup_id)
+        original = json.loads((directory / "manifest.json").read_text())
+        events = list(self.fake.events)
+        data = (self.root / "data" / "bb.db").read_bytes()
+        for evidence in (None, [], {"release": PREV, "status": "match"},
+                         {"release": REV, "status": ["match"]},
+                         {"release": REV, "status": "mismatch"},
+                         {"release": REV, "status": "unknown"}):
+            with self.subTest(evidence=evidence):
+                manifest = original.copy()
+                manifest.pop("bbBoxCompatibility")
+                if evidence is not None:
+                    manifest["bbBoxCompatibility"] = evidence
+                self.re_sign(directory, "manifest.json", json.dumps(manifest).encode())
+                with patch.object(host, "_create_backup") as snapshot:
+                    with self.assertRaisesRegex(SystemExit, "Manual recovery only"):
+                        host.restore_action(self.root, backup_id, REV)
+                    snapshot.assert_not_called()
+                self.assertEqual(self.fake.events, events)
+                self.assertEqual((self.root / "data" / "bb.db").read_bytes(), data)
+                self.assertEqual(host.pointer(self.root, "current"), REV)
+                self.assertEqual(host.pointer(self.root, "previous"), PREV)
+                self.assertTrue(directory.is_dir())
+
+    def test_restore_without_worker_or_current_reaches_snapshot_without_source_record(self):
+        backup_id = self.backup()
+        directory = self.backup_dir(backup_id)
+        original = json.loads((directory / "manifest.json").read_text())
+        original.pop("bbBoxCompatibility")
+        for fields in ({"worker": {"present": False}}, {"releases": {"current": None, "previous": None}}):
+            with self.subTest(fields=fields):
+                self.re_sign(directory, "manifest.json", json.dumps({**original, **fields}).encode())
+                with patch.object(host, "_create_backup", side_effect=RuntimeError("snapshot reached")):
+                    with self.assertRaisesRegex(RuntimeError, "snapshot reached"):
+                        host.restore_action(self.root, backup_id, REV)
 
     def mutate_broken_state(self):
         (self.root / "data" / "bb.db").write_text("broken state\n")
@@ -639,53 +812,74 @@ class BackupTest(unittest.TestCase):
         self.assertEqual(names, ["stop:worker", "stop:engine", "stop:bb",
                                  "start:bb", "start:worker", "start:engine"])
 
+    def test_backup_refuses_tmpfs_backing_before_stopping_or_mounting_the_home(self):
+        volume = self.fake.volumes[HOME_VOLUME]
+        contents = volume["data"]
+        volume["Options"] = {"type": "tmpfs", "device": "tmpfs", "o": "size=1g"}
+        with patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs.*Preserve its files"):
+                self.backup()
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(volume["data"], contents)
+        self.assertFalse((self.root / "backups").exists())
+        volume["Options"] = None
+        backup_id = self.backup()
+        self.assertIn("worker_home", host._validate_backup(self.backup_dir(backup_id), backup_id)["components"])
+
+    def test_backup_refuses_inherited_home_before_stopping_worker(self):
+        self.fake.worker()["HostConfig"]["VolumesFrom"] = ["donor:rw"]
+        with self.assertRaisesRegex(RuntimeError, "inherited BB Box home"):
+            self.backup()
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertFalse((self.root / "backups").exists())
+
     def test_archive_metadata_xattr_acl_and_ugos_exception(self):
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o640, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx"}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        entries, anchors = archive._read_archive(buffer)
-        expected = archive._manifest(entries, anchors, {})
+        attributes = {"SCHILY.xattr.user.test": "value",
+                      "SCHILY.acl.access": "user:1000:rwx"}
+        key = "SCHILY.xattr.ug.archive_bit"
+        flag = {key: "\x13\0\0\0"}
+
+        def manifest(*, attrs=attributes, uid=1000, mode=0o640, content=b"data",
+                     file="file", link="link", hardlink=True):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                root = tarfile.TarInfo(".")
+                root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
+                tar.addfile(root)
+                item = tarfile.TarInfo(file)
+                item.mode, item.uid, item.gid = mode, uid, 1002
+                item.size = len(content)
+                item.pax_headers = attrs
+                tar.addfile(item, io.BytesIO(content))
+                item = tarfile.TarInfo(link)
+                item.mode, item.uid, item.gid = mode, uid, 1002
+                if hardlink:
+                    item.type, item.linkname = tarfile.LNKTYPE, file
+                    tar.addfile(item)
+                else:
+                    item.size, item.pax_headers = len(content), attrs
+                    tar.addfile(item, io.BytesIO(content))
+            return archive._manifest(*archive._read_archive(buffer))
+
+        expected = manifest()
         self.assertEqual(expected["file"][1], (1000, 1002, 0o640))
-        self.assertIn(("SCHILY.xattr.user.test", "value"), expected["file"][3])
-        self.assertIn(("SCHILY.acl.access", "user:1000:rwx"), expected["file"][3])
-        flag = {"SCHILY.xattr.ug.archive_bit": "\x13\0\0\0"}
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o640, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx", **flag}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        restored = archive._manifest(*archive._read_archive(buffer), {})
-        self.assertTrue(archive._matches_restore(expected, restored))
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o600, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx"}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        wrong = archive._manifest(*archive._read_archive(buffer), {})
-        self.assertFalse(archive._matches_restore(expected, wrong))
+        self.assertEqual(expected["file"], expected["link"])
+        self.assertEqual(dict(expected["file"][3]), attributes)
+        self.assertTrue(archive._matches_restore(
+            expected, manifest(attrs={**attributes, **flag}, file="link", link="file")))
+        for changes in (
+            {"uid": 2}, {"mode": 0o600}, {"content": b"changed"}, {"hardlink": False},
+            {"attrs": flag}, {"attrs": {**attributes, key: "unexpected"}},
+            {"attrs": {**attributes, **flag, "SCHILY.xattr.security.capability": "extra"}},
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(archive._matches_restore(expected, manifest(**changes)))
+        self.assertFalse(archive._matches_restore(
+            manifest(attrs={**attributes, key: "original"}), manifest(attrs={**attributes, **flag})))
+        self.assertFalse(archive._matches_restore(manifest(attrs={**attributes, **flag}), expected))
 
     def re_sign(self, directory, filename, data):
         (directory / filename).write_bytes(data)
@@ -768,6 +962,8 @@ class BackupTest(unittest.TestCase):
         original_home = self.fake.volumes[HOME_VOLUME]["data"]
         original_engine = self.fake.volumes["bb-engine_data"]["data"]
         self.mutate_broken_state()
+        for name in ("bb", WORKER):
+            self.fake.containers[name]["State"].update(Running=False, Status="exited")
         self.fake.events.clear()
         snapshot_id = host.restore_action(self.root, backup_id, REV)
         self.assertRegex(snapshot_id, r"^\d{8}T\d{6}Z-pre-restore-")
@@ -800,6 +996,8 @@ class BackupTest(unittest.TestCase):
         snapshot = self.root / "backups" / snapshot_id
         snapshot_manifest = host._validate_backup(snapshot, snapshot_id)
         self.assertEqual(snapshot_manifest["id"], snapshot_id)
+        self.assertEqual(snapshot_manifest["bbBoxCompatibility"], {"release": PREV, "status": "unknown"})
+        self.assertIn("Manual recovery only", (snapshot / "RESTORE.md").read_text())
         with (snapshot / "data.tar.gz").open("rb") as stream:
             entries, _ = archive._read_archive(stream, require_root=False)
         self.assertIn("data/bb.db", entries)
@@ -813,12 +1011,97 @@ class BackupTest(unittest.TestCase):
 
     def test_restore_recreates_absent_volume_with_recorded_labels(self):
         backup_id = self.backup()
+        self.fake.worker()["State"].update(Running=False, Status="exited", Pid=0)
+        home = self.fake.volumes.pop(HOME_VOLUME)
         del self.fake.volumes["bb-engine_data"]
         snapshot_id = host.restore_action(self.root, backup_id, REV)
-        self.assertTrue(snapshot_id)
+        snapshot = self.backup_dir(snapshot_id)
+        manifest = host._validate_backup(snapshot, snapshot_id)
+        self.assertIs(manifest["worker"]["volumePresent"], False)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        self.assertFalse((snapshot / "worker-home.tar.gz").exists())
+        self.assertIn("Manual recovery only", (snapshot / "RESTORE.md").read_text())
+        self.assertIn("volume-create:" + HOME_VOLUME, self.fake.events)
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["Labels"], home["Labels"])
+        self.assertEqual(self.fake.volumes[HOME_VOLUME]["data"], home["data"])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
         volume = self.fake.volumes["bb-engine_data"]
         self.assertEqual(volume["Labels"], {"role": "engine"})
         self.assertIn("volume-create:bb-engine_data", self.fake.events)
+
+    def test_offline_worker_restart_requires_an_owned_home(self):
+        for item in (self.fake.worker(), self.fake.containers["bb"]):
+            item["State"].update(Running=False, Status="exited", Pid=0)
+        worker = {"present": True, "box": BOX, "container": WORKER}
+
+        def start():
+            host._start_runtime(worker, {}, start_controller=False, start_worker=True,
+                                start_engine=False, verify_services=False, strict=False)
+
+        home = self.fake.volumes.pop(HOME_VOLUME)
+        with self.assertRaisesRegex(SystemExit, "home volume is missing"):
+            start()
+        self.fake.volumes[HOME_VOLUME] = home
+        with patch.dict(home["Labels"], {"bbbox.home": "false"}):
+            with self.assertRaisesRegex(SystemExit, "home volume labels"):
+                start()
+        self.assertEqual(self.fake.events, [])
+        self.assertFalse(self.fake.worker()["State"]["Running"])
+        start()
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(self.fake.events, ["start:worker"])
+
+    def test_restore_refuses_tmpfs_destination_before_snapshot_or_volume_writes(self):
+        backup_id = self.backup()
+        volume = self.fake.volumes[HOME_VOLUME]
+        contents = volume["data"]
+        self.fake.events.clear()
+        data = (self.root / "data/bb.db").read_bytes()
+        volume["Options"] = {"type": "tmpfs", "device": "tmpfs"}
+        with patch.object(host, "_create_backup") as snapshot, patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host.restore_action(self.root, backup_id, REV)
+            snapshot.assert_not_called()
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+        self.assertEqual((self.root / "data/bb.db").read_bytes(), data)
+        self.assertEqual(volume["data"], contents)
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+        self.assertEqual(host.pointer(self.root, "previous"), PREV)
+        self.assertTrue(self.backup_dir(backup_id).is_dir())
+
+    def test_restore_write_rechecks_home_storage(self):
+        volume = self.fake.volumes[HOME_VOLUME]
+        volume["Options"] = {"type": "tmpfs"}
+        with patch.object(host, "_volume_helper") as helper:
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host._restore_volume(HOME_VOLUME, volume["Labels"], IMAGE_WORKER,
+                                     self.root / "unused.tar.gz", self.root, worker_home=True)
+            helper.assert_not_called()
+        self.assertEqual(self.fake.events, [])
+
+    def test_restore_refuses_an_unsafe_live_home_after_the_snapshot_before_stops(self):
+        backup_id = self.backup()
+        self.fake.events.clear()
+        volume = self.fake.volumes[HOME_VOLUME]
+
+        def snapshot(*args, **kwargs):
+            volume["Options"] = {"type": "tmpfs"}
+            return backup_id
+
+        with patch.object(host, "_create_backup", side_effect=snapshot):
+            with self.assertRaisesRegex(RuntimeError, "uses tmpfs"):
+                host.restore_action(self.root, backup_id, REV)
+        self.assertEqual(self.fake.events, [])
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertEqual(host.pointer(self.root, "current"), REV)
+
+    def test_restore_failure_cleanup_leaves_tmpfs_worker_running(self):
+        self.fake.volumes[HOME_VOLUME]["Options"] = {"type": "tmpfs"}
+        host._emergency_stop()
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+        self.assertNotIn("stop:worker", self.fake.events)
 
     def test_restore_invalid_id_and_snapshot_failure_fail_closed(self):
         backup_id = self.backup()
@@ -971,8 +1254,9 @@ class BackupTest(unittest.TestCase):
                                id_override="20261223T000000Z-pre-restore-old")
         auto = []
         for index in range(1, 5):
-            backup_id = self.backup(reason="pre-deploy-aaaaaaa", automatic=True,
-                                    id_override=f"20261223T00000{index}Z-pre-deploy-aaaaaaa")
+            with patch.object(self.fake, "source_unavailable", index % 2 == 1):
+                backup_id = self.backup(reason="pre-deploy-aaaaaaa", automatic=True,
+                                        id_override=f"20261223T00000{index}Z-pre-deploy-aaaaaaa")
             auto.append(backup_id)
         backups = {path.name for path in (self.root / "backups").iterdir()
                    if not path.name.startswith(".")}

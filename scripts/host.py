@@ -6,7 +6,6 @@ import gzip
 import hashlib
 import importlib.util
 from importlib.resources import files as package_files
-from inspect import signature
 import io
 import ipaddress
 import json
@@ -24,6 +23,7 @@ import time
 
 from scripts.archive import (_archive_path, _manifest, _matches_restore, _read_archive,
                              open_archive_stream)
+from scripts import box as managed_box
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -486,7 +486,8 @@ def inputs(src, model, *, rendered_at=None):
     # Ignore the release directory itself and files outside the build/bind inputs.
     tree = files(src)
     prefixes = {"bb": ("Dockerfile", ".dockerignore", "controller/package", "entrypoint.sh", "security/recover.sh",
-                       "security/seccomp.json", "security/browser-clone.json"), "bb-security": ("security/loader/",),
+                       "security/check-worker-home.cjs", "security/seccomp.json", "security/browser-clone.json"),
+                "bb-security": ("security/loader/",),
                 "policy": ("engine/loader/", "security/loader/"), "engine": ("engine/engine/",)}
     result = {}
     for service, paths in prefixes.items():
@@ -544,38 +545,8 @@ def image_id(tag):
     return value
 
 
-def recovery_options(boxes, worker, box, machine):
-    item = inspect(worker)
-    if item["State"]["Running"]:
-        return {}
-    require(machine and any(m["Destination"] == "/home/box" and m["Type"] == "volume"
-                            and m["Name"] == f"bbbox-{box}-home" and m["RW"] for m in item["Mounts"]),
-            "Recovery requires a recorded machine and its own mounted home")
-    # Retained releases before the recovering argument only expose the
-    # mounted-home resume path via migrating. They still check volume labels,
-    # enrollment, seccomp and the image before starting the machine.
-    params = signature(boxes.converge).parameters
-    if "migrating" in params and "recovering" not in params:
-        return {"migrating": True}
-    return {"recovering": True}
-
-
-def boxes_preview(boxes, *args, actions_out=None, **kwargs):
-    # Older retained release modules do not accept newer preview outputs.
-    if "actions_out" in signature(boxes.converge).parameters:
-        kwargs["actions_out"] = actions_out
-    return boxes.converge(*args, **kwargs)
-
-
-def converge_controller(controller, src, machine_id, **kwargs):
-    # Retained releases own their original concurrency policy on rollback.
-    if "machine_id" in signature(controller.converge).parameters:
-        kwargs["machine_id"] = machine_id
-    return controller.converge(src, **kwargs)
-
-
 def worker_image(releases, key, machine):
-    # A build can outlive a failed apply. Keep its exact ID for a migration
+    # A build can outlive a failed apply. Keep its exact ID for a
     # retry or a later return to these inputs, even if the build cache is gone.
     path = releases / ("worker-" + key + ".id")
     image = None
@@ -589,10 +560,9 @@ def worker_image(releases, key, machine):
 CODEX_POLICY = "security/codex-policy/requirements.toml"
 
 
-def codex_target(src, *, retained=False):
+def codex_target(src):
     raw = (src / CODEX_POLICY).read_bytes()
-    legacy = retained and not (src / "worker/codex_guard.py").exists()
-    names = codex_guard.endpoints(raw, retained=legacy)
+    names = codex_guard.endpoints(raw)
     url = json.loads((src / "config/controller.json").read_bytes())["generalSettings"]["machineServerUrl"]
     # BB Box uses JavaScript URL.host, which strips default ports and
     # normalizes numeric addresses. Accept canonical hostnames and IPv4.
@@ -604,12 +574,9 @@ def codex_target(src, *, retained=False):
         require(str(ipaddress.IPv4Address(hostname)) == hostname, "Expected canonical BB IPv4 address")
     endpoint = f"{hostname}-{match[3]}"
     require(endpoint in names, "Missing exact Codex deny_read entry for machineServerUrl")
-    if not retained:
-        require(names.issuperset(codex_guard.BOOTSTRAP_HOMES),
-                "Missing Codex denial for a BB bootstrap home")
-    if legacy:
-        print("Retained worker predates the enrollment guard. Restoring a deny glob restores the sandbox race.")
-    return dict(names=names, endpoint=endpoint, policy=hashlib.sha256(raw).hexdigest(), legacy=legacy)
+    require(names.issuperset(codex_guard.BOOTSTRAP_HOMES),
+            "Missing Codex denial for a BB bootstrap home")
+    return dict(names=names, endpoint=endpoint, policy=hashlib.sha256(raw).hexdigest())
 
 
 def stopped_codex_policy(worker, item):
@@ -633,7 +600,7 @@ def stopped_codex_policy(worker, item):
         return digest
 
 
-def codex_inventory(worker, box, *, replacement_image=None, migrating=False):
+def codex_inventory(worker, box, *, replacement_image=None):
     item = inspect(worker)
     require(not any(value.startswith("BB_DATA_DIR=") for value in item.get("Config", {}).get("Env", [])),
             "Managed BB enrollment requires the default machine directory")
@@ -645,15 +612,12 @@ def codex_inventory(worker, box, *, replacement_image=None, migrating=False):
                                      "-I", "-", "inspect", input_bytes=probe))
 
         _require_stopped(item, "worker")
-        replacing = (bool(replacement_image and item["Image"] != replacement_image)
-                     or migrating and not any(m["Destination"] == "/home/box" for m in item["Mounts"]))
+        replacing = bool(replacement_image and item["Image"] != replacement_image)
         # Controller startup can independently retry this specific AppArmor failure.
         error = item["State"].get("Error", "")
         replacing = replacing and not ("unable to apply apparmor profile" in error
                                        and "no such file or directory" in error)
         installed = None if replacing else stopped_codex_policy(worker, item)
-        # The helper only inventories the named home, including on migration
-        # retries where the original container still has a writable-layer home.
         volume = f"bbbox-{box}-home"
         docker("volume", "inspect", volume, "--format", "{{.Name}}")
         live = json.loads(docker(
@@ -667,18 +631,13 @@ def codex_inventory(worker, box, *, replacement_image=None, migrating=False):
         raise SystemExit("Cannot verify Codex policy or BB machine homes. Check aliases and set-aside identities.") from None
 
 
-def check_codex(target, worker, box, *, final=False, prior=None, replacement_image=None, migrating=False):
+def check_codex(target, worker, box, *, final=False, prior=None, replacement_image=None):
     if not worker:
         require(not final, "Missing managed worker")
         return
-    live = codex_inventory(worker, box, replacement_image=replacement_image, migrating=migrating)
+    live = codex_inventory(worker, box, replacement_image=replacement_image)
     homes = live["homes"]
-    # The upstream image also seeds an unenrolled loopback package cache.
-    # Older retained releases only have an exact rule for the active endpoint.
-    extra = homes.keys() - target["names"]
-    if target["legacy"] and homes.get("127.0.0.1-38886") is False:
-        extra.discard("127.0.0.1-38886")
-    require(not extra, "Missing exact Codex denial for an existing BB machine home")
+    require(not homes.keys() - target["names"], "Missing exact Codex denial for an existing BB machine home")
     stopped_action = live.get("stopped_action")
     if stopped_action != "replace" and live["policy"] != target["policy"]:
         print("Installed Codex policy differs from target release", flush=True)
@@ -691,7 +650,7 @@ def check_codex(target, worker, box, *, final=False, prior=None, replacement_ima
     if final or prior:
         require(homes.get(target["endpoint"]), "Missing configured BB machine credential")
     if final or prior and live["policy"] == target["policy"]:
-        require(target["legacy"] or live["locked"], "BB enrollment directory is writable or missing")
+        require(live["locked"], "BB enrollment directory is writable or missing")
 
 
 def provider_version(worker, tool):
@@ -706,18 +665,26 @@ def provider_version(worker, tool):
     return match[1] if match else "unavailable"
 
 
+def _release_metadata(releases, revision):
+    path = releases / (revision + ".json")
+    private(path)
+    record = json.loads(path.read_text())
+    require(record["archive"] == digest(files(releases / revision)), "Stored release has changed")
+    return record
+
+
+def _managed_release_pin(record):
+    pin = record.get("bbBoxSource")
+    require(isinstance(pin, dict) and pin.get("origin") == managed_box.REPO
+            and isinstance(pin.get("commit"), str) and re.fullmatch(SHA, pin["commit"]),
+            "Managed release requires a recorded upstream BB Box pin")
+    return pin["commit"]
+
+
 def deploy(root, action, sha, tmp):
     releases = root / "releases"
     current, previous = (pointer(root, name) for name in ("current", "previous"))
-
-    def metadata(rev):
-        path = releases / (rev + ".json")
-        private(path)
-        record = json.loads(path.read_text())
-        require(record["archive"] == digest(files(releases / rev)), "Stored release has changed")
-        return record
-
-    old = metadata(current) if current else {}
+    old = _release_metadata(releases, current) if current else {}
     # The current symlink publishes the release and its predecessor together.
     # Older manifests only have the compatibility symlink.
     previous_link = previous
@@ -738,10 +705,8 @@ def deploy(root, action, sha, tmp):
     starting = not current and action in ("plan", "deploy") and setup_record.exists()
     live = inventory(engine, restore=restoring or starting)
     volume = engine_volume(managed_engine, live, tmp)
-    migration = action == "migrate-worker"
-    allow_stopped = migration or (restoring and bool(old.get("worker")))
+    allow_stopped = restoring and bool(old.get("worker"))
     worker, box = worker_id(allow_stopped=allow_stopped)
-    require(not migration or worker, "Migration requires an existing worker")
     network = bridge()
     offline = "bb" in live and not live["bb"]["State"]["Running"]
     fresh = "bb" not in live or (starting and offline)
@@ -783,7 +748,7 @@ def deploy(root, action, sha, tmp):
             "Unsafe release path")
     src = target if rollback else tmp / "source"
     if rollback:
-        saved = metadata(sha)
+        saved = _release_metadata(releases, sha)
     else:
         src.mkdir()
         unpack(src)
@@ -809,41 +774,41 @@ def deploy(root, action, sha, tmp):
     if managed and current and not prior:
         print("First managed worker release. Rollback across adoption is unavailable. Keep a full backup.")
     require(not prior or managed, "Refusing to abandon a managed worker")
-    require(not migration or managed, "Enable worker management before migration")
     controller_changed = False
     box_actions = []
 
     def check_controller():
         nonlocal controller_changed, box_actions
-        plugin = boxes.check_plugin()
+        plugin = managed_box.check_plugin(pin)
         require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
-        if not migration:
-            box_actions = []
-            _, _, state["machine"] = boxes_preview(
-                boxes, src, state["tag"], state["image"], worker, box,
-                state["machine"], apply=False, reserve=reserve, status=status,
-                expected_seccomp=expected_policy, actions_out=box_actions, **resume_worker)
-        controller_changed = converge_controller(controller, src, state["machine"], status=status)
+        box_actions = []
+        _, _, state["machine"] = managed_box.converge(
+            src, state["tag"], state["image"], worker, box, state["machine"],
+            apply=False, reserve=reserve, status=status, pin=pin, recovering=recovering,
+            expected_seccomp=expected_policy, actions_out=box_actions)
+        controller_changed = controller.converge(src, machine_id=state["machine"], status=status)
 
     if managed:
-        if not prior and worker and not migration:
-            require(not (root / "migrations" / box / "receipt.json").exists(),
-                    "Unfinished worker migration. Resume with migrate-worker to verify machine identity.")
-        codex = codex_target(src, retained=rollback)
-        deployed = codex_target(releases / current, retained=True) if prior and action not in ("status", "recover") else None
+        if prior and not rollback:
+            _managed_release_pin(old)
+        if worker and offline and not fresh:
+            _worker_home(inspect(worker), box)
+        if not prior and worker:
+            receipt = root / "migrations" / box / "receipt.json"
+            require(not (receipt.exists() or receipt.is_symlink()),
+                    "Unfinished worker home copy. Preserve the worker, volume and private files for manual review.")
+        pin = _managed_release_pin(saved) if rollback else managed_box.PIN
+        codex = codex_target(src)
+        deployed = codex_target(releases / current) if prior and action not in ("status", "recover") else None
         expected_policy = browser_profile(src)
-        boxes = release_module(src, "box")
         controller = release_module(src, "controller")
-        resume_worker = (recovery_options(boxes, worker, box, prior["machine"])
-                         if restoring and prior and worker else {})
+        recovering = bool(restoring and prior and worker)
         key = worker_inputs(src)
         desired = saved.get("worker") if rollback else prior
         require(not rollback or desired and desired["inputs"] == key,
                 "Target release has no compatible managed worker")
         state = (desired.copy() if desired and desired["inputs"] == key else
                  worker_image(releases, key, prior["machine"] if prior else ""))
-        check_codex(codex, worker, box, final=status, prior=deployed,
-                    replacement_image=state["image"], migrating=migration)
         if state["image"]:
             require(image_id(state["tag"]) == state["image"], "Worker image tag drifted")
         else:
@@ -852,6 +817,9 @@ def deploy(root, action, sha, tmp):
             print("Bootstrap managed BB settings, plugins and dev-box with persistent home")
         elif not offline:
             check_controller()
+        if not offline or fresh:
+            check_codex(codex, worker, box, final=status, prior=deployed,
+                        replacement_image=state["image"])
     if network:
         (tmp / "network.json").write_text(json.dumps({
             "networks": {"default": {"name": NETWORK, "external": True}}}))
@@ -914,7 +882,7 @@ def deploy(root, action, sha, tmp):
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
         if managed:
-            print("BB Box", boxes.PIN[:12], "worker", state["image"])
+            print("BB Box", pin[:12], "worker", state["image"])
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
                                            for tool in ("codex", "claude", "pi")))
         print("Health checks passed")
@@ -933,7 +901,7 @@ def deploy(root, action, sha, tmp):
     box_or_controller_change = bool(managed and (controller_changed or box_actions))
     publication = bool(not target.exists() or current != sha or previous_link != previous)
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
-                          or box_or_controller_change or migration)
+                          or box_or_controller_change)
     # Build every needed image before the backup stops anything. A failed build
     # leaves the running release, backups and pointers untouched.
     if managed and not state["image"]:
@@ -943,16 +911,26 @@ def deploy(root, action, sha, tmp):
         built = tmp / "worker.id"
         built.write_text(state["image"])
         built.replace(releases / ("worker-" + key + ".id"))
-    # Keep images reachable even when Compose rebuilds the same local tag.
-    for s, item in live.items():
-        if s in changed:
-            docker("image", "tag", item["Image"], "bb-deploy/" + s + ":" + item["Image"].split(":")[1])
-    for s in changed:
+
+    def prepare(s):
+        # Keep images reachable even when Compose rebuilds the same local tag.
+        if s in live:
+            image = live[s]["Image"]
+            docker("image", "tag", image, "bb-deploy/" + s + ":" + image.split(":")[1])
         if rollback:
             docker("image", "tag", saved["images"][s], model[s]["image"])
         else:
             build = "setup" if s == "bb" else s
             compose(build, "build", build)
+
+    deferred = set()
+    if managed and offline and not fresh:
+        deferred = {"policy", "engine"}
+    for s in changed:
+        if s not in deferred:
+            prepare(s)
+            if deferred:
+                print(f"Prepared {s} images for offline controller recovery", flush=True)
 
     if changed or (managed and build_pending):
         require(worker_id(allow_stopped=allow_stopped) == (worker, box),
@@ -963,9 +941,9 @@ def deploy(root, action, sha, tmp):
                for s, item in inventory(engine, restore=restoring or starting).items()}
         require(before_build == now, "Deployment changed during build")
 
-    if managed and needs_mutation:
+    if managed and needs_mutation and (not offline or fresh):
         check_codex(codex, worker, box, prior=deployed,
-                    replacement_image=state["image"], migrating=migration)
+                    replacement_image=state["image"])
     if action == "deploy" and needs_mutation:
         if not fresh and not offline:
             idle()
@@ -1006,9 +984,14 @@ def deploy(root, action, sha, tmp):
             compose("setup", "up", "--no-build", "--no-deps", "setup")
             require(inspect("bb-setup")["State"]["ExitCode"] == 0, "Bootstrap failed")
         for s in changed:
+            if s in deferred:
+                require(not offline, "Controller source check required before engine recovery")
+                prepare(s)
             if not fresh and not offline and (s == changed[0] or s in ("bb", "engine")):
                 idle()
             compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
+            if deferred and offline:
+                print(f"Recreated {s} for offline controller recovery", flush=True)
             if s == "bb" and managed and worker:
                 _wait_box_cli()
             if s == "bb" and offline and not fresh:
@@ -1016,6 +999,8 @@ def deploy(root, action, sha, tmp):
                 idle()
                 if managed:
                     check_controller()
+                    check_codex(codex, worker, box, prior=deployed,
+                                replacement_image=state["image"])
                 offline = False
 
     if managed:
@@ -1023,28 +1008,17 @@ def deploy(root, action, sha, tmp):
         idle()
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
         initial_machine = state["machine"]
-        converge_controller(controller, src, initial_machine, apply=True)
+        controller.converge(src, machine_id=initial_machine, apply=True)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
                 == expected_policy, "Controller worker policy differs from release")
-        if migration:
-            migrate = release_module(src, "migrate")
-            if any(m["Destination"] == "/home/box" for m in inspect(worker)["Mounts"]):
-                machine = migrate.verify_resume(root, worker, box, state["image"])
-            else:
-                machine = boxes.machine_identity(worker, box)
-                require(not state["machine"] or machine == state["machine"], "Migration identity changed")
-                migrate.prepare(root, worker, box, state["image"], machine)
-            require(not state["machine"] or machine == state["machine"], "Migration identity changed")
-            state["machine"] = machine
-            idle()
         check_codex(codex, worker, box, prior=deployed,
-                    replacement_image=state["image"], migrating=migration)
+                    replacement_image=state["image"])
         created = not worker
-        worker, box, state["machine"] = boxes.converge(
+        worker, box, state["machine"] = managed_box.converge(
             src, state["tag"], state["image"], worker, box, state["machine"],
             apply=True, reserve=reserve, expected_seccomp=expected_policy,
-            **({"migrating": True} if migration else resume_worker))
+            pin=pin, recovering=recovering)
         if created:
             # Bind cold-boot recovery to the assigned ID on the very first release.
             idle()
@@ -1054,11 +1028,11 @@ def deploy(root, action, sha, tmp):
             verify(None, False)
             # HTTP health precedes plugin activation on a cold controller.
             _wait_box_cli()
-            boxes.converge(src, state["tag"], state["image"], worker, box, state["machine"],
-                           apply=True, reserve=reserve, expected_seccomp=expected_policy)
+            managed_box.converge(src, state["tag"], state["image"], worker, box, state["machine"],
+                                 apply=True, reserve=reserve, expected_seccomp=expected_policy, pin=pin)
         if not initial_machine:
-            converge_controller(controller, src, state["machine"], apply=True)
-        converge_controller(controller, src, state["machine"], status=True)
+            controller.converge(src, machine_id=state["machine"], apply=True)
+        controller.converge(src, machine_id=state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
     verify(worker, engine)
     require(recovery_matches(src), "Recovery script differs after apply")
@@ -1076,7 +1050,9 @@ def deploy(root, action, sha, tmp):
     record = dict(archive=digest(files(src)), inputs=wanted, images=images, network=final_network,
                   box=box, firewall=firewall, previous=current if current != sha else previous)
     if managed:
+        require(managed_box.check_plugin(pin) == "running", "Could not verify running BB Box before publication")
         record["worker"] = state
+        record["bbBoxSource"] = {"origin": managed_box.REPO, "commit": pin}
     manifest = tmp / "manifest"
     manifest.write_text(json.dumps(record))
     manifest.replace(releases / (sha + ".json"))
@@ -1578,9 +1554,34 @@ def _volume_metadata(name):
     return rows[0]
 
 
-def _home_labels(worker, box):
-    return {"bbbox.box": box, "bbbox.install": worker["Config"]["Labels"].get("bbbox.install"),
-            "bbbox.home": "true"}
+def _home_metadata(name):
+    volume = _volume_metadata(name)
+    if volume is not None:
+        managed_box.check_home_storage(volume)
+    return volume
+
+
+def _worker_home(item, box, *, allow_missing=False):
+    labels = item["Config"]["Labels"]
+    install = labels.get("bbbox.install")
+    require(labels.get("bbbox.box") == box and isinstance(install, str) and bool(install),
+            "Could not verify the worker identity")
+    name = managed_box.worker_home(item, box)
+    require(name, "Worker home is not mounted from its own volume")
+    volume = _home_metadata(name)
+    if volume is None:
+        require(allow_missing, "Worker home volume is missing")
+    else:
+        expected = {"bbbox.box": box, "bbbox.install": install, "bbbox.home": "true"}
+        actual = volume.get("Labels")
+        require(isinstance(actual, dict)
+                and all(actual.get(key) == value for key, value in expected.items()),
+                "Worker home volume labels do not match the worker")
+    return name, volume
+
+
+def _has_enrollment_id(value):
+    return isinstance(value, str) and bool(value) and value == value.strip()
 
 
 def _worker_record(root, worker, box, live, *, strict):
@@ -1588,25 +1589,11 @@ def _worker_record(root, worker, box, live, *, strict):
         return {"present": False}
     item = inspect(worker)
     labels = item["Config"]["Labels"]
-    install = labels.get("bbbox.install")
-    require(isinstance(install, str) and install and labels.get("bbbox.box") == box
-            and isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
+    require(isinstance(labels.get("bbbox.name"), str) and bool(labels.get("bbbox.name")),
             "Could not verify the worker identity")
-    homes = [mount for mount in item.get("Mounts", [])
-             if mount.get("Destination") == "/home/box"]
-    require(len(homes) == 1 and homes[0].get("Type") == "volume"
-            and homes[0].get("Name") == f"bbbox-{box}-home" and homes[0].get("RW") is True,
-            "Worker home is not mounted from its own volume")
-    volume_name = homes[0]["Name"]
-    volume = _volume_metadata(volume_name)
-    volume_present = volume is not None
-    if volume is None:
-        require(not strict, "Worker home volume is missing")
-    else:
-        expected_labels = _home_labels(item, box)
-        require(all((volume.get("Labels") or {}).get(key) == value
-                    for key, value in expected_labels.items()),
-                "Worker home volume labels do not match the worker")
+    # A stopped worker can be missing its home while we preserve the remaining state.
+    volume_name, volume = _worker_home(
+        item, box, allow_missing=not strict and item["State"].get("Running") is False)
     machine = ""
     bb_running = "bb" in live and live["bb"]["State"]["Running"]
     if bb_running:
@@ -1618,7 +1605,7 @@ def _worker_record(root, worker, box, live, *, strict):
             enrol = match[0].get("enrol") or {}
             require(enrol.get("state") != "failed", "Worker enrollment failed")
             host_id = enrol.get("hostId")
-            if isinstance(host_id, str):
+            if enrol.get("state") == "enrolled" and _has_enrollment_id(host_id):
                 machine = host_id
         except (RuntimeError, ValueError, TypeError, KeyError, RecursionError):
             if strict:
@@ -1628,11 +1615,11 @@ def _worker_record(root, worker, box, live, *, strict):
         "box": box,
         "container": worker,
         "image": item["Image"],
-        "install": install,
+        "install": labels["bbbox.install"],
         "name": labels.get("bbbox.name"),
         "machine": machine,
         "volume": volume_name,
-        "volumePresent": volume_present,
+        "volumePresent": volume is not None,
         "volumeLabels": (volume.get("Labels") or {}) if volume is not None else {},
     }
 
@@ -1654,6 +1641,38 @@ def _pointer_safe(root, name):
         return pointer(root, name)
     except (SystemExit, RuntimeError, OSError):
         return None
+
+
+def _observe_bb_box_source(root, current, *, bb_running):
+    if not current or not bb_running:
+        return "unknown"
+    try:
+        commit = _managed_release_pin(_release_metadata(root / "releases", current))
+        origin = managed_box.REPO
+        source = json.loads(docker("exec", "bb", "bb", "plugin", "source", "bb-box", "--json"))
+        requested, resolved = source.get("requested"), source.get("resolved")
+        if not all(isinstance(value, str) and value.strip() for value in (requested, resolved)):
+            return "unknown"
+        if requested == f"git:{origin}@{commit}" and resolved == f"{origin}@{commit} ({commit[:12]})":
+            return "match"
+        return "mismatch"
+    except (SystemExit, OSError, RuntimeError, ValueError, AttributeError, KeyError, TypeError,
+            RecursionError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _restore_restriction(manifest):
+    current = manifest["releases"].get("current")
+    worker = manifest["worker"]
+    if not current or not worker["present"]:
+        return None
+    if manifest.get("bbBoxCompatibility") != {"release": current, "status": "match"}:
+        return "Backup does not prove a BB Box source match for its current release."
+    if worker.get("volumePresent") is not True:
+        return "Backup does not include the worker home volume."
+    if not _has_enrollment_id(worker.get("machine")):
+        return "Backup does not record a verified BB machine enrollment."
+    return None
 
 
 def _collect_images(root, live, worker):
@@ -1777,7 +1796,7 @@ def _volume_capture(volume, image, path, staging, excludes=()):
         _volume_helper(volume, image, read_only=True, script=script, stdout_file=readback)
         readback.seek(0)
         entries, anchors = _read_archive(readback, require_root=True)
-        actual = _manifest(entries, anchors, {})
+        actual = _manifest(entries, anchors)
     require(_matches_restore(expected, actual), "Volume readback does not match its archive")
     return expected
 
@@ -1823,7 +1842,7 @@ def _preserve_excluded_volume_paths(volume, image, excludes, path):
 def _archive_manifest(path, *, require_root=True):
     with path.open("rb") as stream:
         entries, anchors = _read_archive(stream, require_root=require_root)
-    return _manifest(entries, anchors, {})
+    return _manifest(entries, anchors)
 
 
 def _backup_estimate(root, images, worker, engine, helper_image, *, include_images):
@@ -1965,6 +1984,7 @@ def _start_runtime(worker_record, engine_record, *, start_controller, start_work
                     pass
     if start_worker and worker_record.get("present"):
         worker_id_value = worker_record.get("container") or worker_id(allow_stopped=True)[0]
+        _worker_home(inspect(worker_id_value), worker_record["box"])
         if _container_running(worker_id_value):
             pass
         elif _container_exists("bb") and _container_running("bb"):
@@ -2253,6 +2273,10 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
     downtime_start = time.monotonic()
     try:
         try:
+            observed_release = _pointer_safe(root, "current") if worker_record["present"] else None
+            compatibility = _observe_bb_box_source(root, observed_release, bb_running=bb_running)
+            if observed_release != _pointer_safe(root, "current"):
+                compatibility = "unknown"
             if worker_running:
                 if bb_running:
                     docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
@@ -2375,21 +2399,37 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 "worker": worker_record,
                 "engine": engine_record,
             }
+            if worker_record["present"] and current:
+                manifest["bbBoxCompatibility"] = {
+                    "release": current,
+                    "status": compatibility if current == observed_release else "unknown",
+                }
             manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode()
             _write_private(staging / "manifest.json", manifest_bytes)
-            restore_text = (
-                f"# Restore backup {final_id}\n\n"
-                "A full restore discards every change made after this backup. Confirm the backup ID,\n"
-                "stop new work and keep the backup directory private before proceeding.\n\n"
-                "On the operator computer:\n\n"
-                "```sh\n"
-                f"DEPLOY_HOST=<ssh-host> DEPLOY_ROOT=<deployment-root> python3 scripts/deploy.py restore {final_id}\n"
-                "```\n\n"
-                "Restore order is security and policy loaders, controller, worker through BB Box, then\n"
-                "the development engine. The current broken state is preserved in a private\n"
-                "pre-restore snapshot under the deployment root's backups/ directory first. Excluded\n"
-                "live worker-home paths are preserved and merged back. If image archives were skipped,\n"
-                "the restore requires the recorded images to remain in the local Docker daemon.\n\n"
+            compatibility_record = manifest.get("bbBoxCompatibility")
+            restriction = _restore_restriction(manifest)
+            restore_text = f"# Restore backup {final_id}\n\n"
+            if compatibility_record:
+                source_summary = (f"BB Box source compatibility for {current}: "
+                                  f"{compatibility_record['status']}.")
+                restore_text += source_summary + "\n\n"
+            if restriction:
+                restore_text += (f"{restriction} Manual recovery only. Preserve this backup and the recorded "
+                                 "images for private review.\n\n")
+            else:
+                restore_text += (
+                    "A full restore discards every change made after this backup. Confirm the backup ID,\n"
+                    "stop new work and keep the backup directory private before proceeding.\n\n"
+                    "Run this from the reviewed checkout with the BB Box source check.\n\n"
+                    "```sh\n"
+                    f"DEPLOY_HOST=<ssh-host> DEPLOY_ROOT=<deployment-root> python3 scripts/deploy.py restore {final_id}\n"
+                    "```\n\n"
+                    "Restore order is security and policy loaders, controller, worker through BB Box, then\n"
+                    "the development engine. The current broken state is preserved in a private\n"
+                    "pre-restore snapshot under the deployment root's backups/ directory first. Excluded\n"
+                    "live worker-home paths are preserved and merged back. If image archives were skipped,\n"
+                    "the restore requires the recorded images to remain in the local Docker daemon.\n\n")
+            restore_text += (
                 f"Backup ID: {final_id}\n"
                 f"Created: {manifest['createdAt']}\n"
                 f"Revision: {sha}\n"
@@ -2413,6 +2453,9 @@ def _create_backup(root, *, reason, sha, check_healthy=True, verify_services=Tru
                 f"{'included' if include_images else 'skipped'}; services stopped "
                 f"{downtime:.1f}s{pruned_text}",
                 flush=True)
+            if compatibility_record:
+                print(source_summary + (f" {restriction} Manual recovery only." if restriction else ""),
+                      flush=True)
             if restart_error is not None:
                 raise RuntimeError(
                     f"Backup {final_id} was verified, but services did not restart cleanly: "
@@ -2527,12 +2570,13 @@ def _restore_images(manifest, archive):
             docker("image", "tag", image, tag, timeout=120)
 
 
-def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()):
+def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=(), *, worker_home=False):
     require(isinstance(image, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", image),
             "Backup has no image for volume extraction")
     require(image_id(image) == image, "Backup volume helper image is unavailable")
     _validate_excludes(exclude_patterns)
-    info = _volume_metadata(volume)
+    metadata = _home_metadata if worker_home else _volume_metadata
+    info = metadata(volume)
     preserved = None
     preserved_manifest = {}
     if info is None:
@@ -2541,7 +2585,7 @@ def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()
             arguments.extend(("--label", f"{key}={value}"))
         arguments.append(volume)
         docker(*arguments, timeout=120)
-        info = _volume_metadata(volume)
+        info = metadata(volume)
         require(info is not None, "Could not create the restored volume")
     else:
         require(all((info.get("Labels") or {}).get(key) == value
@@ -2578,18 +2622,22 @@ def _restore_volume(volume, labels, image, archive, staging, exclude_patterns=()
                        stdout_file=readback)
         readback.seek(0)
         entries, anchors = _read_archive(readback, require_root=True)
-        actual = _manifest(entries, anchors, {})
+        actual = _manifest(entries, anchors)
     require(_matches_restore(combined, actual), "Restored volume does not match the backup")
 
 
-def _check_restore_targets(manifest):
+def _check_restore_home(manifest):
     worker = manifest["worker"]
     if worker.get("present"):
-        info = _volume_metadata(worker["volume"])
+        info = _home_metadata(worker["volume"])
         if info is not None:
             require(all((info.get("Labels") or {}).get(key) == value
                         for key, value in worker["volumeLabels"].items()),
                     "Worker home volume labels differ from the backup")
+
+
+def _check_restore_targets(manifest):
+    _check_restore_home(manifest)
     engine = manifest["engine"]
     if engine.get("volume") and engine.get("volumeIncluded", True):
         info = _volume_metadata(engine["volume"])
@@ -2614,7 +2662,8 @@ def _restore_release_containers(root, manifest, worker_record):
         require(isinstance(worker_id_value, str) and CONTAINER_ID_FULL.fullmatch(worker_id_value),
                 "Restored backup has no worker container identity")
         image = manifest["worker"]["image"]
-        codex = codex_target(target, retained=True)
+        pin = _managed_release_pin(_release_metadata(root / "releases", revision))
+        codex = codex_target(target)
         check_codex(codex, worker_id_value, box_id, replacement_image=image)
         os.environ["BB_BOX_ID"] = box_id
     engine_enabled = "bb-engine" in env
@@ -2657,7 +2706,7 @@ def _restore_release_containers(root, manifest, worker_record):
 
         worker = dict(worker_record)
         if manifest["worker"].get("present"):
-            boxes = release_module(target, "box")
+            require(managed_box.check_plugin(pin) == "running", "Restore requires running pinned BB Box")
             tags = [tag for record in manifest["images"] if record["id"] == image
                     for tag in record.get("tags", [])]
             if tags:
@@ -2670,14 +2719,11 @@ def _restore_release_containers(root, manifest, worker_record):
             expected_policy = browser_profile(target)
             managed, reserve = worker_options(env, target, True)
             require(managed, "Restored worker must remain managed")
-            machine = manifest["worker"].get("machine") or worker_record.get("machine") or ""
-            if not machine:
-                machine = boxes.machine_identity(worker_id_value, box_id)
+            machine = manifest["worker"]["machine"]
             check_codex(codex, worker_id_value, box_id, replacement_image=image)
-            new_worker, new_box, new_machine = boxes.converge(
-                target, tag, image, worker_id_value, box_id, machine,
-                apply=True, reserve=reserve, status=False, recovering=True,
-                expected_seccomp=expected_policy)
+            new_worker, new_box, new_machine = managed_box.converge(
+                target, tag, image, worker_id_value, box_id, machine, apply=True,
+                reserve=reserve, recovering=True, expected_seccomp=expected_policy, pin=pin)
             require(new_box == manifest["worker"]["box"]
                     and new_machine == manifest["worker"]["machine"],
                     "Restored worker identity differs from the backup")
@@ -2745,12 +2791,11 @@ def _emergency_stop():
         names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
     except RuntimeError:
         return
-    order = []
     if "bb" in names and _container_running("bb"):
         try:
-            worker = worker_id(allow_stopped=True)[0]
-            box = worker_id(allow_stopped=True)[1]
+            worker, box = worker_id(allow_stopped=True)
             if worker and _container_running(worker):
+                _worker_home(inspect(worker), box)
                 docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
         except (RuntimeError, SystemExit):
             pass
@@ -2768,11 +2813,17 @@ def _emergency_stop():
     except RuntimeError:
         pass
     try:
-        for candidate in docker("ps", "-aq", "--no-trunc", "--filter", "label=bbbox.box").splitlines():
-            if candidate and _container_running(candidate):
-                docker("stop", candidate, timeout=120)
+        candidates = docker("ps", "-aq", "--no-trunc", "--filter", "label=bbbox.box").splitlines()
     except RuntimeError:
-        pass
+        return
+    for candidate in candidates:
+        try:
+            item = inspect(candidate)
+            if item["State"]["Running"]:
+                _worker_home(item, item["Config"]["Labels"]["bbbox.box"])
+                docker("stop", candidate, timeout=120)
+        except (RuntimeError, SystemExit, KeyError):
+            continue
 
 
 def restore_action(root, backup_id, sha):
@@ -2781,6 +2832,9 @@ def restore_action(root, backup_id, sha):
     backups = _backups_directory(root, create=False)
     directory = backups / backup_id
     manifest = _validate_backup(directory, backup_id)
+    restriction = _restore_restriction(manifest)
+    require(restriction is None, f"{restriction} Manual recovery only.")
+    _check_restore_home(manifest)
     total = sum(record["size"] for record in manifest["components"].values())
     require(shutil.disk_usage(root).free >= total * 2 + 16 * 1024**2,
             "Need more free space on the deployment volume for restore and its snapshot")
@@ -2797,21 +2851,22 @@ def restore_action(root, backup_id, sha):
         include_images=False)
     snapshot_path = str(root / "backups" / snapshot_id)
     print(f"Preserved current state in backups/{snapshot_id}", flush=True)
+    _load_box_id(root)
+    live = _backup_inventory(root)
+    worker, box = worker_id(allow_stopped=True)
+    worker_record = (_worker_record(root, worker, box, live, strict=False)
+                     if worker else {"present": False})
+    if manifest["worker"].get("present"):
+        require(worker_record.get("present")
+                and worker_record["box"] == manifest["worker"]["box"]
+                and worker_record["volume"] == manifest["worker"]["volume"],
+                "Stopped worker identity or home mount differs from the backup")
+        _check_restore_home(manifest)
+    engine_record = _engine_record(live)
+    bb_running = "bb" in live and live["bb"]["State"]["Running"]
+    worker_running = bool(worker and inspect(worker)["State"].get("Running"))
+    engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
     try:
-        _load_box_id(root)
-        live = _backup_inventory(root)
-        worker, box = worker_id(allow_stopped=True)
-        worker_record = (_worker_record(root, worker, box, live, strict=False)
-                         if worker else {"present": False})
-        if manifest["worker"].get("present"):
-            require(worker_record.get("present")
-                    and worker_record["box"] == manifest["worker"]["box"]
-                    and worker_record["volume"] == manifest["worker"]["volume"],
-                    "Stopped worker identity or home mount differs from the backup")
-        engine_record = _engine_record(live)
-        bb_running = "bb" in live and live["bb"]["State"]["Running"]
-        worker_running = bool(worker and inspect(worker)["State"].get("Running"))
-        engine_running = bool("engine" in live and live["engine"]["State"].get("Running"))
         if worker_running:
             if bb_running:
                 docker("exec", "bb", "bb", "box", "stop", box, "--machine", timeout=600)
@@ -2851,7 +2906,7 @@ def restore_action(root, backup_id, sha):
                 worker_excludes = manifest.get("excludes", {}).get("workerHome", [])
                 _restore_volume(manifest["worker"]["volume"], manifest["worker"]["volumeLabels"],
                                 manifest["worker"]["image"], components["worker-home.tar.gz"],
-                                volume_staging, exclude_patterns=worker_excludes)
+                                volume_staging, exclude_patterns=worker_excludes, worker_home=True)
             if (manifest["engine"].get("volume")
                     and manifest["engine"].get("volumeIncluded", True)):
                 helper = (manifest["worker"].get("image")
@@ -2894,14 +2949,8 @@ def restore_action(root, backup_id, sha):
             labels = item["Config"]["Labels"]
             require(labels.get("bbbox.box") == manifest["worker"]["box"],
                     "Restored worker identity differs from the backup")
-            homes = [mount for mount in item.get("Mounts", [])
-                     if mount.get("Destination") == "/home/box"]
-            require(len(homes) == 1 and homes[0].get("Type") == "volume"
-                    and homes[0].get("Name") == manifest["worker"]["volume"]
-                    and homes[0].get("RW") is True,
-                    "Restored worker home mount differs from the backup")
-            volume = _volume_metadata(manifest["worker"]["volume"])
-            require(volume is not None
+            name, volume = _worker_home(item, manifest["worker"]["box"])
+            require(name == manifest["worker"]["volume"]
                     and all((volume.get("Labels") or {}).get(key) == value
                             for key, value in manifest["worker"]["volumeLabels"].items()),
                     "Restored worker home volume labels differ from the backup")
@@ -2942,7 +2991,7 @@ def main(action, path, sha, *extra):
     os.umask(0o077)
     root = Path(path)
     require(action in ("plan", "deploy", "rollback", "recover", "status",
-                       "migrate-worker", "backup", "restore")
+                       "backup", "restore")
             and re.fullmatch(SHA, sha), "Invalid action or revision")
     require(root.is_absolute() and root != Path("/") and root.resolve(strict=True) == root
             and root.is_dir() and root.stat().st_uid == os.geteuid()

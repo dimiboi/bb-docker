@@ -8,6 +8,7 @@ RUN cd /opt/bb && npm ci --omit=dev --no-audit --no-fund \
     && mkdir -p /home/node/projects /home/node/.local/bin \
     && chown -R node:node /home/node
 COPY --chmod=755 entrypoint.sh /usr/local/bin/start-bb
+COPY security/check-worker-home.cjs /etc/bb-box/
 # Only managed browser workers need these exact namespace combinations.
 # Keep the original policy for existing boxes and the development engine.
 RUN --mount=type=bind,source=security/seccomp.json,target=/tmp/base.json \

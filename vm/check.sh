@@ -19,8 +19,6 @@ seed_engine() {
 }
 
 case ${1:-check} in
-    seed-home) seed_home; exit ;;
-    seed-engine) seed_engine; exit ;;
     seed)
         seed_home
         seed_engine

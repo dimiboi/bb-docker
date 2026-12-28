@@ -29,10 +29,6 @@ rollback:
 recover:
     python3 scripts/deploy.py recover
 
-# Back up and move an existing worker home before its first rebuild.
-migrate-worker:
-    python3 scripts/deploy.py migrate-worker
-
 # Create and verify a full-state backup on the host.
 backup reason="manual":
     python3 scripts/deploy.py backup "{{reason}}"

@@ -1,11 +1,10 @@
-"""Configure the reduced VM worker, including the legacy home fixture."""
+"""Configure the reduced VM worker, with its own mounted home."""
 import json
 import sys
 
 cfg = json.load(sys.stdin)
 fields = cfg["backends"][0]["fields"]
 fields["linux-image"] = "bb-test/worker:1"
-fields["home-volume"] = sys.argv[1] == "true"
 # Leave room for the worker if the example reserve exceeds the guest capacity.
 with open("/proc/meminfo") as info:
     memory_mib = int(info.readline().split()[1]) // 1024

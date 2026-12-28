@@ -2,7 +2,7 @@
 FROM linux AS worker
 ARG BB_BOX_REVISION
 ARG TARGETARCH
-LABEL org.opencontainers.image.base.name="https://github.com/dimiboi/bb-box" \
+LABEL org.opencontainers.image.base.name="https://github.com/ahkohd/bb-box" \
       io.getbb.worker.bb-box-revision="${BB_BOX_REVISION}"
 
 RUN --mount=type=bind,source=worker,target=/mnt/worker \

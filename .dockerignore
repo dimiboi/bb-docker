@@ -3,5 +3,6 @@
 !entrypoint.sh
 !security/seccomp.json
 !security/browser-clone.json
+!security/check-worker-home.cjs
 !controller/package.json
 !controller/package-lock.json

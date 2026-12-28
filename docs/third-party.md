@@ -10,4 +10,4 @@ The worker policies are adapted from [Moby AppArmor v0.2.1](https://github.com/m
 
 ## Dependencies
 
-[BB](https://getbb.app), [BB Box](https://github.com/ahkohd/bb-box), [the pinned fork](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2), Docker, Chrome for Testing, OpenSpec, the agent CLIs and external model services are separate projects. Review their terms and licenses before redistributing binaries, images or model weights. This example includes deployment files and references to upstream software.
+[BB](https://getbb.app), [BB Box](https://github.com/ahkohd/bb-box), [the reviewed upstream BB Box commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413), Docker, Chrome for Testing, OpenSpec, the agent CLIs and external model services are separate projects. Review their terms and licenses before redistributing binaries, images or model weights. This example includes deployment files and references to upstream software.

@@ -13,12 +13,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts import host
+from scripts import box, host
+from vm.fixtures import box_source
 from worker import codex_guard
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "35585411761f25219d5031abb72f880705bbaea2"
-ARCHIVE_HASH = "41840fdb72f9d0783da018fe3b8a373efa2c29adc92bca81a48cd8d7d6a4c573"
+REVISION = "6f4e3ff86e853e7d385956ea6c1a3bce7885d413"
+ARCHIVE_HASH = "413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be"
 
 
 class BootstrapTests(unittest.TestCase):
@@ -157,7 +158,7 @@ class WorkerImageTests(unittest.TestCase):
         self.stub("curl", f"""
             while [ "$#" -gt 0 ]; do
                 case "$1" in
-                    https://codeload.github.com/dimiboi/bb-box/tar.gz/{REVISION}) url=$1 ;;
+                    https://codeload.github.com/ahkohd/bb-box/tar.gz/{REVISION}) url=$1 ;;
                     -o) shift; output=$1 ;;
                 esac
                 shift
@@ -204,8 +205,33 @@ class WorkerImageTests(unittest.TestCase):
         )
 
     def test_checksum_failure_prevents_build(self):
-        self.assertNotEqual(self.build("local/worker:r1").returncode, 0)
+        extracted = self.root / "extracted"
+        self.env["EXTRACTED"] = str(extracted)
+        self.stub("tar", 'touch "$EXTRACTED"')
+        result = self.build("local/worker:r1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("did not match the pinned SHA-256", result.stderr)
+        self.assertFalse(extracted.exists())
         self.assertFalse(self.calls.exists())
+
+    def test_reviewed_plugin_image_and_vm_sources_agree(self):
+        origin = "https://github.com/ahkohd/bb-box.git"
+        self.assertEqual((box.REPO, box.PIN, box.SOURCE),
+                         (origin, REVISION, f"git:{origin}@{REVISION}"))
+        self.assertEqual((box_source.ORIGIN, box_source.PIN), (origin, REVISION))
+        build = (ROOT / "worker/build.sh").read_text()
+        self.assertIn(f"box_revision={REVISION}\n", build)
+        self.assertIn(f"box_sha256={ARCHIVE_HASH}\n", build)
+        self.assertIn("https://codeload.github.com/ahkohd/bb-box/tar.gz/$box_revision", build)
+        dockerfile = (ROOT / "worker/Dockerfile").read_text()
+        self.assertIn(f'org.opencontainers.image.base.name="{origin.removesuffix(".git")}"', dockerfile)
+        self.assertIn('io.getbb.worker.bb-box-revision="${BB_BOX_REVISION}"', dockerfile)
+        fixture = (ROOT / "vm/worker.sh").read_text()
+        self.assertIn(f"pin={REVISION}\n", fixture)
+        self.assertIn(f'git:{origin}@$pin', fixture)
+        copy, = [line.strip() for line in fixture.splitlines() if line.strip().startswith('cp ')]
+        self.assertEqual(copy, 'cp "data/.bb/plugins/cache/git/github.com/ahkohd/bb-box/'
+                               '$pin/setup/docker/"{start,fork-hold} "$context"')
 
     def test_build_uses_allowlisted_context_and_one_final_tag(self):
         checksum = self.trust_archive()

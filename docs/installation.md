@@ -11,13 +11,13 @@ Commands below run in Bash on the Linux host from the project root unless marked
 
 ## Managed SSH path
 
-On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
+On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
 
 Complete step 1 below, deploy over SSH, then pair your client in step 4. Skip the manual installation commands in steps 2, 3, 5 and 6. Use the [worker lookup](#identify-the-worker) before following the agent guide.
 
 ## Manual Compose legacy path
 
-Manual Compose is retained for existing installations and experiments. It does not provide reviewed release coordination, drift reporting, guarded migration or interruption recovery. Follow the steps below only when accepting those operational limits.
+Manual Compose is retained for existing installations and experiments. It does not provide reviewed release coordination, drift reporting or interruption recovery. Follow the steps below only when accepting those operational limits.
 
 ## 1. Check the host
 
@@ -98,12 +98,12 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 ## 5. Install and configure BB Box
 
-The reference build used a [specific fork revision](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2). We chose this revision because it lets the controller pass named AppArmor and file-based seccomp policies to Docker when creating the worker. If you choose another version, check that it supports both fields in [the example configuration](box.example.json) before creating the machine.
+Use the [reviewed upstream BB Box v0.6.1 commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413). It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. On an existing installation, check both source fields before installing or changing anything. See [the source check](operations.md#existing-bb-box-source).
 
-Review the plugin source before installation. BB 0.52.0 cannot replace an installed commit-pinned plugin in place. An existing `fef0235` installation can continue operating with its original worker. Removing the plugin loses state.
+Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. BB 0.52.0 cannot replace a commit-pinned plugin in place while preserving its state. Removing the plugin deletes its configuration, secrets and records.
 
 ```sh
-docker exec -it bb bb plugin install git:https://github.com/dimiboi/bb-box.git@35585411761f25219d5031abb72f880705bbaea2
+docker exec -it bb bb plugin install git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413
 docker exec bb bb box backend list
 docker exec -i bb sh -ec 'umask 077; cat > /tmp/box.example.json' < docs/box.example.json
 docker exec bb bb box config check /tmp/box.example.json
@@ -116,11 +116,11 @@ docker exec bb bb box config apply /tmp/box.example.json
 docker exec bb bb box images list
 ```
 
-The example points at `/etc/bb-box/browser-seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false. Verify these values before creating a machine.
+The example points at `/etc/bb-box/browser-seccomp.json` inside the controller and `bb-box-nested-v1` in the host kernel. It sets `privileged` to false and `home-volume` to true. Verify these values before creating a machine. BB Box applies the home setting when creating a worker.
 
 ### Build the Linux image
 
-If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
+If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/ahkohd/bb-box/blob/6f4e3ff86e853e7d385956ea6c1a3bce7885d413/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
 
 ```sh
 docker exec bb bb box images build docker/bbbox/linux:1 --pinned
@@ -152,7 +152,10 @@ List workers with `docker ps --filter label=bbbox.box --format '{{.Names}} {{.La
 read -r -p 'Box label: ' box_id
 worker=$(docker ps -q --no-trunc --filter "label=bbbox.box=$box_id")
 docker inspect --format '{{.Name}} {{.AppArmorProfile}} {{.HostConfig.Privileged}}' "$worker"
+docker inspect --format '{{json .Mounts}}' "$worker"
+docker volume inspect --format '{{json .Labels}}' "bbbox-$box_id-home"
+docker exec bb bb box install-id --json
 docker exec -u box "$worker" sh -c 'id; bwrap --version; command -v socat; test ! -S /var/run/docker.sock'
 ```
 
-Expect `bb-box-nested-v1` and `false`. If the lookup is empty or ambiguous, resolve it before installing anything. Continue with [agent configuration](agents.md).
+Expect `bb-box-nested-v1` and `false`. Verify that `/home/box` is mounted directly from the root of the writable `bbbox-<box-id>-home` volume. Its `bbbox.box` and `bbbox.install` labels must match the box label and live installation ID, and `bbbox.home` must be `true`. If the worker lookup or home verification fails, resolve it before using the worker. Continue with [agent configuration](agents.md).

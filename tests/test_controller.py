@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import controller, host
+from scripts import controller
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,16 +117,7 @@ class ControllerTests(unittest.TestCase):
         return b""
 
     def converge(self, **kwargs):
-        return host.converge_controller(controller, ROOT, "host_fixture", **kwargs)
-
-    def test_retained_controller_uses_its_original_interface(self):
-        class Retained:
-            @staticmethod
-            def converge(src, *, apply=False, status=False):
-                return src, apply, status
-
-        self.assertEqual(host.converge_controller(Retained, ROOT, "host_fixture", status=True),
-                         (ROOT, False, True))
+        return controller.converge(ROOT, machine_id="host_fixture", **kwargs)
 
     def test_plan_apply_and_repeat(self):
         self.assertTrue(self.converge())

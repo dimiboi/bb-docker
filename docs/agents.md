@@ -19,7 +19,7 @@ docker exec -u box "$worker" sh -ec '
 '
 ```
 
-For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/dimiboi/bb-box/tree/35585411761f25219d5031abb72f880705bbaea2/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
+For deployment-owned tools, update and rebuild the image. BB updates its machine app and the Claude Code, Codex and Pi CLIs in the persistent home. The image seeds these tools on first use. Check their actual versions after each rebuild. Check [the pinned BB Box sources](https://github.com/ahkohd/bb-box/tree/6f4e3ff86e853e7d385956ea6c1a3bce7885d413/setup) before installing duplicates. The reference environment used Codex 0.179.0, Claude Code 2.1.353, Pi 1.10.0, Bubblewrap 0.9.0, socat and GitHub CLI. Provider settings and CLI paths can change between releases.
 
 The [worker build](../worker/prepare_build.py) seeds Claude Code 2.1.353 on both architectures using checksums from [Anthropic's signed manifest](https://downloads.claude.ai/claude-code-releases/2.1.353/manifest.json). BB Box's 2.1.341 seed ignores the Docker engine's TLS exclusion. On an existing home check the BB-managed version and verify [Docker access](development-engine.md) from a sandboxed Claude command. Review this pin when updating BB Box.
 
