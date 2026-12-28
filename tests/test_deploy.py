@@ -704,7 +704,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         for name in ("scripts", "config", "security"):
             shutil.copytree(REPO / name, destination / name, ignore=shutil.ignore_patterns("__pycache__"))
 
-    def save_release(self, revision, *, pin=box.PIN):
+    def save_release(self, revision, *, pin=None):
         src = self.releases / revision
         if revision == FIRST:
             (src / "baseline-fixture").touch()
@@ -717,7 +717,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
             archive=host.digest(host.files(src)), network="network", box=BOX_ID, firewall="firewall",
             previous=None if revision == FIRST else FIRST, inputs={s: "input" for s in self.live},
             images={s: item["Image"] for s, item in self.live.items()},
-            bbBoxSource={"origin": box.REPO, "commit": pin},
+            bbBoxSource={"origin": box.REPO, "commit": pin or box.PIN},
             worker=dict(inputs=key, image=image, tag=tag, machine=MACHINE))))
         record.chmod(0o600)
 
