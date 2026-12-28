@@ -40,6 +40,11 @@ Adoption SHALL preserve the existing data bind, private configuration, service p
 - **WHEN** deployed storage, ownership or identity cannot be verified or a transition needs incompatible state changes
 - **THEN** deployment stops before replacing services or initializing substitute state
 
+#### Scenario: An update would change the installed BB version
+
+- **WHEN** the installed BB version differs from the candidate's declared version
+- **THEN** the ordinary update refuses before starting candidate services and directs the owner to separate maintenance
+
 #### Scenario: The first adopted release is verified
 
 - **WHEN** adoption succeeds
@@ -117,7 +122,7 @@ The deployer MUST verify controllers, policy loaders, required sign-in, applicab
 
 ### Requirement: Cleanup retires only obsolete deployment resources
 
-After verified publication the deployer SHALL automatically reclaim unreferenced deployment-owned host image tags and images, receipts, release files and scratch. Cleanup MUST preserve selected and in-use resources, persistent state, backups, shared caches, unrelated host resources and all development engine contents.
+After verified publication the deployer SHALL automatically remove obsolete owned host tags, allowing Docker to reclaim unreferenced images, and remove obsolete owned receipts, release files and scratch. Cleanup MUST preserve selected and in-use resources, persistent state, backups, shared caches, unrelated host resources and all development engine contents.
 
 #### Scenario: A successful update supersedes a worker image
 
@@ -129,6 +134,18 @@ After verified publication the deployer SHALL automatically reclaim unreferenced
 - **WHEN** a running or stopped container, an active bind source, a shared tag or a pending recovery still needs an asset
 - **THEN** cleanup protects that dependency and reports the reason
 - **AND** unknown ownership or changed tag identity never authorizes deletion
+
+#### Scenario: Cleanup can establish only partial ownership
+
+- **WHEN** the deployer can verify an obsolete owned tag and its recorded image identity
+- **THEN** it removes only that eligible tag without force or parent pruning
+- **AND** it never targets bare image IDs, unrelated aliases or unverified build results
+
+#### Scenario: Removal stops between a worker tag and its receipt
+
+- **WHEN** the verified obsolete tag was removed but the old receipt remains
+- **THEN** the next mutating operation reconciles the receipt against remaining references before using those worker inputs
+- **AND** recovery still rejects an unavailable required current image
 
 #### Scenario: An attempt leaves temporary files or cleanup fails
 

@@ -52,15 +52,17 @@ The full suite SHALL begin with a fresh managed Ubuntu worker and verify provena
 
 #### Scenario: Worker image changes
 
-- **GIVEN** synthetic ordinary, hidden and archived threads, history, an uploaded attachment and a worker thread-storage file
+- **GIVEN** ordinary, hidden and archived fixture threads with BB history, a real upload of synthetic bytes and a file in the enrolled worker’s thread storage
 - **WHEN** BB Box replaces the worker on a changed image
-- **THEN** the suite checks the same box, installation, enrolled machine and mounted home with readable histories and matching file bytes
+- **THEN** the suite checks the same box, installation, enrolled machine and mounted home with a readable archived event, preserved associations and matching bytes read from the upload and worker file
 - **AND** the verified deployment retires obsolete unreferenced deployment images and receipts while preserving the nested engine's image and data
 
 #### Scenario: A sampled file becomes inaccessible
 
 - **WHEN** the suite makes an expected synthetic file unavailable during verification while service health succeeds
-- **THEN** publication and old-image retirement are blocked until the problem is corrected
+- **THEN** publication and old-image retirement are blocked
+- **AND** a retry with the file still missing must fail against the original sample
+- **AND** restoring the original file allows recovery or deployment to verify continuity
 
 ### Requirement: Fast coverage proves controller replacement and recovery
 

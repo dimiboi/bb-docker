@@ -8,9 +8,10 @@ An ordinary update can stop a healthy installation, copy gigabytes of persistent
 
 - **BREAKING** Remove automatic and manual backups, image archives, rotation and full restore. Remove `just backup`, `just backup-images`, `just restore` and their SSH options. Leave existing backups untouched. Their original image prerequisites may cease to be available after cleanup.
 - **BREAKING** Remove `just rollback` and predecessor selection. Keep `just recover` for reapplying the verified current release after failure. A later return to compatible older software requires a reviewed deployment and may produce different images.
-- Reuse the controller data bind, owned worker home, TLS paths, bridge and rootless engine volume. Refuse destructive or incompatible migrations for separate owner maintenance.
-- Verify worker reconnection, thread history including archived threads, attachment access and thread storage before publishing. Protect the working images until verification succeeds.
-- Automatically retire obsolete deployment-owned host images, release files and temporary artifacts after publication. Retry interrupted cleanup without restarting healthy services. Leave the nested daemon, host workloads, volumes and shared build cache alone.
+- Reuse the controller data bind, owned worker home, TLS paths, bridge and rootless engine volume. Leave BB version changes and destructive or incompatible migrations to separate owner maintenance.
+- **BREAKING** First adoption verifies the existing worker and newly managed settings in place. It refuses changes that the unmanaged release cannot recover. Subsequent verified managed releases may resize or replace that worker.
+- Verify worker reconnection, thread history including archived threads, attachment access and thread storage before publishing. Compare retries and recovery against the original observations. Protect the working images through publication.
+- Automatically remove obsolete deployment-owned host image tags, release files and temporary artifacts after publication. Docker may keep shared or still-referenced images. Retry interrupted cleanup without restarting healthy services. Leave the nested daemon, host workloads, volumes and shared build cache alone.
 
 ## Capabilities
 

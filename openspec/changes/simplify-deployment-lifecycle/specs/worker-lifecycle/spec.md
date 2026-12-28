@@ -21,6 +21,18 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 - **WHEN** automatic identification is ambiguous during adoption
 - **THEN** the operator MUST explicitly select the intended box before proceeding
 
+#### Scenario: First adoption cannot safely change the worker
+
+- **WHEN** first management of an existing worker would require a replacement, resize, start, BB Box configuration change or newly managed controller setting write
+- **THEN** the plan reports the difference and deployment refuses before changing the installation
+- **AND** missing evidence of the expected image or policy cannot be treated as a match
+
+#### Scenario: The existing worker matches
+
+- **WHEN** the selected worker, exact image, policy, ownership, enrollment and newly managed settings already match
+- **THEN** deployment may record the existing worker without changing it or those settings
+- **AND** subsequent managed updates may change it under the usual deployment checks
+
 #### Scenario: Incompatible installed plugin
 
 - **WHEN** an existing installation uses an incompatible BB Box pin
@@ -54,7 +66,7 @@ A managed update SHALL reconnect the same enrolled machine and preserve its veri
 
 - **GIVEN** ordinary, hidden and archived threads exist with uploaded attachments and files in worker thread storage
 - **WHEN** the candidate is verified
-- **THEN** pre-existing threads retain project, environment, host and archive associations
+- **THEN** pre-existing threads retain project, environment, host, visibility and archive associations, including exposed attached environments
 - **AND** representative historical events, including archived history, remain accessible and sampled attachment and storage bytes match the pre-change observations
 
 #### Scenario: Health succeeds but data access fails
@@ -67,9 +79,16 @@ A managed update SHALL reconnect the same enrolled machine and preserve its veri
 - **WHEN** successful discovery establishes that a category has no applicable items
 - **THEN** deployment may skip that category and must still verify all applicable data and services without creating synthetic user state
 
+#### Scenario: Retrying a failed verification
+
+- **GIVEN** the original private observations were saved before changing services and a sampled upload disappeared
+- **WHEN** the operator retries deployment or recovers after failure or interruption
+- **THEN** the same original associations, history and file samples remain mandatory until publication or recovery verifies them
+- **AND** an unavailable original sample prevents success even if a new inventory would have omitted it
+
 #### Scenario: Recovery begins with an unavailable service
 
-- **WHEN** recovery could not observe some data before restarting the verified service
+- **WHEN** a new recovery starts offline without a pending deployment and cannot observe some data before restarting the verified service
 - **THEN** it checks available prior evidence and restored access and reports the limits of comparison without claiming unobserved continuity
 
 ## REMOVED Requirements
