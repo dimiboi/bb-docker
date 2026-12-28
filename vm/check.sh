@@ -19,18 +19,23 @@ seed_engine() {
 }
 
 case ${1:-check} in
+    seed-home)
+        seed_home
+        exit
+        ;;
     seed)
         seed_home
         seed_engine
         exit
         ;;
-    persist)
+    persist|home)
         test "$(cat data/test-marker)" = test
         docker exec -u box "$worker" sh -ec '
             file="$HOME/vm-checkout/test-marker"
             test "$(cat "$file")" = synthetic
             test "$(stat -c "%u:%g:%a" "$file")" = "$(id -u):$(id -g):600"
         '
+        if [[ $1 == home ]]; then exit; fi
         test "$(docker exec -u box "$worker" docker --context dev-engine run --rm \
             -v test-state:/state busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d cat /state/test-marker)" = test
         exit

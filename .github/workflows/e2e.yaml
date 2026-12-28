@@ -32,7 +32,7 @@ jobs:
     needs: changes
     name: Debian 12 / amd64 / ${{ matrix.suite }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.suite == 'e2e-full' && 75 || 30 }}
+    timeout-minutes: ${{ matrix.suite == 'e2e-full' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: lima-vm/lima-actions/setup@55627e31b78637bf254a8b2a14da8ea7d12564e5 # v1.1.0
         with:
           version: v2.3.1
@@ -50,5 +51,5 @@ jobs:
           test -r /dev/kvm
           test -w /dev/kvm
           limactl validate vm/debian.yaml
-      - name: Test installation, upgrade, rollback and cold boot
+      - name: Test installation, upgrade, current recovery and cold boot
         run: python3 -m vm.run "${{ matrix.suite }}"

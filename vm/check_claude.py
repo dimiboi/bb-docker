@@ -65,7 +65,7 @@ def verify_turn(events, thread, phase):
     return session
 
 
-def turn(project, phase, thread=None, *, after=0):
+def turn(project, phase, thread=None, *, after=0, options=()):
     print(f"Testing Claude {phase}", flush=True)
     prompt = "fixture-" + phase
     if phase == "blocked":
@@ -75,7 +75,7 @@ def turn(project, phase, thread=None, *, after=0):
     else:
         thread = bb("thread", "spawn", "--project", project, "--provider", "claude-code",
                     "--title", "VM " + phase, "--model", "claude-opus-5-5",
-                    "--permission-mode", "accept-edits", "--prompt", prompt)["id"]
+                    "--permission-mode", "accept-edits", "--prompt", prompt, *options)["id"]
     history = ("thread", "log", thread, "--after-seq", str(after), "--all")
     for _ in range(45):
         rows = bb(*history)
@@ -94,7 +94,7 @@ def main(worker, machine, mode="full"):
     if (Path("/etc/bb-docker-test").read_text().strip() != "bb-docker-test-v1"
             or not re.fullmatch("[a-f0-9]{64}", worker)):
         raise SystemExit("Expected the disposable VM and one BB worker")
-    if mode not in ("full", "ordinary"):
+    if mode not in ("full", "ordinary", "seed"):
         raise SystemExit("Expected Claude check mode full or ordinary")
 
     engine_id = engine_reference()
@@ -125,13 +125,29 @@ def main(worker, machine, mode="full"):
         cleanup.callback(responder, "/shutdown", "-X", "POST", "--retry", "5", "--retry-connrefused")
         assert responder("/checks", "--retry", "5", "--retry-connrefused") == b"0", (
             "Expected a fresh Claude responder")
-        project = bb("project", "create", "--root", PROJECT, "--machine", machine,
+        folder = PROJECT
+        if mode == "seed":
+            folder = "/home/box/continuity"
+            box("mkdir", folder)
+        project = bb("project", "create", "--root", folder, "--machine", machine,
                      "--name", "Claude relay check")["id"]
-        cleanup.callback(bb, "project", "delete", project, "--yes")
+        if mode != "seed":
+            cleanup.callback(bb, "project", "delete", project, "--yes")
         bb("machine", "env", "set", LAUNCHER, "--project", project,
            data=(PROJECT + "/claude-launch.sh").encode())
         first, ordinary_session, _ = turn(project, "ordinary")
         assert responder("/checks") == b"0", "Ordinary turn triggered a native Goal evaluation"
+        if mode == "seed":
+            hidden, _, _ = turn(project, "ordinary", options=("--visibility", "hidden"))
+            command("docker", "exec", "-i", "bb", "tee", "/tmp/fixture.txt", data=b"fixture-upload")
+            archived, _, _ = turn(project, "ordinary", options=("--file", "/tmp/fixture.txt"))
+            bb("thread", "archive", archived)
+            storage = "/home/box/.bb-machines/bb.local-38886/thread-storage/" + first
+            box("mkdir", "-p", storage)
+            command("docker", "exec", "-i", "-u", "box", worker, "tee", storage + "/marker",
+                    data=b"fixture-storage")
+            Path("/srv/bb/.fixture-threads").write_text(json.dumps([first, hidden, archived]))
+            return
         if mode == "full":
             second, blocked_session, blocked_end = turn(project, "blocked")
             assert first != second and ordinary_session != blocked_session, "Claude threads shared a provider session"

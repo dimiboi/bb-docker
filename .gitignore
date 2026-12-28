@@ -17,6 +17,10 @@ home-*.tar
 .copy-*
 /releases/
 /current
+/.pending.json
+/.attempt.json
+/.scratch.json
+/.stage-*/
 /previous
 /.restore-*/
 /.*-restore-old-*/

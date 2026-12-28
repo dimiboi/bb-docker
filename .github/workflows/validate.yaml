@@ -15,10 +15,6 @@ jobs:
         with:
           just-version: '1.46.0'
       - run: just test
-      - name: Check backup fixtures inside a BB worker environment
-        env:
-          BB_BOX_ID: unrelated-worker
-        run: python3 -m unittest discover -s tests -p test_backup.py
       - run: just lint
       - name: Validate OpenSpec specs and active changes with the worker CLI
         run: |
