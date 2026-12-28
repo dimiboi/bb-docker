@@ -36,5 +36,5 @@
 
 ## 5. Verify integration
 
-- [ ] 5.1 Run `just test`, `git diff --check` and `openspec validate adopt-upstream-bb-box --strict`. Resolve failures and confirm active fork references are confined to transition and rejection tests or transition warnings.
-- [ ] 5.2 Exercise `just e2e` and `just e2e-full` against the committed candidate in disposable guests. Record the tested revision, exits and logs. Confirm the upstream pin, repeat deployment stability, recovery and rollback with compatible releases and full-suite backup restore. Keep production operations separate.
+- [x] 5.1 Run `just test`, `git diff --check` and `openspec validate adopt-upstream-bb-box --strict`. Resolve failures and confirm active fork references are confined to transition and rejection tests or transition warnings.
+- [x] 5.2 Exercise `just e2e` and `just e2e-full` against the committed candidate in disposable guests. Record the tested revision, exits and logs. Confirm the upstream pin, repeat deployment stability, recovery and rollback with compatible releases and full-suite backup restore. Keep production operations separate.
