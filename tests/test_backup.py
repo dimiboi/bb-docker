@@ -14,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import archive, host
+from scripts import archive, box, host
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -102,6 +102,8 @@ class FakeDocker:
         self.worker_disconnected = False
         self.engine_has_workloads = True
         self.active_threads = False
+        self.box_source = {"requested": box.SOURCE, "resolved": f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"}
+        self.source_unavailable = False
         self.volume_sizes = {"bbbox-fixture-home": 7_045_000,
                              "bb-engine_data": 15_190_000}
         self.box_config = {
@@ -448,11 +450,12 @@ class FakeDocker:
                 return result(json.dumps({"plugins": [
                     {"id": "bb-box", "enabled": True, "status": "running"}]}).encode())
             if command[4] == "source":
-                pin = "35585411761f25219d5031abb72f880705bbaea2"
-                return result(json.dumps({
-                    "requested": "git:https://github.com/dimiboi/bb-box.git@" + pin,
-                    "resolved": "https://github.com/dimiboi/bb-box.git@" + pin + " (" + pin[:12] + ")",
-                }).encode())
+                self.events.append("plugin-source")
+                if self.source_unavailable:
+                    return result(code=1, stderr=b"private CLI error")
+                return result(json.dumps(self.box_source).encode())
+        if command == ["exec", "bb", "bb", "box", "install-id", "--json"]:
+            return result(json.dumps({"installId": self.worker()["Config"]["Labels"]["bbbox.install"]}).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "config"]:
             return result(json.dumps(self.box_config).encode())
         if command[:5] == ["exec", "bb", "bb", "box", "machines"]:
@@ -540,8 +543,10 @@ class BackupTest(unittest.TestCase):
                 shutil.copyfile(REPO / name, target)
             record = self.root / "releases" / (revision + ".json")
             record.write_text(json.dumps({
+                "archive": host.digest(host.files(directory)),
                 "images": {"bb": IMAGE_BB, "bb-security": IMAGE_SEC},
                 "worker": {"image": IMAGE_WORKER, "tag": "fixture/worker:1"},
+                **({"bbBoxSource": {"origin": box.REPO, "commit": box.PIN}} if revision == REV else {}),
             }))
             record.chmod(0o600)
         (self.root / "docker.sock").touch()
@@ -579,6 +584,106 @@ class BackupTest(unittest.TestCase):
 
     def backup_dir(self, backup_id):
         return self.root / "backups" / backup_id
+
+    def declare_source(self, revision, source):
+        path = self.root / "releases" / (revision + ".json")
+        record = json.loads(path.read_text())
+        if source is None:
+            record.pop("bbBoxSource", None)
+        else:
+            record["bbBoxSource"] = source
+        path.write_text(json.dumps(record))
+
+    def test_capture_binds_complete_observation_to_current_instead_of_candidate_or_previous(self):
+        self.declare_source(PREV, {"origin": "https://github.com/dimiboi/bb-box.git", "commit": "5" * 40})
+        backup_id = self.backup(sha="c" * 40)
+        directory = self.backup_dir(backup_id)
+        manifest = host._validate_backup(directory, backup_id)
+        self.assertEqual(manifest["schema"], 1)
+        self.assertEqual(manifest["bbBoxCompatibility"], {"release": REV, "status": "match"})
+        start = self.fake.events.index("plugin-source")
+        self.assertEqual(self.fake.events[start + 1], "stop:worker")
+        raw = (directory / "manifest.json").read_text()
+        self.assertNotIn(box.SOURCE, raw)
+        self.assertNotIn(self.fake.box_source["resolved"], raw)
+        self.assertIn("manifest.json", (directory / "SHA256SUMS").read_text())
+        (directory / "manifest.json").write_text(raw.replace('"status": "match"', '"status": "unknown"'))
+        with self.assertRaisesRegex(SystemExit, "checksum"):
+            host._validate_backup(directory, backup_id)
+
+    def test_mixed_pre_deploy_backup_verifies_and_reports_manual_recovery(self):
+        self.declare_source(REV, {"origin": "https://github.com/dimiboi/bb-box.git", "commit": "5" * 40})
+        backup_id = self.backup(reason="pre-deploy-ccccccc", sha="c" * 40, automatic=True)
+        directory = self.backup_dir(backup_id)
+        self.assertEqual(host._validate_backup(directory, backup_id)["bbBoxCompatibility"],
+                         {"release": REV, "status": "mismatch"})
+        guide = (directory / "RESTORE.md").read_text()
+        self.assertIn("Manual recovery only", guide)
+        self.assertIn("Manual recovery only", self.output.getvalue())
+        self.assertNotIn("scripts/deploy.py restore", guide)
+        self.assertTrue(self.fake.worker()["State"]["Running"])
+
+    def test_incomplete_observations_are_unknown(self):
+        for scenario in ("unavailable CLI", "incomplete fields", "missing declaration", "changed pointer"):
+            with self.subTest(scenario=scenario):
+                def switch_pointer(*args, **kwargs):
+                    outcome = observe(*args, **kwargs)
+                    if scenario == "changed pointer":
+                        (self.root / "current").unlink()
+                        (self.root / "current").symlink_to("releases/" + PREV)
+                    return outcome
+
+                observe = host._observe_bb_box_source
+                with patch.object(host, "_observe_bb_box_source", side_effect=switch_pointer), patch.object(
+                        self.fake, "source_unavailable", scenario == "unavailable CLI"), patch.dict(
+                        self.fake.box_source, **({"resolved": None} if scenario == "incomplete fields" else {})):
+                    if scenario == "missing declaration":
+                        self.declare_source(REV, None)
+                    if scenario == "changed pointer":
+                        self.declare_source(REV, {"origin": box.REPO, "commit": box.PIN})
+                    backup_id = self.backup()
+                manifest = host._validate_backup(self.backup_dir(backup_id), backup_id)
+                self.assertEqual(manifest["bbBoxCompatibility"],
+                                 {"release": PREV if scenario == "changed pointer" else REV, "status": "unknown"})
+                self.assertNotIn("private CLI error", self.output.getvalue())
+
+    def test_restore_refuses_invalid_or_unbound_source_before_touching_live_state(self):
+        backup_id = self.backup()
+        directory = self.backup_dir(backup_id)
+        original = json.loads((directory / "manifest.json").read_text())
+        events = list(self.fake.events)
+        data = (self.root / "data" / "bb.db").read_bytes()
+        for evidence in (None, [], {"release": PREV, "status": "match"},
+                         {"release": REV, "status": ["match"]},
+                         {"release": REV, "status": "mismatch"},
+                         {"release": REV, "status": "unknown"}):
+            with self.subTest(evidence=evidence):
+                manifest = original.copy()
+                manifest.pop("bbBoxCompatibility")
+                if evidence is not None:
+                    manifest["bbBoxCompatibility"] = evidence
+                self.re_sign(directory, "manifest.json", json.dumps(manifest).encode())
+                with patch.object(host, "_create_backup") as snapshot:
+                    with self.assertRaisesRegex(SystemExit, "Manual recovery only"):
+                        host.restore_action(self.root, backup_id, REV)
+                    snapshot.assert_not_called()
+                self.assertEqual(self.fake.events, events)
+                self.assertEqual((self.root / "data" / "bb.db").read_bytes(), data)
+                self.assertEqual(host.pointer(self.root, "current"), REV)
+                self.assertEqual(host.pointer(self.root, "previous"), PREV)
+                self.assertTrue(directory.is_dir())
+
+    def test_restore_without_worker_or_current_reaches_snapshot_without_source_record(self):
+        backup_id = self.backup()
+        directory = self.backup_dir(backup_id)
+        original = json.loads((directory / "manifest.json").read_text())
+        original.pop("bbBoxCompatibility")
+        for fields in ({"worker": {"present": False}}, {"releases": {"current": None, "previous": None}}):
+            with self.subTest(fields=fields):
+                self.re_sign(directory, "manifest.json", json.dumps({**original, **fields}).encode())
+                with patch.object(host, "_create_backup", side_effect=RuntimeError("snapshot reached")):
+                    with self.assertRaisesRegex(RuntimeError, "snapshot reached"):
+                        host.restore_action(self.root, backup_id, REV)
 
     def mutate_broken_state(self):
         (self.root / "data" / "bb.db").write_text("broken state\n")
@@ -640,52 +745,49 @@ class BackupTest(unittest.TestCase):
                                  "start:bb", "start:worker", "start:engine"])
 
     def test_archive_metadata_xattr_acl_and_ugos_exception(self):
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o640, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx"}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        entries, anchors = archive._read_archive(buffer)
-        expected = archive._manifest(entries, anchors, {})
+        attributes = {"SCHILY.xattr.user.test": "value",
+                      "SCHILY.acl.access": "user:1000:rwx"}
+        key = "SCHILY.xattr.ug.archive_bit"
+        flag = {key: "\x13\0\0\0"}
+
+        def manifest(*, attrs=attributes, uid=1000, mode=0o640, content=b"data",
+                     file="file", link="link", hardlink=True):
+            buffer = io.BytesIO()
+            with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+                root = tarfile.TarInfo(".")
+                root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
+                tar.addfile(root)
+                item = tarfile.TarInfo(file)
+                item.mode, item.uid, item.gid = mode, uid, 1002
+                item.size = len(content)
+                item.pax_headers = attrs
+                tar.addfile(item, io.BytesIO(content))
+                item = tarfile.TarInfo(link)
+                item.mode, item.uid, item.gid = mode, uid, 1002
+                if hardlink:
+                    item.type, item.linkname = tarfile.LNKTYPE, file
+                    tar.addfile(item)
+                else:
+                    item.size, item.pax_headers = len(content), attrs
+                    tar.addfile(item, io.BytesIO(content))
+            return archive._manifest(*archive._read_archive(buffer))
+
+        expected = manifest()
         self.assertEqual(expected["file"][1], (1000, 1002, 0o640))
-        self.assertIn(("SCHILY.xattr.user.test", "value"), expected["file"][3])
-        self.assertIn(("SCHILY.acl.access", "user:1000:rwx"), expected["file"][3])
-        flag = {"SCHILY.xattr.ug.archive_bit": "\x13\0\0\0"}
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o640, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx", **flag}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        restored = archive._manifest(*archive._read_archive(buffer), {})
-        self.assertTrue(archive._matches_restore(expected, restored))
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            root = tarfile.TarInfo(".")
-            root.type, root.mode, root.uid, root.gid = tarfile.DIRTYPE, 0o750, 1000, 1002
-            tar.addfile(root)
-            item = tarfile.TarInfo("./file")
-            item.mode, item.uid, item.gid = 0o600, 1000, 1002
-            item.size = 4
-            item.pax_headers = {"SCHILY.xattr.user.test": "value",
-                                "SCHILY.acl.access": "user:1000:rwx"}
-            tar.addfile(item, io.BytesIO(b"data"))
-        buffer.seek(0)
-        wrong = archive._manifest(*archive._read_archive(buffer), {})
-        self.assertFalse(archive._matches_restore(expected, wrong))
+        self.assertEqual(expected["file"], expected["link"])
+        self.assertEqual(dict(expected["file"][3]), attributes)
+        self.assertTrue(archive._matches_restore(
+            expected, manifest(attrs={**attributes, **flag}, file="link", link="file")))
+        for changes in (
+            {"uid": 2}, {"mode": 0o600}, {"content": b"changed"}, {"hardlink": False},
+            {"attrs": flag}, {"attrs": {**attributes, key: "unexpected"}},
+            {"attrs": {**attributes, **flag, "SCHILY.xattr.security.capability": "extra"}},
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(archive._matches_restore(expected, manifest(**changes)))
+        self.assertFalse(archive._matches_restore(
+            manifest(attrs={**attributes, key: "original"}), manifest(attrs={**attributes, **flag})))
+        self.assertFalse(archive._matches_restore(manifest(attrs={**attributes, **flag}), expected))
 
     def re_sign(self, directory, filename, data):
         (directory / filename).write_bytes(data)
@@ -768,6 +870,8 @@ class BackupTest(unittest.TestCase):
         original_home = self.fake.volumes[HOME_VOLUME]["data"]
         original_engine = self.fake.volumes["bb-engine_data"]["data"]
         self.mutate_broken_state()
+        for name in ("bb", WORKER):
+            self.fake.containers[name]["State"].update(Running=False, Status="exited")
         self.fake.events.clear()
         snapshot_id = host.restore_action(self.root, backup_id, REV)
         self.assertRegex(snapshot_id, r"^\d{8}T\d{6}Z-pre-restore-")
@@ -800,6 +904,8 @@ class BackupTest(unittest.TestCase):
         snapshot = self.root / "backups" / snapshot_id
         snapshot_manifest = host._validate_backup(snapshot, snapshot_id)
         self.assertEqual(snapshot_manifest["id"], snapshot_id)
+        self.assertEqual(snapshot_manifest["bbBoxCompatibility"], {"release": PREV, "status": "unknown"})
+        self.assertIn("Manual recovery only", (snapshot / "RESTORE.md").read_text())
         with (snapshot / "data.tar.gz").open("rb") as stream:
             entries, _ = archive._read_archive(stream, require_root=False)
         self.assertIn("data/bb.db", entries)
@@ -971,8 +1077,9 @@ class BackupTest(unittest.TestCase):
                                id_override="20261223T000000Z-pre-restore-old")
         auto = []
         for index in range(1, 5):
-            backup_id = self.backup(reason="pre-deploy-aaaaaaa", automatic=True,
-                                    id_override=f"20261223T00000{index}Z-pre-deploy-aaaaaaa")
+            with patch.object(self.fake, "source_unavailable", index % 2 == 1):
+                backup_id = self.backup(reason="pre-deploy-aaaaaaa", automatic=True,
+                                        id_override=f"20261223T00000{index}Z-pre-deploy-aaaaaaa")
             auto.append(backup_id)
         backups = {path.name for path in (self.root / "backups").iterdir()
                    if not path.name.startswith(".")}

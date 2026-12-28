@@ -10,8 +10,8 @@ import time
 from typing import NamedTuple, Optional
 
 
-PIN = "35585411761f25219d5031abb72f880705bbaea2"
-REPO = "https://github.com/dimiboi/bb-box.git"
+PIN = "6f4e3ff86e853e7d385956ea6c1a3bce7885d413"
+REPO = "https://github.com/ahkohd/bb-box.git"
 SOURCE = f"git:{REPO}@{PIN}"
 PLUGIN = "bb-box"
 WORKER_NAME = "dev-box"
@@ -19,6 +19,7 @@ HOME = "/home/box"
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 BOX_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+INSTALL_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 
 def _require(ok, message):
@@ -227,6 +228,16 @@ def _mounts_docker_socket(mount):
     return False
 
 
+def _mount_path(destination):
+    _require(isinstance(destination, str) and destination.startswith("/"),
+             "Invalid Docker mount destination")
+    return posixpath.normpath("/" + destination.lstrip("/"))
+
+
+def _overlaps_home(path):
+    return path == HOME or path == "/" or HOME.startswith(path + "/") or path.startswith(HOME + "/")
+
+
 def _worker_ids(box_id=""):
     label = "label=bbbox.box" + (f"={box_id}" if box_id else "")
     return _command("Find Docker BB Box containers", "docker", "ps", "-aq", "--no-trunc",
@@ -267,13 +278,20 @@ def _inspect_worker(worker, box_id, apparmor=None):
     mounts = _rows(row.get("Mounts"), action)
     _require(not any(_mounts_docker_socket(mount) for mount in mounts),
              "BB Box worker has a host Docker socket mount")
-    mounts = [mount for mount in mounts if mount.get("Destination") == HOME]
+    tmpfs = host.get("Tmpfs")
+    if tmpfs is not None:
+        _require(isinstance(tmpfs, dict)
+                 and not any(_overlaps_home(_mount_path(path)) for path in tmpfs),
+                 "A temporary filesystem overlaps the BB Box home")
+    mounts = [(path, mount) for mount in mounts
+              if _overlaps_home(path := _mount_path(mount.get("Destination")))]
     home = None
     if mounts:
-        _require(len(mounts) == 1 and mounts[0].get("Type") == "volume"
-                 and mounts[0].get("Name") == f"bbbox-{box_id}-home" and mounts[0].get("RW") is True,
+        path, mount = mounts[0]
+        _require(len(mounts) == 1 and path == HOME and mount.get("Type") == "volume"
+                 and mount.get("Name") == f"bbbox-{box_id}-home" and mount.get("RW") is True,
                  "Worker home is not mounted from its own writable BB Box volume")
-        home = mounts[0]["Name"]
+        home = mount["Name"]
     return _Worker(worker, image, install, name, running, home, labels.get("bbbox.rebuild-from"),
                    _docker_seccomp(options))
 
@@ -283,6 +301,11 @@ def _home_labels(worker, box_id):
 
 
 def _verify_volume(worker, box_id):
+    action = "Read BB Box installation ID"
+    install = _object(_bb(action, "box", "install-id"), action).get("installId")
+    _require(isinstance(install, str) and INSTALL_ID.fullmatch(install),
+             "Invalid live BB Box installation ID")
+    _require(worker.install == install, "Worker does not belong to the live BB Box installation")
     volume = f"bbbox-{box_id}-home"
     action = "Inspect BB Box home volume"
     rows = _rows(_json(_command(action, "docker", "volume", "inspect", volume), action), action)
@@ -389,13 +412,9 @@ def _rebuild(original, box_id, image_id):
 
 
 def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=None,
-             status=False, migrating=False, recovering=False, expected_seccomp=None,
+             status=False, recovering=False, expected_seccomp=None,
              actions_out=None):
-    """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs.
-
-    An explicit migration requires a stopped worker and an independently copied
-    and verified home volume. The caller owns backup, copy and idle checks.
-    """
+    """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs."""
     _require(not (apply and status), "BB Box status is check-only")
     _require(isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", tag),
              "Invalid worker image tag")
@@ -404,8 +423,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
              "Expected the built worker image ID")
     _require((worker is None and not box_id and not machine_id) or (worker and box_id),
              "Incomplete saved BB Box worker identity")
-    _require(not migrating or (worker and not status), "Invalid BB Box home migration request")
-    _require(not recovering or (worker and machine_id and not migrating and not status),
+    _require(not recovering or (worker and machine_id and not status),
              "Recovery requires a recorded BB machine")
     _require(expected_seccomp is None or isinstance(expected_seccomp, dict),
              "Expected a parsed BB Box seccomp policy")
@@ -421,13 +439,13 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     original = None
     if worker:
         original = _inspect_worker(worker, box_id, apparmor)
-        _require(original.home or migrating,
-                 "Worker home is in its container. Use the separate home migration before rebuilding.")
-        _require(original.running or migrating or recovering, "Managed BB Box worker is stopped")
-        _require(original.home or not original.running, "Stop the worker before migrating its home")
-        _verify_volume(original, box_id)
+        _require(original.home, "Worker home is in its container. Preserve the original worker "
+                 "and independently back up its files for manual review.")
+        _require(original.running or recovering, "Managed BB Box worker is stopped")
         _require(plugin not in ("missing", "needs-configuration"),
                  "Existing worker requires a configured BB Box plugin")
+        if plugin == "running":
+            _verify_volume(original, box_id)
     else:
         _check_creation()
 
@@ -444,8 +462,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     size_now = _box_size(box_id, original.name) if original else None
     size_changed = original is not None and size_now != (cores, memory_gib)
     seccomp_drift = original and expected_seccomp is not None and original.seccomp != expected_seccomp
-    rebuild = bool(original and (not original.home or seccomp_drift
-                                or (image_id is not None and image_id != original.image)))
+    rebuild = bool(original and (seccomp_drift or
+                                 (image_id is not None and image_id != original.image)))
     start = bool(original and not original.running)
     actions = []
     if plugin == "missing":
@@ -484,6 +502,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         live = _read_config()
         draft = _config_draft(live, desired)
         if original:
+            _verify_volume(original, box_id)
             machine_id = _existing_machine(original, box_id, machine_id, apply=True)
     if not original:
         _require(not any(row.get("name") == WORKER_NAME for row in _box_machines()),
@@ -532,6 +551,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
             _require(_inspect_worker(worker, box_id, apparmor) == original,
                      "BB Box container changed before rebuild")
             _verify_volume(original, box_id)
+            _existing_machine(original, box_id, machine_id, apply=False)
             print("Rebuild the BB Box worker")
             _rebuild(original, box_id, image_id)
 
@@ -546,7 +566,8 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     _require(expected_seccomp is None or current.seccomp == expected_seccomp,
              "Managed BB Box worker seccomp does not match the deployment")
     _verify_volume(current, box_id)
-    if start:
+    if start and not current.running:
+        _existing_machine(current, box_id, machine_id, apply=False)
         print("Start the BB Box machine")
         _bb("Start BB Box machine", "box", "start", box_id, "--machine", timeout=600)
         started = _inspect_worker(current.id, box_id, apparmor)

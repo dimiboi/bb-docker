@@ -33,6 +33,8 @@ class Fixture:
     def __init__(self, desired):
         self.plugin = "running"
         self.pin = box.SOURCE
+        self.resolved = f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"
+        self.duplicate_plugin = False
         self.config = dict(deepcopy(desired), revision=8)
         self.config["backends"][0]["fields"]["linux-image"] = TAG
         self.container = OLD
@@ -42,7 +44,13 @@ class Fixture:
         self.running = True
         self.mounted = True
         self.connected = True
+        self.install = INSTALL
+        self.install_reply = {"installId": INSTALL}
         self.volume_install = INSTALL
+        self.volume_box = BOX_ID
+        self.home_label = "true"
+        self.worker_box = BOX_ID
+        self.home_mount = {"Destination": "/home/box", "Type": "volume", "Name": VOLUME, "RW": True}
         self.actions = []
         self.reads = []
         self.bad_rebuild = False
@@ -50,6 +58,7 @@ class Fixture:
         self.change_machine = False
         self.config_race = False
         self.tag_image = IMAGE
+        self.tag = TAG
         self.reconnect_after = 0
         self.orphan = False
         self.rebuilt_from = None
@@ -88,20 +97,19 @@ class Fixture:
                 "AppArmorProfile": self.apparmor,
                 "HostConfig": dict(self.host_config, SecurityOpt=self.options),
                 "State": {"Running": self.running},
-                "Config": {"Labels": {"bbbox.box": BOX_ID, "bbbox.kind": "linux",
-                                      "bbbox.backend": "docker", "bbbox.install": INSTALL,
+                "Config": {"Labels": {"bbbox.box": self.worker_box, "bbbox.kind": "linux",
+                                      "bbbox.backend": "docker", "bbbox.install": self.install,
                                       "bbbox.name": NAME, "bbbox.rebuild-from": self.rebuilt_from}},
-                "Mounts": self.extra_mounts + ([{"Destination": "/home/box", "Type": "volume",
-                                                "Name": VOLUME, "RW": True}] if self.mounted else []),
+                "Mounts": self.extra_mounts + ([self.home_mount] if self.mounted else []),
             }]
         if args[:3] == ("docker", "volume", "inspect"):
             self.reads.append("volume")
             assert args[3] == VOLUME
-            return [{"Name": VOLUME, "Labels": {"bbbox.box": BOX_ID, "bbbox.home": "true",
+            return [{"Name": VOLUME, "Labels": {"bbbox.box": self.volume_box, "bbbox.home": self.home_label,
                                                "bbbox.install": self.volume_install}}]
         if args[:3] == ("docker", "image", "inspect"):
             self.reads.append("image")
-            assert args[3:] == ("--format", "{{.Id}}", TAG)
+            assert args[3:] == ("--format", "{{.Id}}", self.tag)
             return self.tag_image
         if args[:6] == ("docker", "exec", "-i", "bb", "sh", "-c"):
             self.actions.append("config")
@@ -136,9 +144,9 @@ class Fixture:
             rows = [] if self.plugin == "missing" else [
                 {"id": "bb-box", "enabled": self.plugin != "disabled", "status": self.plugin},
             ]
-            return {"plugins": rows}
+            return {"plugins": rows * (2 if self.duplicate_plugin else 1)}
         if cli == ("plugin", "source", "bb-box"):
-            return {"requested": self.pin, "resolved": f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"}
+            return {"requested": self.pin, "resolved": self.resolved}
         if cli == ("plugin", "install", "--yes", box.SOURCE):
             self.actions.append("install")
             self.plugin = "needs-configuration"
@@ -153,6 +161,8 @@ class Fixture:
             return {"ok": True}
         if cli == ("box", "config", "show"):
             return self.config
+        if cli == ("box", "install-id"):
+            return self.install_reply
         if cli == ("machine", "list"):
             if not self.machine:
                 return []
@@ -229,11 +239,11 @@ class BoxTest(unittest.TestCase):
         self.addCleanup(capturing.__exit__, None, None, None)
 
     def converge(self, *, apply=False, image_id=IMAGE, status=False, reserve=None,
-                 migrating=False, recovering=False, saved=MACHINE, expected_seccomp=None):
+                 recovering=False, saved=MACHINE, expected_seccomp=None):
         worker = self.fixture.container
         return box.converge(self.src, TAG, image_id, worker, BOX_ID if worker else "",
                             saved if worker else "", apply=apply, status=status,
-                            reserve=reserve, migrating=migrating, recovering=recovering,
+                            reserve=reserve, recovering=recovering,
                             expected_seccomp=expected_seccomp)
 
     def assert_blocked(self, pattern, **kwargs):
@@ -373,10 +383,21 @@ class BoxTest(unittest.TestCase):
         self.assert_blocked("different Docker host", apply=True)
         self.assertEqual(self.fixture.actions, [])
 
-    def test_old_pin_refuses_upgrade_without_uninstall(self):
-        self.fixture.pin = f"git:{box.REPO}@" + "a" * 40
-        self.assert_blocked("cannot change its Git commit in place", apply=True)
-        self.assertEqual(self.fixture.actions, [])
+    def test_incompatible_plugin_refuses_preview_and_apply_without_writes(self):
+        fake = self.fixture
+        for field, value, diagnostic in (
+            ("duplicate_plugin", True, "identity is ambiguous"),
+            ("pin", f"git:https://github.com/dimiboi/bb-box.git@{box.PIN}", "differs from the pin"),
+            ("pin", f"git:{box.REPO}@v0.6.1", "differs from the pin"),
+            ("pin", f"git:{box.REPO}@" + "a" * 40, "differs from the pin"),
+            ("resolved", f"{box.REPO}@{'a' * 40} ({'a' * 12})", "differs from the pin"),
+            ("resolved", None, "differs from the pin"),
+        ):
+            with self.subTest(field=field, value=value), patch.object(fake, field, value):
+                self.assert_blocked(diagnostic)
+                self.assert_blocked(diagnostic, apply=True)
+                self.assertEqual(fake.actions, [])
+                self.assertEqual(fake.container, OLD)
 
     def test_disabled_pinned_plugin_can_be_enabled(self):
         fake = self.fixture
@@ -394,30 +415,15 @@ class BoxTest(unittest.TestCase):
 
     def test_ordinary_rebuild_refuses_unmounted_home_even_with_volume(self):
         self.fixture.mounted = False
-        self.assert_blocked("separate home migration", apply=True)
+        self.assert_blocked("Preserve the original worker", apply=True)
         self.assertEqual(self.fixture.actions, [])
 
-    def test_machine_rename_preserves_enrollment_during_migration(self):
-        fake = self.fixture
-        fake.display_name = "renamed-by-owner"
+    def test_machine_rename_preserves_enrollment_during_rebuild(self):
+        self.fixture.display_name = "renamed-by-owner"
         self.assertEqual(box.machine_identity(OLD, BOX_ID), MACHINE)
-        fake.mounted = fake.running = fake.connected = False
-        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
         self.assertEqual(self.converge(status=True), (NEW, BOX_ID, MACHINE))
         self.assert_blocked("machine ID changed", saved="other-machine")
-
-    def test_explicit_migration_rebuilds_stopped_worker_on_same_image_and_starts(self):
-        fake = self.fixture
-        fake.mounted = fake.running = fake.connected = False
-        fake.image = IMAGE
-        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
-        self.assertEqual(fake.actions, ["rebuild", "start"])
-
-    def test_migration_resumes_after_rebuild_when_start_was_interrupted(self):
-        fake = self.fixture
-        fake.container, fake.image, fake.running, fake.connected = NEW, IMAGE, False, False
-        self.assertEqual(self.converge(apply=True, migrating=True), (NEW, BOX_ID, MACHINE))
-        self.assertEqual(fake.actions, ["start"])
 
     def test_recover_stopped_worker_requires_own_home_and_enrollment(self):
         fake = self.fixture
@@ -429,6 +435,46 @@ class BoxTest(unittest.TestCase):
         fake.mounted = True
         self.assertEqual(self.converge(recovering=True, apply=True), (NEW, BOX_ID, MACHINE))
         self.assertEqual(fake.actions, ["start"])
+
+    def test_installation_and_home_labels_gate_rebuild_and_recovery(self):
+        fake = self.fixture
+        cases = (
+            ({"install": "foreign", "volume_install": "foreign"}, "does not belong"),
+            ({"install_reply": {}}, "Invalid live BB Box installation ID"),
+            ({"install_reply": {"installId": 42}}, "Invalid live BB Box installation ID"),
+            ({"install_reply": {"installId": "invalid/path"}}, "Invalid live BB Box installation ID"),
+            ({"install_reply": subprocess.CompletedProcess([], 1, SECRET, SECRET)}, "installation ID failed"),
+            ({"worker_box": "other"}, "container identity"),
+            ({"volume_box": "other"}, "ownership labels"),
+            ({"home_label": "false"}, "ownership labels"),
+            ({"machine": "other"}, "machine ID changed"),
+        )
+        for running in (True, False):
+            fake.running = fake.connected = running
+            fake.image = OLD_IMAGE if running else IMAGE
+            for changes, error in cases:
+                with self.subTest(running=running, changes=changes), patch.multiple(fake, **changes):
+                    self.assert_blocked(error, apply=True, recovering=not running)
+                    self.assertEqual(fake.actions, [])
+
+    def test_only_an_uncovered_own_writable_home_volume_qualifies(self):
+        fake = self.fixture
+        for changes, error in (
+            ({"mounted": False}, "home is in its container"),
+            ({"extra_mounts": [fake.home_mount]}, "own writable BB Box volume"),
+            ({"home_mount": dict(fake.home_mount, Type="bind")}, "own writable BB Box volume"),
+            ({"home_mount": dict(fake.home_mount, RW=False)}, "own writable BB Box volume"),
+            ({"home_mount": dict(fake.home_mount, Name="foreign-home")}, "own writable BB Box volume"),
+            ({"extra_mounts": [{"Destination": "/home"}]}, "own writable BB Box volume"),
+            ({"extra_mounts": [{"Destination": "/home/box/./cache"}]}, "own writable BB Box volume"),
+            ({"host_config": dict(fake.host_config, Tmpfs={"/home/box/cache": ""})},
+             "temporary filesystem overlaps"),
+        ):
+            with self.subTest(changes=changes), patch.multiple(fake, **changes):
+                self.assert_blocked(error, apply=True)
+                self.assertEqual(fake.actions, [])
+        fake.extra_mounts = [{"Destination": "/home/box-tools"}]
+        self.assertEqual(self.converge(apply=True), (NEW, BOX_ID, MACHINE))
 
     def test_size_drift_plan_status_and_idempotent_resize(self):
         fake = self.fixture

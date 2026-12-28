@@ -11,13 +11,13 @@ Commands below run in Bash on the Linux host from the project root unless marked
 
 ## Managed SSH path
 
-On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
+On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
 
 Complete step 1 below, deploy over SSH, then pair your client in step 4. Skip the manual installation commands in steps 2, 3, 5 and 6. Use the [worker lookup](#identify-the-worker) before following the agent guide.
 
 ## Manual Compose legacy path
 
-Manual Compose is retained for existing installations and experiments. It does not provide reviewed release coordination, drift reporting, guarded migration or interruption recovery. Follow the steps below only when accepting those operational limits.
+Manual Compose is retained for existing installations and experiments. It does not provide reviewed release coordination, drift reporting or interruption recovery. Follow the steps below only when accepting those operational limits.
 
 ## 1. Check the host
 
@@ -98,12 +98,12 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 ## 5. Install and configure BB Box
 
-The reference build used a [specific fork revision](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2). We chose this revision because it lets the controller pass named AppArmor and file-based seccomp policies to Docker when creating the worker. If you choose another version, check that it supports both fields in [the example configuration](box.example.json) before creating the machine.
+Use the [reviewed upstream BB Box v0.6.1 commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413). It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. On an existing installation, check both source fields before installing or changing anything. See [the source check](operations.md#existing-bb-box-source).
 
 Review the plugin source before installation. BB 0.52.0 cannot replace an installed commit-pinned plugin in place. An existing `fef0235` installation can continue operating with its original worker. Removing the plugin loses state.
 
 ```sh
-docker exec -it bb bb plugin install git:https://github.com/dimiboi/bb-box.git@35585411761f25219d5031abb72f880705bbaea2
+docker exec -it bb bb plugin install git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413
 docker exec bb bb box backend list
 docker exec -i bb sh -ec 'umask 077; cat > /tmp/box.example.json' < docs/box.example.json
 docker exec bb bb box config check /tmp/box.example.json
@@ -120,7 +120,7 @@ The example points at `/etc/bb-box/browser-seccomp.json` inside the controller a
 
 ### Build the Linux image
 
-If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/dimiboi/bb-box/blob/35585411761f25219d5031abb72f880705bbaea2/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
+If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/ahkohd/bb-box/blob/6f4e3ff86e853e7d385956ea6c1a3bce7885d413/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
 
 ```sh
 docker exec bb bb box images build docker/bbbox/linux:1 --pinned

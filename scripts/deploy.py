@@ -65,13 +65,13 @@ def payload(action, root, revision, *extra):
     encoded = base64.b64encode(app.getvalue()).decode()
     launcher = git("show", revision + ":scripts/ssh.py").decode()
     command = shlex.join(["python3", "-I", "-c", launcher, encoded, action, root, revision, *extra])
-    return command, release(revision) if action in ("plan", "deploy", "migrate-worker") else b""
+    return command, release(revision) if action in ("plan", "deploy") else b""
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover",
-                                           "migrate-worker", "backup", "restore"))
+                                           "backup", "restore"))
     parser.add_argument("argument", nargs="?")
     parser.add_argument("--images", action="store_true",
                         help="include compressed service image archives in a backup")
@@ -92,7 +92,7 @@ def main():
         raise SystemExit(f"{action} does not take an argument")
     os.chdir(Path(__file__).resolve().parents[1])
     host, root = target(Path(".deploy.env"))
-    if action in ("plan", "deploy", "migrate-worker") and git("status", "--porcelain", "--untracked-files=all"):
+    if action in ("plan", "deploy") and git("status", "--porcelain", "--untracked-files=all"):
         raise SystemExit("Commit or set aside local changes first. Only committed files are deployed.")
 
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()

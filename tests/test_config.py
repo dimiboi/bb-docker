@@ -95,19 +95,25 @@ class ComposeConfigTests(OfflineTest):
     def mount(service, target):
         return next(volume for volume in service["volumes"] if volume["target"] == target)
 
-    def test_recovery_of_retained_worker_requires_verified_mount(self):
+    def test_recovery_of_retained_worker_requires_recovery_interface(self):
         class Retained:
-            def converge(self, migrating=False):
+            def converge(self):
                 pass
 
-        item = {"State": {"Running": False}, "Mounts": []}
+        class Managed:
+            def converge(self, recovering=False):
+                pass
+
+        item = {"State": {"Running": False}}
         with patch.object(host, "inspect", return_value=item):
-            with self.assertRaisesRegex(SystemExit, "mounted home"):
-                host.recovery_options(Retained(), BOX_ID, BOX, "machine")
-            item["Mounts"].append(dict(Destination="/home/box", Type="volume",
-                                       Name=f"bbbox-{BOX}-home", RW=True))
-            self.assertEqual(host.recovery_options(Retained(), BOX_ID, BOX, "machine"),
-                             {"migrating": True})
+            with self.assertRaisesRegex(SystemExit, "manual review"):
+                host.recovery_options(Retained(), BOX_ID, "machine")
+            with self.assertRaisesRegex(SystemExit, "manual review"):
+                host.recovery_options(Managed(), BOX_ID, "")
+            self.assertEqual(host.recovery_options(Managed(), BOX_ID, "machine"),
+                             {"recovering": True})
+            item["State"]["Running"] = True
+            self.assertEqual(host.recovery_options(Retained(), BOX_ID, "machine"), {})
 
     def test_engine_and_loader_drift_in_status_and_plan(self):
         # Exercise the host decision with Docker inventory and Compose rendering
@@ -418,7 +424,11 @@ if operation == 'ps':
 elif operation == 'inspect':
     target = args[-1]
     if target == 'bb-security':
-        print('healthy')
+        print(os.environ['TEST_LOADER_HEALTH'])
+    elif target == 'bb-engine-policy' and os.environ.get('TEST_ENGINE_LOADER'):
+        print(os.environ['TEST_ENGINE_LOADER'])
+    elif target == 'bb-engine' and os.environ.get('TEST_ENGINE'):
+        print(os.environ['TEST_ENGINE'])
     elif target == os.environ['TEST_BOX_ID']:
         print('|'.join((target, os.environ['TEST_STATUS'],
                        json.dumps([os.environ['TEST_PROFILE']]), os.environ['TEST_ERROR'])))
@@ -429,7 +439,7 @@ elif operation != 'start':
 """)
 
     def recover(self, *, box=BOX, status="exited", profile="apparmor=bb-box-nested-v1",
-                error=PROFILE_ERROR, ambiguous=False):
+                error=PROFILE_ERROR, ambiguous=False, loader="healthy", engine="", engine_loader=""):
         self.log.unlink(missing_ok=True)
         boxes = [
             (f"/bbbox-{BOX}-0123abcd", BOX, BOX_ID),
@@ -442,22 +452,46 @@ elif operation != 'start':
         env = dict(self.env, BB_BOX_ID=box, BB_RECOVERY_WAIT_SECONDS="1",
                    DOCKER_CLI=str(self.bin / "docker"), TEST_BOXES=json.dumps(boxes),
                    TEST_BOX_ID=BOX_ID, TEST_STATUS=status, TEST_PROFILE=profile,
-                   TEST_ERROR=error)
+                   TEST_ERROR=error, TEST_LOADER_HEALTH=loader, TEST_ENGINE=engine,
+                   TEST_ENGINE_LOADER=engine_loader)
         result = self.run_command([
             "/bin/sh", ROOT / "security/recover.sh", "/bin/sh", "-c", "echo controller",
         ], env=env)
         self.assert_ok(result)
         self.assertEqual(result.stdout.strip(), "controller")
-        return [args[1:] for args in self.commands("docker") if args[0] == "start"]
+        calls = self.commands("docker")
+        starts = [i for i, args in enumerate(calls) if args[0] == "start"]
+        for i in starts:
+            required_loader = "bb-engine-policy" if calls[i][-1] == OTHER_ID else "bb-security"
+            self.assertTrue(any(args[-1] == required_loader and args[0] == "inspect"
+                                for args in calls[:i]))
+        return [calls[i][1:] for i in starts]
 
     def test_only_selected_box_with_missing_profile_is_retried(self):
         self.assertEqual(self.recover(), [[BOX_ID]])
         for options in (
             {"box": ""}, {"box": "test.*"}, {"box": "unknown-box"}, {"ambiguous": True},
             {"status": "running"}, {"profile": "apparmor=unconfined"}, {"error": "OOM"},
+            {"error": ""}, {"error": "unable to apply apparmor profile: permission denied"},
+            {"error": "mount: no such file or directory"}, {"loader": "starting"},
         ):
             with self.subTest(**options):
                 self.assertEqual(self.recover(**options), [])
+
+    def test_engine_retry_requires_the_owned_healthy_loader_and_missing_profile(self):
+        loader = "bb-engine|policy|healthy"
+        engine = f"{OTHER_ID}|bb-engine|engine|exited|bb-rootless-v1|"
+        self.assertEqual(self.recover(box="", engine=engine + PROFILE_ERROR, engine_loader=loader),
+                         [[OTHER_ID]])
+        for data, health in (
+            (engine, loader),
+            (engine + "OOM", loader),
+            (engine.replace("|exited|", "|running|") + PROFILE_ERROR, loader),
+            (engine.replace("|engine|", "|other|") + PROFILE_ERROR, loader),
+            (engine + PROFILE_ERROR, "another-project|policy|healthy"),
+        ):
+            with self.subTest(engine=data, health=health):
+                self.assertEqual(self.recover(box="", engine=data, engine_loader=health), [])
 
 
 class FirewallTests(OfflineTest):

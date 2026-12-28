@@ -38,7 +38,7 @@ flowchart TB
     Worker --> Model["Cloud or self-hosted model"]
 ```
 
-The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The [BB Box](https://github.com/ahkohd/bb-box) plugin in the controller asks the host Docker daemon to create the worker as a sibling container. The worker appears in `docker ps` and in BB's machine list, outside Compose. Installation pins a [BB Box fork](https://github.com/dimiboi/bb-box/commit/35585411761f25219d5031abb72f880705bbaea2) that passes the named AppArmor profile and seccomp file to Docker.
+The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The [BB Box](https://github.com/ahkohd/bb-box) plugin in the controller asks the host Docker daemon to create the worker as a sibling container. The worker appears in `docker ps` and in BB's machine list, outside Compose. Installation pins [upstream BB Box v0.6.1](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413) that passes the named AppArmor profile and seccomp file to Docker.
 
 Select the self-hosted server in your BB client so threads live on the controller. A thread hosted on your laptop stops when the laptop sleeps, even if the worker runs every command. Agents also need a reachable model, either a cloud provider or a [separate inference host](docs/agents.md#local-inference-with-pi), and work can pause for your approval. If your laptop serves the model, inference stops when it sleeps.
 
@@ -56,7 +56,7 @@ Select the self-hosted server in your BB client so threads live on the controlle
 3. [Configure the agents](docs/agents.md): sign in and verify the sandbox policies.
 4. Optionally, [add the development engine](docs/development-engine.md) for agents that build images or run containers.
 
-Existing installations keep their worker unmanaged until you opt in. If you have the older BB Box plugin, read the [upgrade limitation](docs/operations.md#worker-home-migration) first.
+Existing installations keep their worker unmanaged until you opt in. Review the [required BB Box source and home checks](docs/operations.md#existing-bb-box-source) before adopting a worker.
 
 ## Everyday commands
 
@@ -68,7 +68,6 @@ Existing installations keep their worker unmanaged until you opt in. If you have
 | `just deploy` | Deploys the committed `HEAD` over SSH. |
 | `just status` | Shows the current release and service health. |
 | `just recover` | Repair a failed upgrade by reapplying the last verified release. |
-| `just migrate-worker` | Back up and migrate a compatible legacy worker before rebuilding it. |
 | `just backup` | Create and verify a narrowed state backup on the host (images skipped by default). |
 | `just backup-images` | Create a backup including compressed service image archives. |
 | `just restore <backup-id>` | Restore a verified backup. A full restore discards later changes outside preserved excluded worker paths. |
@@ -116,7 +115,7 @@ docs/                Guides
 
 ## Status
 
-**Existing installations** keep their original worker management by default. BB 0.52.0 cannot switch an installed Git plugin to another pinned commit in place. If you have the older `fef0235` pin, keep it installed. Removal deletes plugin state. Read the [migration limits](docs/operations.md#worker-home-migration) before opting in.
+**Existing installations** keep their original worker management by default. Managed deployment reuses an exact upstream pin. BB 0.52.0 cannot switch an existing Git pin in place while preserving plugin state. Keep incompatible installations intact and follow the [source and recovery checks](docs/operations.md#existing-bb-box-source) before opting in.
 
 The earlier personal reference installation runs on amd64 with Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. Fresh installation and cold boot were also tested in a Debian 12 ARM64 VM. Docker Desktop and host OS upgrades are untested.
 

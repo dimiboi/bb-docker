@@ -1,13 +1,8 @@
-"""Shared verification primitives for stopped-home and backup tar archives."""
+"""Shared verification primitives for backup tar archives."""
 
 import gzip
 import hashlib
 import tarfile
-
-
-HOME = "/home/box"
-OPEN_SPEC_LINKS = (".npm-global/bin/openspec", ".local/bin/openspec")
-QUARANTINE_SUFFIX = ".bbbox-legacy"
 
 
 def _require(ok, message):
@@ -107,13 +102,12 @@ def _read_archive(file, require_root=True):
     return entries, anchors
 
 
-def _manifest(entries, anchors, moves):
+def _manifest(entries, anchors):
     """Describe the filesystem independently of tar ordering and hard-link anchors."""
     canonical = {}
     for path, anchor in anchors.items():
-        mapped = moves.get(path, path)
-        canonical[anchor] = min(canonical.get(anchor, mapped), mapped)
-    return {moves.get(path, path): (*entry, canonical[anchors[path]])
+        canonical[anchor] = min(canonical.get(anchor, path), path)
+    return {path: (*entry, canonical[anchors[path]])
             for path, entry in entries.items()}
 
 
@@ -134,20 +128,3 @@ def _matches_restore(expected, actual):
         if restored != (kind, metadata, payload, with_flag, anchor):
             return False
     return True
-
-
-def _summaries(file, open_spec_links=OPEN_SPEC_LINKS):
-    entries, anchors = _read_archive(file)
-    moves = {}
-    for path in open_spec_links:
-        parent = path.rpartition("/")[0]
-        for directory in (parent, parent.rpartition("/")[0]):
-            _require(directory not in entries or entries[directory][0] != tarfile.SYMTYPE,
-                     "An OpenSpec search directory is a symlink. Resolve that directory layout "
-                     "privately on the original worker before retrying migration.")
-        if path in entries and entries[path][0] == tarfile.SYMTYPE:
-            destination = path + QUARANTINE_SUFFIX
-            _require(destination not in entries, "An OpenSpec quarantine path is already occupied.")
-            moves[path] = destination
-    expected = _manifest(entries, anchors, moves)
-    return entries, anchors, expected, tuple(moves)

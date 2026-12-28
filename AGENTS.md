@@ -101,9 +101,11 @@ See [Claude Goals](docs/agents.md#claude-goals).
 
 ## Before replacing a worker
 
-Verify that the pinned BB Box version supports `home-volume` and that the
-existing home is actually on the box's own volume. Enabling the setting
-alone does not migrate files. If the home is still in the writable layer,
-back it up, migrate it and verify ownership, permissions and contents before
-rebuilding. Use BB Box's rebuild operation and keep the deployment checks
-for active or queued work, worker identity and sandbox enforcement.
+Verify that the pinned upstream BB Box supports `home-volume`. Check the
+live installation ID, the worker and volume labels, enrollment and all
+mounts overlapping `/home/box`. Require the box's own writable volume.
+If the home is still in the writable layer or an earlier copy is
+unfinished, preserve the original worker and saved state. Back up its
+files separately and stop for manual review. Use BB Box's rebuild
+operation and keep the deployment checks for active or queued work,
+worker identity and sandbox enforcement.

@@ -7,15 +7,15 @@ if [[ $# != 1 || -z ${1:-} || $1 == -* ]]; then
     exit 2
 fi
 tag=$1
-box_revision=35585411761f25219d5031abb72f880705bbaea2
-box_sha256=41840fdb72f9d0783da018fe3b8a373efa2c29adc92bca81a48cd8d7d6a4c573
+box_revision=6f4e3ff86e853e7d385956ea6c1a3bce7885d413
+box_sha256=413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 context=$scratch/context
 mkdir -p "$context/worker"
 curl --fail --silent --show-error --location --retry 3 \
-    "https://codeload.github.com/dimiboi/bb-box/tar.gz/$box_revision" -o "$scratch/bb-box.tar.gz"
+    "https://codeload.github.com/ahkohd/bb-box/tar.gz/$box_revision" -o "$scratch/bb-box.tar.gz"
 actual=$(sha256sum "$scratch/bb-box.tar.gz")
 if [[ ${actual%% *} != "$box_sha256" ]]; then
     echo "BB Box source archive did not match the pinned SHA-256" >&2

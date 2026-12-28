@@ -16,6 +16,11 @@ import types
 import unittest
 from unittest.mock import patch
 
+# The fake tools below also run this file directly in a minimal environment.
+if __name__ != "__main__":
+    from scripts import box, host
+    from test_box import BOX_ID, IMAGE, INSTALL, MACHINE, NEW, OLD, OLD_IMAGE, VOLUME, Fixture
+
 
 REPO = Path(__file__).resolve().parents[1]
 FIRST, SECOND, THIRD = ("a" * 40, "b" * 40, "c" * 40)
@@ -647,6 +652,253 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(self.state(), state)
         self.assertEqual(self.pointer("current"), FIRST)
         self.assertFalse((self.host / "releases" / SECOND).exists())
+
+    def test_retired_worker_action_is_rejected_at_client_and_host_boundaries(self):
+        self.run_action("migrate-worker", error="invalid choice")
+        with self.assertRaisesRegex(SystemExit, "^Invalid action or revision$"):
+            host.main("migrate-worker", str(self.host), FIRST)
+        self.assertEqual(self.state()["actions"], [])
+        self.assertFalse((self.host / "releases").exists())
+
+
+class UpstreamTransitionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(scratch).resolve()
+        self.releases = self.root / "releases"
+        self.releases.mkdir()
+        (self.root / "data").mkdir()
+        self.fork = self.releases / FIRST
+        self.copy_release(self.fork)
+        path = self.fork / "scripts/box.py"
+        path.write_text(path.read_text().replace(box.REPO, "https://github.com/dimiboi/bb-box.git")
+                        .replace(box.PIN, "35585411761f25219d5031abb72f880705bbaea2"))
+        desired = json.loads((REPO / "config/box.json").read_text())
+        self.box = Fixture(desired)
+        self.policy = host.browser_profile(REPO)
+        self.box.options = self.box.replacement_options = [f"seccomp={json.dumps(self.policy)}"]
+        self.model = {
+            "bb": {"image": "fixture/bb:1", "environment": {"BB_BOX_ID": BOX_ID}},
+            "setup": {"image": "fixture/bb:1"},
+            "bb-security": {"image": "fixture/loader:1"},
+            "policy": {"image": "fixture/policy:1"},
+            "engine": {"image": "fixture/engine:1", "environment": {"EXTRA_BLOCKED_CIDRS": ""}},
+        }
+        self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
+                     for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
+        self.bb_env = self.root / "bb.env"
+        self.bb_env.touch(mode=0o600)
+        self.tags = {self.model[s]["image"]: item["Image"] for s, item in self.live.items()}
+        self.events = []
+        self.output = self.enterContext(patch("sys.stdout", new=io.StringIO()))
+        self.save_release(FIRST)
+        (self.root / "current").symlink_to("releases/" + FIRST)
+        self.enterContext(patch.dict(os.environ))
+        self.enterContext(patch.object(box.subprocess, "run", new=self.run_box))
+        self.enterContext(patch.object(box.time, "sleep"))
+        self.enterContext(patch.multiple(
+            host, environment=lambda _: {"bb-engine": os.devnull, "bb": self.bb_env}, docker=self.docker,
+            command=self.command, inventory=lambda *a, **kw: self.live,
+            worker_id=self.worker_id, bridge=lambda: "network", engine_volume=lambda *a: None,
+            check_state=lambda *a: None, check_codex=self.check_codex,
+            converge_controller=lambda *a, **kw: False, _wait_box_cli=lambda: None,
+            recovery_matches=lambda _: True, check_auth=lambda: None, verify=lambda *a: None,
+            firewall_policy=lambda *a: "firewall", check_engine_policies=lambda *a: None,
+            inputs=lambda *a, **kw: {s: "input" for s in self.live},
+            worker_inputs=lambda src: "d" * 64 if (src / "fork-fixture").exists() else "e" * 64,
+            unpack=self.copy_release, limit_mismatch=lambda *a: False,
+            runtime_mismatch=lambda *a: None, idle=lambda: self.events.append(("idle",)),
+            _create_backup=lambda *a, **kw: self.events.append(("backup",)) or "verified"))
+
+    def copy_release(self, destination):
+        for name in ("scripts", "config", "security"):
+            shutil.copytree(REPO / name, destination / name, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def save_release(self, revision):
+        src = self.releases / revision
+        if revision == FIRST:
+            (src / "fork-fixture").touch()
+        key = ("d" if revision == FIRST else "e") * 64
+        tag = "bb-deploy/worker:" + key
+        image = OLD_IMAGE if revision == FIRST else IMAGE
+        self.tags[tag] = image
+        record = self.releases / (revision + ".json")
+        record.write_text(json.dumps(dict(
+            archive=host.digest(host.files(src)), network="network", box=BOX_ID, firewall="firewall",
+            previous=None if revision == FIRST else FIRST, inputs={s: "input" for s in self.live},
+            images={s: item["Image"] for s, item in self.live.items()},
+            worker=dict(inputs=key, image=image, tag=tag, machine=MACHINE))))
+        record.chmod(0o600)
+
+    def run_box(self, args, **kwargs):
+        if args[:4] == ("docker", "exec", "bb", "bb"):
+            self.assertTrue(self.live["bb"]["State"]["Running"])
+        count = len(self.box.actions)
+        result = self.box.run(args, **kwargs)
+        self.events.extend(("box", action) for action in self.box.actions[count:])
+        return result
+
+    def worker_id(self, *, allow_stopped=False):
+        host.require(allow_stopped or self.box.running, "Managed BB Box worker is stopped")
+        return self.box.container, BOX_ID
+
+    def check_codex(self, *args, **kwargs):
+        self.assertTrue(self.live["bb"]["State"]["Running"])
+
+    def docker(self, *args, **kwargs):
+        if args[:2] == ("compose", "version"):
+            return ""
+        if args == ("inspect", self.box.container):
+            return json.dumps(self.box.dispatch(("docker", *args), None))
+        if args[0] == "compose":
+            if "config" in args:
+                group = ("policy", "engine") if args[2] == "bb-engine" else ("bb-security", "bb", "setup")
+                return json.dumps({"services": {s: self.model[s] for s in group},
+                                   "volumes": {"data": {"name": "bb-engine_data"}}})
+            self.assertIn("up", args)
+            name = args[-1]
+            self.events.append(("up", name))
+            self.live[name] = {"Id": name + "-restored", "Image": self.tags[self.model[name]["image"]],
+                               "State": {"Running": True}}
+            return ""
+        if args[:2] == ("image", "inspect"):
+            return self.tags[args[-1]]
+        if args[:2] == ("image", "tag"):
+            self.events.append(args)
+            self.tags[args[-1]] = args[-2]
+            return ""
+        if args[-1] == "/etc/bb-box/browser-seccomp.json":
+            return json.dumps(self.policy)
+        raise AssertionError(args)
+
+    def command(self, *args, **kwargs):
+        if args == (sys.executable, "-I", "generate.py"):
+            return ""
+        self.assertEqual(args[:2], ("bash", "worker/build.sh"))
+        self.events.append(("build",))
+        self.box.tag = args[-1]
+        self.tags[self.box.tag] = IMAGE
+
+    def deploy(self, action):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            host.deploy(self.root, action, SECOND, Path(tmp))
+
+    def test_existing_upstream_worker_on_fork_release_is_rebuilt_guardedly(self):
+        self.deploy("plan")
+        self.assertIn("compare the BB Box worker image after the build", self.output.getvalue())
+        self.assertEqual(self.box.container, OLD)
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(self.events, [])
+        self.assertFalse((self.releases / SECOND).exists())
+        self.deploy("deploy")
+        self.assertEqual(self.box.actions, ["config", "rebuild"])
+        self.assertLess(self.events.index(("backup",)), self.events.index(("box", "rebuild")))
+        self.assertIn(("idle",), self.events[self.events.index(("backup",)):])
+        worker = box._inspect_worker(NEW, BOX_ID)
+        self.assertEqual((worker.install, worker.home, worker.image, worker.rebuilt_from),
+                         (INSTALL, VOLUME, IMAGE, OLD))
+        self.assertEqual(self.box.machine, MACHINE)
+        self.assertEqual(self.box.pin, box.SOURCE)
+        self.assertEqual((self.root / "current").readlink().name, SECOND)
+        self.assertEqual((self.root / "previous").readlink().name, FIRST)
+        published = host._release_metadata(self.releases, SECOND)
+        self.assertEqual(published["bbBoxSource"], {"origin": box.REPO, "commit": box.PIN})
+        self.assertNotIn("bbBoxSource", host._release_metadata(self.releases, FIRST))
+        self.events.clear()
+        self.deploy("deploy")
+        self.assertEqual(set(self.events), {("idle",)})
+        self.assertEqual(self.box.actions, ["config", "rebuild"])
+
+    def test_unverified_candidate_cannot_publish_its_source(self):
+        self.box.fail_rebuild = True
+        with self.assertRaisesRegex(RuntimeError, "Rebuild BB Box machine failed"):
+            self.deploy("deploy")
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertIsNone(host.pointer(self.root, "previous"))
+        self.assertFalse((self.releases / (SECOND + ".json")).exists())
+
+    def test_recover_refuses_retained_fork_before_publication(self):
+        self.assert_refuses_fork("recover", FIRST)
+
+    def test_explicit_adoption_preserves_unfinished_home_copy(self):
+        record = self.releases / (FIRST + ".json")
+        metadata = json.loads(record.read_text())
+        del metadata["worker"]
+        record.write_text(json.dumps(metadata))
+        receipt = self.root / "migrations" / BOX_ID / "receipt.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_bytes(b"private bytes which the deployer must not parse")
+        self.deploy("plan")
+        self.assertEqual(self.box.actions, [])
+        self.bb_env.write_text("BB_MANAGE_WORKER=1\n")
+        for action in ("plan", "deploy"):
+            with self.subTest(action=action), self.assertRaisesRegex(SystemExit, "manual review"):
+                self.deploy(action)
+        self.assertEqual(receipt.read_bytes(), b"private bytes which the deployer must not parse")
+        self.assertEqual(self.box.container, OLD)
+        self.assertEqual(self.events, [])
+        receipt.unlink()
+        self.deploy("deploy")
+        self.assertEqual(self.box.machine, MACHINE)
+        self.assertEqual(self.box.actions, ["config", "rebuild"])
+
+    def test_managed_recovery_starts_same_worker_without_migration(self):
+        self.deploy("deploy")
+        self.events.clear()
+        self.box.actions.clear()
+        self.box.running = self.box.connected = False
+        self.deploy("recover")
+        self.assertEqual(self.box.actions, ["start"])
+        self.assertEqual((self.box.container, self.box.image, self.box.machine),
+                         (NEW, IMAGE, MACHINE))
+        self.assertTrue(self.box.running)
+
+    def test_rollback_refuses_retained_fork_after_publication(self):
+        self.copy_release(self.releases / SECOND)
+        for service in self.live:
+            self.live[service]["Image"] = "sha256:" + "7" * 64
+        self.save_release(SECOND)
+        current = self.root / "current"
+        current.unlink()
+        current.symlink_to("releases/" + SECOND)
+        (self.root / "previous").symlink_to("releases/" + FIRST)
+        self.box.image = IMAGE
+        self.assert_refuses_fork("rollback", SECOND)
+
+    def assert_refuses_fork(self, action, current):
+        for offline in (False, True):
+            with self.subTest(offline=offline):
+                self.box.running = not offline
+                for item in self.live.values():
+                    item["State"]["Running"] = not offline
+                before = json.loads(json.dumps(self.live))
+                tags = self.tags.copy()
+                self.events.clear()
+                with self.assertRaisesRegex(RuntimeError, "differs from the pin"):
+                    self.deploy(action)
+                if offline:
+                    for service in ("bb-security", "bb"):
+                        self.assertIn(("up", service), self.events)
+                        self.assertIn(f"Recreated {service} for offline controller recovery",
+                                      self.output.getvalue())
+                        self.assertTrue(self.live[service]["State"]["Running"])
+                    self.assertEqual([event[1] for event in self.events if event[0] == "up"],
+                                     ["bb-security", "bb"])
+                    self.assertEqual(len([event for event in self.events if event[0] == "image"]), 4)
+                else:
+                    self.assertEqual(self.events, [])
+                    self.assertEqual(self.live, before)
+                for service in ("policy", "engine"):
+                    self.assertEqual(self.live[service], before[service])
+                    self.assertEqual(self.tags[self.model[service]["image"]], tags[self.model[service]["image"]])
+                    self.assertFalse(any(tag.startswith("bb-deploy/" + service + ":")
+                                         for tag in self.tags))
+                self.assertEqual(self.box.actions, [])
+                self.assertEqual(self.box.running, not offline)
+                self.assertEqual(self.box.container, OLD)
+                self.assertEqual(self.box.pin, box.SOURCE)
+                self.assertEqual((self.root / "current").readlink().name, current)
+                self.assertEqual(host.pointer(self.root, "previous"), FIRST if current == SECOND else None)
 
 
 class ManagedBuildOrderTests(unittest.TestCase):

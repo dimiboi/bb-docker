@@ -302,10 +302,9 @@ class CodexPolicyTests(unittest.TestCase):
         with patch.object(self.host, "inspect", return_value=item), patch.object(
                 self.host, "docker", return_value=json.dumps(self.live)) as docker, patch.object(
                 self.host.subprocess, "run") as copy:
-            self.host.check_codex(self.target, "worker", "example", replacement_image=image, migrating=True)
             item["Mounts"] = [{"Destination": "/home/box", "Type": "volume", "Name": "bbbox-example-home"}]
             self.host.check_codex(self.target, "worker", "example", replacement_image="sha256:" + "b" * 64)
-            self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"] * 2)
+            self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"])
             copy.assert_not_called()
 
     def test_restore_refuses_stopped_policy_drift_before_compose(self):

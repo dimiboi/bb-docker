@@ -1,17 +1,13 @@
 """Offline checks for the test VM's targeting and cleanup boundaries."""
 import hashlib
-from inspect import signature
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import call, patch
 
-from scripts.host import release_module
 from vm import check_claude, codex, run, suites
 
 
@@ -256,27 +252,25 @@ class VMTests(unittest.TestCase):
         self.assertTrue(lima.call_args.args[2].startswith("bb-e2e-"))
 
     @patch("vm.run.full_lifecycle")
-    @patch("vm.run.migrate_legacy_worker")
     @patch("vm.run.lifecycle")
     @patch("vm.run.VM", autospec=True)
-    def test_suites_use_distinct_provisioning_and_lifecycles(self, vm_factory, fast, migrate, full):
+    def test_suites_use_distinct_provisioning_and_lifecycles(self, vm_factory, fast, full):
         guest = vm_factory.return_value
         guest.directory = run.HOME / "unused"
+        guest.name = "disposable-test-guest"
         revision = "a" * 40
         run.e2e(revision)
         run.e2e(revision, full=True)
-        fast_guest, legacy_guest, full_guest = vm_factory.call_args_list
+        fast_guest, full_guest = vm_factory.call_args_list
         self.assertRegex(fast_guest.args[0], r"^bb-e2e-[0-9a-f]{8}$")
-        self.assertRegex(legacy_guest.args[0], r"^bb-e2e-[0-9a-f]{8}$")
         self.assertRegex(full_guest.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
         self.assertEqual(guest.script.call_args_list,
-                         [call("provision", "fast"), call("provision", "fast"), call("provision", "full")])
+                         [call("provision", "fast"), call("provision", "full")])
         guest.test.assert_called_once_with(revision)
         fast.assert_called_once_with(guest, revision)
-        migrate.assert_called_once_with(guest, revision)
         full.assert_called_once_with(guest, revision)
         self.assertEqual(guest.stop.call_args_list,
-                         [call(destroy=True), call(destroy=True), call(destroy=True)])
+                         [call(destroy=True), call(destroy=True)])
 
     @patch("vm.run.git", return_value=b"echo committed worker checks")
     @patch.object(run.VM, "worker", return_value="b" * 64)
@@ -311,41 +305,52 @@ class VMTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     codex.check_isolation(container, profile)
 
-    def test_migration_wrappers_interrupt_only_after_original_operation(self):
-        root = self.vm.directory
-        scripts = root / "scripts"
-        scripts.mkdir()
-        for module, fixture in (("migrate", "after_receipt"), ("box", "after_replacement")):
-            shutil.copyfile(run.HERE.parent / "scripts" / f"{module}.py",
-                            scripts / f"{module}.original.py")
-            shutil.copyfile(run.HERE / "fixtures" / f"{fixture}.py", scripts / f"{module}.py")
-        with patch.object(sys, "dont_write_bytecode", True):
-            migrate = release_module(root, "migrate")
-            box = release_module(root, "box")
+    @patch.object(run.VM, "ssh")
+    def test_verify_box_source_refuses_responsive_plugin_from_another_source(self, ssh):
+        pin, origin = run.PIN, run.ORIGIN
+        source = {"requested": f"git:{origin}@{pin}", "resolved": f"{origin}@{pin} ({pin[:12]})"}
+        ssh.return_value.stdout = json.dumps(source).encode()
+        self.vm.verify_box_source()
+        ssh.assert_called_once_with("docker exec bb bb plugin source bb-box --json", capture=True)
+        for changes in (
+            {"requested": f"git:https://github.com/dimiboi/bb-box.git@{pin}"},
+            {"requested": f"git:{origin}@v0.6.1"},
+            {"resolved": f"{origin}@{'a' * 40} ({'a' * 12})"},
+            {"resolved": None},
+        ):
+            with self.subTest(changes=changes):
+                ssh.return_value.stdout = json.dumps({**source, **changes}).encode()
+                with self.assertRaisesRegex(SystemExit, "reviewed upstream pin"):
+                    self.vm.verify_box_source()
 
-        receipt = root / "migrations" / "box" / "receipt.json"
-        receipt.parent.mkdir(parents=True)
-
-        def copy_home(*args):
-            receipt.touch()
-
-        with patch.object(migrate.original, "prepare", side_effect=copy_home) as prepare:
-            with self.assertRaisesRegex(RuntimeError, "after migration receipt"):
-                migrate.prepare(root, "worker", "box", "image", "machine")
-            self.assertTrue(receipt.is_file())
-            migrate.prepare(root, "worker", "box", "image", "machine")
-            self.assertEqual(prepare.call_count, 2)
-        self.assertIs(migrate.verify_resume, migrate.original.verify_resume)
-
-        args = (root, "tag", "image", "worker", "box", "machine")
-        self.assertEqual(signature(box.converge), signature(box.original.converge))
-        with patch.object(box.original, "converge", return_value=("new", "box", "machine")) as converge:
-            self.assertEqual(box.converge(*args, apply=True), converge.return_value)
-            with self.assertRaisesRegex(RuntimeError, "after migration replacement"):
-                box.converge(*args, apply=True, migrating=True)
-            converge.assert_called_with(*args, apply=True, migrating=True)
-            self.assertEqual(box.converge(root, "tag", "image", "new", "box", "machine",
-                                          apply=True, migrating=True), converge.return_value)
+    @patch("vm.run.cold_boot")
+    @patch("vm.run.refuse_queued_upgrade")
+    @patch("vm.run.fixture_checkout")
+    @patch("vm.run.current_release")
+    @patch("vm.run.worker_state")
+    @patch("vm.run.VM", autospec=True)
+    def test_fast_lifecycle_preserves_worker_through_recovery_rollback_and_boot(
+            self, factory, worker, current, checkout, refuse_queued, boot):
+        vm = factory.return_value
+        revision, upgraded, failed = ("a" * 40, "b" * 40, "c" * 40)
+        controller, new_controller, rolled_back = (dict(bb=value, worker="worker")
+                                                   for value in ("original", "new", "rollback"))
+        vm.ids.side_effect = [controller, new_controller, new_controller, rolled_back]
+        checkout.return_value.__enter__.return_value.side_effect = [upgraded, failed]
+        rejected = subprocess.CompletedProcess([], 1, b"bb build setup", b"docker compose -p failed")
+        vm.deploy.side_effect = [None, rejected, None, None, None, None]
+        run.lifecycle(vm, revision)
+        refuse_queued.assert_called_once_with(vm, revision, upgraded)
+        self.assertEqual(vm.deploy.call_args_list, [
+            call(upgraded), call(failed, capture=True, check=False), call(upgraded, "recover"),
+            call(upgraded, "status"), call(revision, "rollback"), call(revision, "status"),
+        ])
+        vm.ssh.assert_called_once_with("docker stop bb")
+        boot.assert_called_once_with(vm, rolled_back)
+        self.assertEqual(worker.call_count, 5)
+        vm.verify_box_source.assert_called_once_with()
+        self.assertEqual(vm.script.call_args_list,
+                         [call("check", "seed"), call("check", "persist"), call("check")])
 
     def test_codex_denials_require_control_and_check_every_path(self):
         def probe(*paths):
