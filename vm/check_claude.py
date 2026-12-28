@@ -140,13 +140,14 @@ def main(worker, machine, mode="full"):
         if mode == "seed":
             hidden, _, _ = turn(project, "ordinary", options=("--visibility", "hidden"))
             command("docker", "exec", "-i", "bb", "tee", "/tmp/fixture.txt", data=b"fixture-upload")
-            archived, _, _ = turn(project, "ordinary", options=("--file", "/tmp/fixture.txt"))
+            upload = bb("project", "attachment", "upload", project, "--client-file", "/tmp/fixture.txt")
+            archived, _, _ = turn(project, "ordinary")
             bb("thread", "archive", archived)
             storage = "/home/box/.bb-machines/bb.local-38886/thread-storage/" + first
             box("mkdir", "-p", storage)
             command("docker", "exec", "-i", "-u", "box", worker, "tee", storage + "/marker",
                     data=b"fixture-storage")
-            Path("/srv/bb/.fixture-threads").write_text(json.dumps([first, hidden, archived]))
+            Path("/srv/bb/.fixture-threads").write_text(json.dumps([first, hidden, archived, upload["path"]]))
             return
         if mode == "full":
             second, blocked_session, blocked_end = turn(project, "blocked")

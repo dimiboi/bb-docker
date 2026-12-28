@@ -44,7 +44,9 @@ def interrupt(vm, revision, point):
     args[4] = base64.b64encode(result.getvalue()).decode()
     failure = vm.ssh(shlex.join(args), source, capture=True, check=False)
     message = b"continuity check failed (upload)" if point == "upload" else ("fixture " + point).encode()
-    require(failure.returncode == 1 and message in failure.stderr, "Expected guest fault at " + point)
+    if failure.returncode != 1 or message not in failure.stderr:
+        # The host program emits only redacted diagnostics.
+        raise SystemExit(f"Expected guest fault at {point}. {failure.stderr.decode()[-300:]}")
 
 
 def read(vm, command):
@@ -135,7 +137,7 @@ def cleanup(vm, revision):
 
 
 def thread_samples(vm):
-    ids = json.loads(read(vm, "cat /srv/bb/.fixture-threads"))
+    *ids, upload = json.loads(read(vm, "cat /srv/bb/.fixture-threads"))
     threads = json.loads(read(vm, "docker exec bb bb thread list --include-archived --include-hidden --json"))
     rows = {row["id"]: row for row in threads}
     normal, hidden, archived = ids
@@ -147,8 +149,10 @@ def thread_samples(vm):
     require(read(vm, f"docker exec -u box {vm.worker()} cat {storage}/marker") == b"fixture-storage",
             "Worker thread storage changed")
     project = rows[archived]["projectId"]
-    vm.ssh(f"docker exec bb find /home/node/.bb/attachments/{project} -type f -exec cat {{}} + "
-           "| grep -qx fixture-upload")
+    vm.ssh(shlex.join(["docker", "exec", "bb", "bb", "project", "attachment", "download",
+                       project, upload, "--client-file", "/tmp/fixture-download"]))
+    require(read(vm, "docker exec bb cat /tmp/fixture-download") == b"fixture-upload",
+            "Downloaded upload bytes changed")
     return history, [[rows[i][k] for k in ("id", "projectId", "environmentId", "archivedAt", "visibility")]
                      for i in ids]
 

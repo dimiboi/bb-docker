@@ -58,6 +58,8 @@ class ClaudeVMTests(unittest.TestCase):
             return next(self.checks)
         if args[5:7] == ("project", "create"):
             return b'{"id":"proj_fixture"}'
+        if args[5:8] == ("project", "attachment", "upload"):
+            return b'{"path":"fixture-upload.txt"}'
         if args[5:7] == ("thread", "stop"):
             self.assertEqual(args[7], "second")
         if args[5:7] == ("project", "delete"):
@@ -81,6 +83,16 @@ class ClaudeVMTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "another native Goal evaluation"):
             check_claude.main(self.worker, "machine")
         self.assertEqual(self.cleanup, ["project", "server", "context", "directory"])
+
+    def test_seed_uses_real_project_upload_without_changing_provider_prompt(self):
+        with patch.object(Path, "write_text") as save:
+            check_claude.main(self.worker, "machine", "seed")
+        self.command.assert_any_call("docker", "exec", "-i", "bb", "bb", "project", "attachment",
+                                     "upload", "proj_fixture", "--client-file", "/tmp/fixture.txt",
+                                     "--json", data=None)
+        self.turn.assert_called_with("proj_fixture", "ordinary")
+        self.assertEqual(json.loads(save.call_args.args[0]), ["first", "second", "second", "fixture-upload.txt"])
+        self.assertNotIn("project", self.cleanup)
 
     def test_replacement_only_runs_ordinary_probe(self):
         check_claude.main(self.worker, "machine", "ordinary")
