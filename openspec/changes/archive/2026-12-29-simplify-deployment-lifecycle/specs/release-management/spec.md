@@ -120,6 +120,27 @@ The deployer MUST verify controllers, policy loaders, required sign-in, applicab
 - **THEN** recovery reports that fact and preserves setup records and data
 - **AND** retry of the same commit can resume successful setup only with matching setup identity and image
 
+#### Scenario: First engine activation stops before publication
+
+- **GIVEN** current includes neither engine service and the pending activation matches the live configuration and resources
+- **WHEN** recovery follows an interrupted activation, including after creation of the engine
+- **THEN** it restores and verifies only the recorded current services and applicable worker with their original images and continuity checks
+- **AND** the deployer reports activation as pending, preserves its inputs, TLS, bridge and volume and neither disables the engine nor selects, retags, starts or replaces pending services
+- **AND** the independent boot hook retains only its existing missing-profile retry for the exact container
+- **AND** it leaves current unchanged and retains the original comparison until activation verifies and publishes
+
+#### Scenario: Deployment resumes the first engine activation
+
+- **WHEN** the same reviewed candidate is retried with matching activation evidence, settings, policy, image identities and existing resources
+- **THEN** deployment resumes under the usual guards with the original TLS identities and any already-created engine volume
+- **AND** it publishes both engine service identities only after all checks including rootless access from the worker over mutual TLS and thread continuity pass, even at the same revision
+
+#### Scenario: Engine activation cannot be identified safely
+
+- **WHEN** an existing engine lacks configuration, pending resources lack matching activation evidence, a recorded volume is missing, or ownership, settings or identities conflict
+- **THEN** the operation refuses the unsafe transition for operator review without substituting images, credentials or storage
+- **AND** once current includes the engine, recovery requires the full recorded service set and rejects removal of engine configuration
+
 ### Requirement: Cleanup retires only obsolete deployment resources
 
 After verified publication the deployer SHALL automatically remove obsolete owned host tags, allowing Docker to reclaim unreferenced images, and remove obsolete owned receipts, release files and scratch. Cleanup MUST preserve selected and in-use resources, persistent state, backups, shared caches, unrelated host resources and all development engine contents.

@@ -34,43 +34,27 @@ Both suites SHALL check required sign-in, worker connectivity, enforced AppArmor
 #### Scenario: Deployment repeats or a build fails
 
 - **WHEN** the same deployment is applied again
-- **THEN** each suite checks that running container identities remain stable
-- **AND** a subsequent deliberate build failure must leave the successful release selected
+- **THEN** each suite checks that container identities, start times and release metadata remain stable without a backup or rebuild
+- **AND** a subsequent deliberate build failure must leave the successful release selected with its recovery images intact
+
+#### Scenario: First engine activation fails after creation
+
+- **GIVEN** a verified installation without engine images in current and provisioned engine credentials
+- **WHEN** each suite interrupts first activation after engine creation but before same-revision publication and runs recover
+- **THEN** the verified services and worker return with current unchanged and activation reported pending
+- **AND** retrying deployment verifies rootless mutual TLS access with the original credentials, daemon identity and volume marker and publishes the engine and loader IDs
+- **AND** a repeat leaves service starts and release metadata unchanged
 
 #### Scenario: Guest starts after shutdown
 
 - **WHEN** the guest cold boots
 - **THEN** each suite checks the same containers return, the worker reconnects, controller and development volume markers survive and worker and application probes still succeed
 
-### Requirement: Full coverage includes managed replacement and restore
+#### Scenario: Cleanup is interrupted after publication
 
-The full suite SHALL start with a fresh managed Ubuntu worker, check replacement on image change and exercise recovery and rollback independently after controller drift and a failed worker build. It SHALL also verify the image's upstream source and revision and exercise recovery of a stopped managed worker on an unchanged release.
-
-#### Scenario: Fresh managed installation uses a consistent revision
-
-- **WHEN** the full suite completes a fresh managed deployment
-- **THEN** the worker image identifies the reviewed upstream repository and the same commit as the installed plugin
-
-#### Scenario: Managed worker is stopped
-
-- **GIVEN** a healthy managed worker with a persistent home marker and rootless engine access
-- **WHEN** the suite stops the worker through BB Box and recovers the unchanged release
-- **THEN** the same container and image reconnect under the same box and BB machine identity
-- **AND** the original home volume, marker and rootless engine access through mutual TLS survive
-
-#### Scenario: Worker image changes
-
-- **WHEN** the changed image replaces the worker container
-- **THEN** the suite checks continuity of the box, machine and home
-
-#### Scenario: An excluded cache marker exists before manual backup
-
-- **GIVEN** the suite writes an excluded cache marker before taking the manual backup
-- **WHEN** the suite prepares to restore that backup after deploying a changed release
-- **THEN** it first checks that the backup records a BB Box source match bound to the captured current release
-- **AND** it restores the backup and checks the narrowed home exclusions and omitted image archives, restored release, controller health, machine identity and files
-- **AND** the marker must contain the same bytes after restore and the pre-restore snapshot must survive
-- **AND** the VM leaves the marker unchanged between backup and restore. The separate offline check in `tests/test_backup.py` covers preservation of live content changed after backup.
+- **WHEN** cleanup of superseded resources stops partway through a verified upgrade
+- **THEN** repeating deployment completes eligible cleanup without changing the running services or current selection
+- **AND** checks confirm that unrelated host resources, pre-existing backup markers, live bind sources and development engine workloads survive
 
 ### Requirement: Full worker checks distinguish sandbox evidence from connectivity
 
@@ -120,12 +104,53 @@ Each VM suite SHALL verify the installed plugin's requested Git source and resol
 - **WHEN** BB Box responds but the installed source or revision differs from the expected pin
 - **THEN** verification fails even if the worker connects
 
-### Requirement: Fast coverage uses a reduced worker with a mounted home
+### Requirement: Full coverage proves managed replacement and current recovery
 
-The fast suite SHALL exercise controller replacement, stopped-controller recovery, rollback and cold boot in one disposable guest with an unmanaged reduced worker and its own mounted home volume. It MUST use the startup scripts from the pinned upstream plugin. The fast suite does not establish a full worker build.
+The full suite SHALL begin with a fresh managed Ubuntu worker and verify provenance, recovery of stopped services, worker replacement, access to existing work and safe cleanup. It MUST exercise failed preparation and partial application separately from successful publication.
+
+#### Scenario: Fresh managed installation uses a consistent revision
+
+- **WHEN** the full suite deploys the pinned upstream plugin and worker
+- **THEN** the worker image identifies the reviewed origin and the same commit as the plugin
+
+#### Scenario: An existing upstream release upgrades in place
+
+- **GIVEN** a separate full-suite guest installed by the pinned pre-change deployer with a managed upstream worker and a null predecessor
+- **WHEN** the implementation commit fails before publication, recovers the baseline and then successfully deploys
+- **THEN** the suite verifies the baseline release files, exact images and worker receipt remain usable through recovery
+- **AND** the installation, box, machine, home volume, controller and home markers and plugin source survive recovery and upgrade
+- **AND** repeating the upgraded deployment preserves container IDs, start times and release metadata
+
+#### Scenario: Managed worker is stopped
+
+- **WHEN** recovery starts a stopped managed worker on the unchanged release
+- **THEN** the same container, image, box, machine, home marker and original rootless engine over mutual TLS are verified
+
+#### Scenario: A build fails or a partial apply cannot verify
+
+- **WHEN** an intentional build failure or a failure after a service change prevents publication
+- **THEN** current and its exact images remain available
+- **AND** recovery repairs the partial apply with the existing enrollment, persistent state and enforced policies
+
+#### Scenario: Worker image changes
+
+- **GIVEN** ordinary, hidden and archived fixture threads with BB history, a real upload of synthetic bytes and a file in the enrolled worker’s thread storage
+- **WHEN** BB Box replaces the worker on a changed image
+- **THEN** the suite checks the same box, installation, enrolled machine and mounted home with a readable archived event, preserved associations and matching bytes read from the upload and worker file
+- **AND** the verified deployment retires obsolete unreferenced deployment images and receipts while preserving the nested engine's image and data
+
+#### Scenario: A sampled file becomes inaccessible
+
+- **WHEN** the suite makes an expected synthetic file unavailable during verification while service health succeeds
+- **THEN** publication and old-image retirement are blocked
+- **AND** a retry with the file still missing must fail against the original sample
+- **AND** restoring the original file allows recovery or deployment to verify continuity
+
+### Requirement: Fast coverage proves controller replacement and recovery
+
+The fast suite SHALL exercise controller replacement, stopped-controller recovery and cold boot using a reduced unmanaged worker with a mounted home and startup scripts from the pinned upstream plugin.
 
 #### Scenario: Fast guest completes the release lifecycle
 
-- **WHEN** the suite replaces and recovers the controller, rolls back and cold boots the guest
-- **THEN** the reduced worker reconnects with its original box, enrollment, mounted home and persistent data
-- **AND** the suite checks rootless engine access without requiring a second migration guest
+- **WHEN** the suite replaces and recovers the controller and cold boots the guest
+- **THEN** the worker reconnects with the original box, enrollment, mounted home and persistent data, with no backup or predecessor operation

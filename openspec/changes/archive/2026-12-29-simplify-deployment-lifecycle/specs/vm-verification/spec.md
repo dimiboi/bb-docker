@@ -17,6 +17,14 @@ Both suites SHALL check required sign-in, worker connectivity, enforced AppArmor
 - **THEN** each suite checks that container identities, start times and release metadata remain stable without a backup or rebuild
 - **AND** a subsequent deliberate build failure must leave the successful release selected with its recovery images intact
 
+#### Scenario: First engine activation fails after creation
+
+- **GIVEN** a verified installation without engine images in current and provisioned engine credentials
+- **WHEN** each suite interrupts first activation after engine creation but before same-revision publication and runs recover
+- **THEN** the verified services and worker return with current unchanged and activation reported pending
+- **AND** retrying deployment verifies rootless mutual TLS access with the original credentials, daemon identity and volume marker and publishes the engine and loader IDs
+- **AND** a repeat leaves service starts and release metadata unchanged
+
 #### Scenario: Guest starts after shutdown
 
 - **WHEN** the guest cold boots
@@ -38,6 +46,14 @@ The full suite SHALL begin with a fresh managed Ubuntu worker and verify provena
 
 - **WHEN** the full suite deploys the pinned upstream plugin and worker
 - **THEN** the worker image identifies the reviewed origin and the same commit as the plugin
+
+#### Scenario: An existing upstream release upgrades in place
+
+- **GIVEN** a separate full-suite guest installed by the pinned pre-change deployer with a managed upstream worker and a null predecessor
+- **WHEN** the implementation commit fails before publication, recovers the baseline and then successfully deploys
+- **THEN** the suite verifies the baseline release files, exact images and worker receipt remain usable through recovery
+- **AND** the installation, box, machine, home volume, controller and home markers and plugin source survive recovery and upgrade
+- **AND** repeating the upgraded deployment preserves container IDs, start times and release metadata
 
 #### Scenario: Managed worker is stopped
 

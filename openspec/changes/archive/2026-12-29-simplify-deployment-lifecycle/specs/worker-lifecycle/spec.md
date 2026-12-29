@@ -1,5 +1,31 @@
 # Worker lifecycle delta
 
+## MODIFIED Requirements
+
+### Requirement: Managed BB Box and worker builds share upstream provenance
+
+A managed release SHALL pin the plugin and worker setup sources to the same reviewed full commit from `https://github.com/ahkohd/bb-box.git`. It MUST verify both the requested Git source and resolved revision through BB. Managed worker builds MUST verify the source archive's pinned SHA-256 before extraction and identify the upstream repository and revision in the image.
+
+#### Scenario: Existing upstream installation matches
+
+- **GIVEN** an existing worker uses a running plugin with the exact requested and resolved upstream pin
+- **WHEN** the operator previews and deploys a release using that pin
+- **THEN** deployment reuses the installed plugin without removing, reinstalling or repinning it
+- **AND** on first opt-in, a different worker image requires a reported difference and refusal before live changes
+- **AND** after verified management, a worker image change follows the ordinary guarded rebuild path and preserves the installation, box, machine and home
+
+#### Scenario: Source identity is incomplete or inconsistent
+
+- **WHEN** an installed plugin has an ambiguous identity, a different requested source or a different resolved revision
+- **THEN** managed preview and deployment reject the mismatch before changing the plugin or worker
+- **AND** matching a version string or commit alone cannot authorize a different source
+
+#### Scenario: Worker source archive differs from the reviewed digest
+
+- **WHEN** the downloaded setup archive fails checksum verification
+- **THEN** the build stops before extracting sources or building an image
+- **AND** the running worker and current release remain unchanged
+
 ## ADDED Requirements
 
 ### Requirement: Worker management preserves the enrolled installation
@@ -86,10 +112,23 @@ A managed update SHALL reconnect the same enrolled machine and preserve its veri
 - **THEN** the same original associations, history and file samples remain mandatory until publication or recovery verifies them
 - **AND** an unavailable original sample prevents success even if a new inventory would have omitted it
 
+#### Scenario: An interrupted apply loses its comparison record
+
+- **GIVEN** independent durable evidence identifies an unfinished live change
+- **WHEN** deploy or recover finds the entire pending record missing, inconsistent or bound to a different attempt, installation or starting release
+- **THEN** it stops for operator review before further live changes, publication or retirement, even with the controller offline
+- **AND** it must not start a new comparison or treat the interruption as a fresh outage
+
 #### Scenario: Recovery begins with an unavailable service
 
 - **WHEN** a new recovery starts offline without a pending deployment and cannot observe some data before restarting the verified service
 - **THEN** it checks available prior evidence and restored access and reports the limits of comparison without claiming unobserved continuity
+
+#### Scenario: A completed attempt is followed by an independent outage
+
+- **WHEN** publication or full verified recovery has durably completed and a service later becomes unavailable
+- **THEN** recovery can recognize completion even if removal of the old comparison was interrupted
+- **AND** the new outage does not depend on retaining the completed attempt's samples
 
 ## REMOVED Requirements
 
