@@ -682,9 +682,13 @@ def _managed_release_pin(record):
     return pin["commit"]
 
 
+BB_UPGRADE = ("0.52.0", "0.52.1")
+
+
 def version(src):
     declared = json.loads((src / "controller/package.json").read_text())["dependencies"]["bb-app"]
-    require(re.fullmatch(r"\d+\.\d+\.\d+", declared), "Invalid BB version declaration")
+    require(isinstance(declared, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", declared),
+            "Invalid BB version declaration")
     return declared
 
 
@@ -742,6 +746,11 @@ def deploy(root, action, sha, tmp):
     old = _release_metadata(releases, current) if current else {}
     journal = lifecycle.Journal(root, current, old)
     print(f"current {current or '-'}", flush=True)
+    retry = journal.replacement if journal.upgrading else None
+    if retry:
+        require(action in ("plan", "deploy"),
+                "BB upgrade pending. Recovery of older BB is unsafe. Retry the same deployment.")
+        require(sha == journal.data["candidate"], "Pending BB upgrade requires the same commit")
     env = environment(root)
     engine = "bb-engine" in env
     managed_engine = "engine" in old.get("images", {})
@@ -761,6 +770,8 @@ def deploy(root, action, sha, tmp):
     live = inventory(engine, allow_stopped=stopped)
     volume = engine_volume(managed_engine, live, tmp)
     storage_id = engine_identity() if engine else None
+    if retry:
+        require(retry.get("engineVolume") == storage_id, "Original BB upgrade engine volume changed")
     if managed_engine:
         require(storage_id and old.get("engineVolume", storage_id) == storage_id,
                 "Managed engine storage changed")
@@ -834,9 +845,37 @@ def deploy(root, action, sha, tmp):
         if target.exists():
             require(files(target) == files(src), "Existing release differs from archive")
     candidate_version = version(src)
-    require((not current or version(releases / current) == candidate_version)
-            and (fresh or offline or docker("exec", "bb", "bb", "--version") == candidate_version),
-            "Installed BB version transition requires separate owner maintenance")
+    source_version = version(releases / current) if current else candidate_version
+    upgrade = source_version != candidate_version
+    on_source = upgrade
+    if retry:
+        require(upgrade and retry["source"] == source_version and retry["target"] == candidate_version,
+                "Pending BB upgrade version evidence differs")
+        on_source = live["bb"]["Image"] == old["images"]["bb"]
+    if upgrade:
+        require((source_version, candidate_version) == BB_UPGRADE
+                and tuple(map(int, source_version.split("."))) < tuple(map(int, candidate_version.split("."))),
+                "Unreviewed BB version transition. Check the reviewed upgrade pair.")
+        require(not activating and (not journal.active or journal.completed or retry) and box == old["box"],
+                "Upgrade requires a settled release with unchanged worker and engine")
+        if retry and not on_source:
+            require(live["bb"]["Image"] == retry["image"], "Unexpected running BB upgrade image")
+        else:
+            require(live["bb"]["Image"] == old["images"]["bb"], "Running BB image differs from current")
+        print(f"BB upgrade {source_version} -> {candidate_version}", flush=True)
+    if restoring and offline:
+        item = live["bb"]
+        tag = item["Config"].get("Image", "")
+        replacement = journal.replacement
+        same_version = (replacement and replacement["source"] == replacement["target"] == source_version
+                        and replacement["image"] == item["Image"])
+        require((item["Image"] == old["images"]["bb"] or same_version)
+                and (not tag.startswith("bb-controller-local:") or tag == "bb-controller-local:" + source_version),
+                "Stopped BB image or version unverified. Stop for owner review.")
+    if not fresh and not offline:
+        running_version = source_version if on_source else candidate_version
+        require(docker("exec", "bb", "bb", "--version") == running_version,
+                "Installed BB version transition requires separate owner maintenance")
     prior = old.get("worker")
     # A partial first install may already have started the controller.
     pending = releases / "worker-bootstrap"
@@ -851,6 +890,7 @@ def deploy(root, action, sha, tmp):
         print("Worker unmanaged. Explicitly enable BB_MANAGE_WORKER=1 to adopt.")
     require(not prior or managed, "Refusing to abandon a managed worker")
     adopting = managed and not bootstrap and not prior and not selected
+    require(not (upgrade and adopting), "Separate first worker management from BB upgrade")
     require(not adopting or worker, "First adoption requires an existing connected worker")
     # Current has no managed enrollment during first adoption. Its recovery
     # must still verify the original machine before retiring the comparison.
@@ -870,7 +910,9 @@ def deploy(root, action, sha, tmp):
             src, state["tag"], state["image"], worker, box, state["machine"],
             apply=False, reserve=reserve, status=status, pin=pin, recovering=recovering,
             expected_seccomp=expected_policy, actions_out=box_actions)
-        controller_changed = controller.converge(src, machine_id=state["machine"], status=status)
+        require(not upgrade or not box_actions, "Separate BB Box changes from BB upgrade")
+        preview = {"expected_version": source_version} if on_source else {}
+        controller_changed = controller.converge(src, machine_id=state["machine"], status=status, **preview)
         if adopting:
             require(not controller_changed and (not box_actions or
                     not state["image"] and box_actions == ["Compare the BB Box worker image after the build"]),
@@ -898,6 +940,7 @@ def deploy(root, action, sha, tmp):
         controller = release_module(src, "controller")
         recovering = bool(restoring and prior and worker)
         key = worker_inputs(src)
+        require(not upgrade or key == prior["inputs"], "Separate worker build from BB upgrade")
         desired = saved.get("worker") if selected else prior
         require(not selected or desired and desired["inputs"] == key,
                 "Target release has no compatible managed worker")
@@ -1022,6 +1065,25 @@ def deploy(root, action, sha, tmp):
                 (selected and saved["images"][s] != live[s]["Image"]))]
     if activation and not selected:
         changed = [s for s in changed if s not in ENGINE or s not in live or not live[s]["State"]["Running"]]
+    if upgrade:
+        require(changed == ["bb"] and not drift["bb"] and not limit_mismatch(live["bb"], model["bb"])
+                and model["bb"]["image"] == "bb-controller-local:" + candidate_version,
+                "BB upgrade requires only controller replacement without service drift")
+        if retry:
+            tag = model["bb"]["image"]
+            image = retry["image"]
+            current_image = old["images"]["bb"]
+            protected = "bb-deploy/bb:" + current_image.split(":")[1]
+            for name, ref, identity in (("bb", tag, image), ("protect-bb", protected, current_image)):
+                require(journal.data.get("intent", {}).get(name) == ref
+                        and journal.data.get("built", {}).get(name) == dict(tag=ref, image=identity)
+                        and lifecycle.tagged(docker, ref) == identity,
+                        "Pending BB upgrade image evidence changed. Stop for owner review.")
+            require(retry["tag"] == tag and image != current_image and retry["inputs"] == wanted["bb"]
+                    and retry["archive"] == digest(files(src)), "Pending BB upgrade inputs changed")
+            if not on_source:
+                require(target.exists() and recovery_matches(src), "Pending BB release unavailable or changed")
+                changed = []
     if status:
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
@@ -1063,6 +1125,8 @@ def deploy(root, action, sha, tmp):
         journal.data["stage"] = tmp.name
         journal.save()
     expected = dict(old.get("images", {}))
+    if retry:
+        expected["bb"] = retry["image"]
     if managed and not state["image"]:
         journal.intent("worker", state["tag"])
         require(not lifecycle.tagged(docker, state["tag"]), "Unverified worker tag. Review before building.")
@@ -1080,7 +1144,7 @@ def deploy(root, action, sha, tmp):
         expected.update(activation["images"])
 
     def prepare(s):
-        if activation and s in ENGINE:
+        if retry or activation and s in ENGINE:
             return
         tag = model[s]["image"]
         if s in expected:
@@ -1129,11 +1193,23 @@ def deploy(root, action, sha, tmp):
         check_codex(codex, worker, box, prior=deployed,
                     replacement_image=state["image"])
 
+    def check_running_bb():
+        image = old["images"]["bb"] if on_source else expected["bb"]
+        pin_version = source_version if on_source else candidate_version
+        item = inspect("bb")
+        require(item["State"]["Running"] and item["Image"] == image
+                and (not on_source or item["Id"] == live["bb"]["Id"]),
+                "Unexpected running BB image or container")
+        require(docker("exec", "bb", "bb", "--version") == pin_version,
+                f"Expected running BB {pin_version}. Check the controller image.")
+
     def guard():
         require(lifecycle.storage(root) == journal.start["storage"], "Controller storage changed")
         if managed_engine:
             require(engine_identity() == storage_id, "Engine volume changed")
             engine_volume(True, live, tmp)
+        if upgrade:
+            check_running_bb()
         if not fresh and not offline:
             idle()
             check_auth()
@@ -1148,6 +1224,10 @@ def deploy(root, action, sha, tmp):
 
     if current and sha != current:
         journal.own(current, old["archive"])
+    if upgrade and not retry:
+        old_tag = "bb-controller-local:" + source_version
+        if live["bb"]["Config"].get("Image") == old_tag and lifecycle.tagged(docker, old_tag) == old["images"]["bb"]:
+            journal.own(old_tag, old["images"]["bb"])
     if prior and prior["tag"] != state["tag"]:
         journal.own(prior["tag"], prior["image"])
     if sha != current and not target.exists():
@@ -1170,7 +1250,15 @@ def deploy(root, action, sha, tmp):
         return result
 
     if not journal.active:
-        journal.arm(observations())
+        before = observations()
+        if current and "bb" in changed:
+            before["replacement"] = dict(source=source_version, target=candidate_version,
+                                         image=expected["bb"], tag=model["bb"]["image"])
+            if upgrade:
+                require(expected["bb"] != old["images"]["bb"], "Upgrade did not produce a new BB image")
+                before["replacement"].update(archive=digest(files(src)), inputs=wanted["bb"],
+                                             engineVolume=storage_id)
+        journal.arm(before)
     comparison = journal.data["comparison"]
     if comparison.get("install"):
         require(worker and inspect(worker)["Config"]["Labels"]["bbbox.install"] == comparison["install"],
@@ -1248,6 +1336,9 @@ def deploy(root, action, sha, tmp):
                 record_addition(started)
             else:
                 compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
+            if s == "bb" and upgrade:
+                on_source = False
+                check_running_bb()
             if deferred and offline:
                 print(f"Recreated {s} for offline controller recovery", flush=True)
             if s == "bb" and worker and (managed or adoption_machine):
@@ -1273,6 +1364,8 @@ def deploy(root, action, sha, tmp):
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
         initial_machine = state["machine"]
         guard()
+        if upgrade:
+            check_running_bb()
         controller.converge(src, machine_id=initial_machine, apply=not adopting, status=adopting)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
@@ -1283,7 +1376,7 @@ def deploy(root, action, sha, tmp):
         created = not worker
         worker, box, state["machine"] = managed_box.converge(
             src, state["tag"], state["image"], worker, box, state["machine"],
-            apply=not adopting, status=adopting, reserve=reserve, expected_seccomp=expected_policy,
+            apply=not (adopting or upgrade), status=adopting or upgrade, reserve=reserve, expected_seccomp=expected_policy,
             pin=pin, recovering=recovering)
         if created:
             # Bind cold-boot recovery to the assigned ID on the very first release.
@@ -1334,6 +1427,8 @@ def deploy(root, action, sha, tmp):
         if selected:
             print("Recovered current. Engine activation pending. Retry the same deployment.")
             return
+    if upgrade:
+        check_running_bb()
     if not selected and needs_mutation:
         journal.publish(sha, record, tmp)
     if not current:

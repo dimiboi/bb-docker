@@ -151,6 +151,28 @@ class VM:
         self.script("check")
 
 
+def fixture_commit(*paths):
+    git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
+        "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", *paths)
+    return git("rev-parse", "HEAD").decode().strip()
+
+
+def source_fixture():
+    # The two published bb-app packages share the same dependency graph.
+    pins = ("Dockerfile", "controller/package.json", "controller/package-lock.json",
+            "docker-compose.yaml", "scripts/controller.py", "vm/fixtures/reduced.Dockerfile")
+    for name in pins:
+        path = Path(name)
+        text = path.read_text()
+        require("0.52.1" in text, f"Review the controller fixture pin in {name}")
+        text = text.replace("0.52.1", "0.52.0")
+        if name == "controller/package-lock.json":
+            integrity = json.loads(text)["packages"]["node_modules/bb-app"]["integrity"]
+            text = text.replace(integrity, "sha512-2EwkbNZceNoGGfTqrbJRYrxbsL/iTsPLrALzS29Gxf0AsdGxHLE6FVdqiJuWuMoLbzRwDtO54XdU39361g5R9g==")
+        path.write_text(text)
+    return fixture_commit(*pins)
+
+
 @contextmanager
 def fixture_checkout(revision):
     # Use real commits without adding refs, files or hooks to the working repository.
@@ -170,9 +192,7 @@ def fixture_checkout(revision):
                             shutil.copyfileobj(source, out)
                     else:
                         out.write(change + "\n")
-                git("-c", "user.name=VM test", "-c", "user.email=test@example.invalid",
-                    "-c", "core.hooksPath=/dev/null", "commit", "--no-gpg-sign", "-qm", "test", "--", path)
-                return git("rev-parse", "HEAD").decode().strip()
+                return fixture_commit(path)
 
             yield fixture
         finally:
@@ -241,20 +261,34 @@ def refuse_queued_upgrade(vm, current, candidate, *, browser=False):
         require(vm.ids() == before and vm.worker() == worker, "Refused deployment changed containers")
     finally:
         bb("thread", "delete", thread["id"], "--yes")
+    if not browser:
+        vm.ssh("docker exec -i bb tee /tmp/fixture.txt >/dev/null", b"fixture-upload")
+        bb("project", "attachment", "upload", project["id"], "--client-file", "/tmp/fixture.txt")
 
 
-def lifecycle(vm, revision):
-    vm.script("check", "seed")
-    base = vm.ids()
-    worker = worker_state(vm)
-    with fixture_checkout(revision) as fixture:
+def lifecycle(vm, upgraded):
+    with fixture_checkout(upgraded) as fixture:
+        source = source_fixture()
+        vm.test(source, disposable=True)
+        vm.script("check", "seed")
+        worker = worker_state(vm)
+        engine = scenarios.engine(vm)
         intermediate = fixture("Dockerfile", "LABEL vm.phase=intermediate")
-        upgraded = fixture("Dockerfile", "LABEL vm.phase=verified")
-        refuse_queued_upgrade(vm, revision, upgraded)
-        scenarios.partial(vm, revision, intermediate, worker_state)
+        scenarios.partial(vm, source, intermediate, worker_state)
         vm.deploy(intermediate)
+        base = vm.ids()
         obsolete = scenarios.record(vm)["images"]["bb"]
+        require(scenarios.read(vm, "docker exec bb bb --version").strip() == b"0.52.0", "Wrong source BB")
+        refuse_queued_upgrade(vm, intermediate, upgraded)
+        scenarios.missing_upload(vm, upgraded)
+        replacement = vm.ids()
+        require(scenarios.read(vm, "docker exec bb bb --version").strip() == b"0.52.1", "Wrong target BB")
+        current_release(vm, intermediate)
         scenarios.cleanup(vm, upgraded)
+        current_release(vm, upgraded)
+        require(vm.ids() == replacement, "Forward retry replaced containers")
+        require(scenarios.engine(vm) == engine, "Controller upgrade changed engine storage or TLS")
+        vm.ssh("! docker image inspect bb-controller-local:0.52.0 >/dev/null 2>&1")
         retired = "bb-deploy/bb:" + obsolete.split(":")[1]
         vm.ssh(f"! docker image inspect {retired} >/dev/null 2>&1")
         vm.ssh(f"test ! -e /srv/bb/releases/{intermediate}")
@@ -262,6 +296,7 @@ def lifecycle(vm, revision):
         require(running["bb"] != base["bb"], "Upgrade did not replace the controller")
         require(running == dict(base, bb=running["bb"]), "Upgrade replaced another service")
         require(worker_state(vm) == worker, "Controller upgrade changed the reduced worker")
+        git("-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", upgraded)
         failed = fixture("Dockerfile", "RUN exit 42")
         result = vm.deploy(failed, capture=True, check=False)
         require(result.returncode == 1 and b"bb build setup" in result.stdout
@@ -462,7 +497,6 @@ def e2e(revision, *, full=False):
         if full:
             full_lifecycle(vm, revision)
         else:
-            vm.test(revision, disposable=True)
             lifecycle(vm, revision)
     finally:
         if vm.owned():

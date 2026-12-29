@@ -149,6 +149,49 @@ class JournalTests(unittest.TestCase):
         self.assertTrue((tree / "unrelated").exists())
         self.assertFalse(self.open().data["cleanup"])
 
+    def test_controller_pair_respects_aliases_stopped_setup_and_interruption(self):
+        version = "bb-controller-local:0.52.0"
+        protection = "bb-deploy/bb:" + IMAGE.split(":")[1]
+        tags = {version: IMAGE, protection: IMAGE}
+        for tag in tags:
+            self.j.own(tag, IMAGE)
+        self.j.finish()
+        setup = [IMAGE]
+        def docker(*args):
+            if args == ("ps", "-aq", "--no-trunc"):
+                return "bb-setup"
+            if args == ("inspect", "bb-setup"):
+                return json.dumps([dict(Image=setup[0], State=dict(Running=False), Mounts=[])])
+            tag = args[-1]
+            if args[:2] == ("image", "ls"):
+                return tag + " " + tags[tag] if tag in tags else ""
+            if args[:2] == ("image", "inspect"):
+                return json.dumps([dict(Id=tags[tag], RepoTags=[k for k, v in tags.items() if v == tags[tag]])])
+            self.assertEqual(args[:3], ("image", "rm", "--no-prune"))
+            del tags[tag]
+            if tags:
+                raise KeyboardInterrupt()
+
+        def clean():
+            self.open().retire(FIRST, self.old, docker, host.files)
+        clean()
+        self.assertEqual(len(tags), 2)
+        setup[0] = "different"
+        tags["unrelated:shared"] = IMAGE
+        clean()
+        self.assertEqual(len(tags), 3)
+        tags[version] = "moved"
+        clean()
+        self.assertEqual(tags[version], "moved")
+        tags[version] = IMAGE
+        del tags["unrelated:shared"]
+        with self.assertRaises(KeyboardInterrupt):
+            clean()
+        self.assertEqual(tags, {protection: IMAGE})
+        clean()
+        self.assertEqual(tags, {})
+        self.assertFalse(self.open().data["cleanup"])
+
     def test_referenced_moved_shared_and_interrupted_cleanup(self):
         receipt = self.releases / ("worker-" + TAG.split(":")[1] + ".id")
         lifecycle.write(receipt, IMAGE.encode())

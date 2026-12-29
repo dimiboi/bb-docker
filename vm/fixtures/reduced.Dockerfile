@@ -1,5 +1,5 @@
 FROM docker:29.6.2-cli@sha256:be132a9f282288de4afaf63379dff75711fda0147c6b72a9df44e51841402144 AS cli
-FROM bb-controller-local:0.52.0
+FROM bb-controller-local:0.52.1
 USER root
 WORKDIR /
 RUN groupmod -n box node && usermod -l box -m -d /home/box node \

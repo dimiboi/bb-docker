@@ -278,7 +278,7 @@ class VMTests(unittest.TestCase):
         self.assertRegex(full_guest.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
         self.assertEqual(guest.script.call_args_list,
                          [call("provision", "fast"), call("provision", "full")])
-        guest.test.assert_called_once_with(revision, disposable=True)
+        guest.test.assert_not_called()
         fast.assert_called_once_with(guest, revision)
         full.assert_called_once_with(guest, revision)
         self.assertEqual(guest.stop.call_args_list, [call(destroy=True)] * 2)
@@ -334,6 +334,32 @@ class VMTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "reviewed upstream pin"):
                     self.vm.verify_box_source()
 
+    def test_fast_source_fixture_has_reviewed_package_and_matching_pins(self):
+        root = Path.cwd()
+        self.addCleanup(os.chdir, root)
+        os.chdir(self.vm.directory)
+        paths = ("Dockerfile", "controller/package.json", "controller/package-lock.json",
+                 "docker-compose.yaml", "scripts/controller.py", "vm/fixtures/reduced.Dockerfile")
+        for name in paths:
+            path = Path(name)
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes((root / name).read_bytes())
+        with patch.object(run, "fixture_commit", return_value="source") as commit:
+            self.assertEqual(run.source_fixture(), "source")
+        commit.assert_called_once_with(*paths)
+        for name in paths:
+            self.assertIn("0.52.0", Path(name).read_text())
+            self.assertNotIn("0.52.1", Path(name).read_text())
+        packages = json.loads(Path("controller/package-lock.json").read_text())["packages"]
+        self.assertEqual(packages[""]["dependencies"], {"bb-app": "0.52.0"})
+        app = packages["node_modules/bb-app"]
+        self.assertEqual(app["version"], "0.52.0")
+        self.assertEqual(app["resolved"], "https://registry.npmjs.org/bb-app/-/bb-app-0.52.0.tgz")
+        self.assertEqual(app["integrity"],
+                         "sha512-2EwkbNZceNoGGfTqrbJRYrxbsL/iTsPLrALzS29Gxf0AsdGxHLE6FVdqiJuWuMoLbzRwDtO54XdU39361g5R9g==")
+
+    @patch("vm.run.git")
+    @patch("vm.run.source_fixture", return_value="source")
     @patch("vm.run.scenarios")
     @patch("vm.run.cold_boot")
     @patch("vm.run.refuse_queued_upgrade")
@@ -342,26 +368,33 @@ class VMTests(unittest.TestCase):
     @patch("vm.run.worker_state")
     @patch("vm.run.VM", autospec=True)
     def test_fast_lifecycle_preserves_worker_through_recovery_and_boot(
-            self, factory, worker, current, checkout, refuse_queued, boot, scenarios):
+            self, factory, worker, current, checkout, refuse_queued, boot, scenarios, source, git):
         vm = factory.return_value
-        revision, upgraded, failed = ("a" * 40, "b" * 40, "c" * 40)
+        upgraded, failed = ("b" * 40, "c" * 40)
         controller, new_controller, recovered = (dict(bb=value, worker="worker")
                                                    for value in ("original", "new", "recovered"))
-        vm.ids.side_effect = [controller, new_controller, new_controller, recovered]
-        checkout.return_value.__enter__.return_value.side_effect = ["intermediate", upgraded, failed]
+        vm.ids.side_effect = [controller, new_controller, new_controller, new_controller, new_controller, recovered]
+        checkout.return_value.__enter__.return_value.side_effect = ["intermediate", failed]
+        scenarios.read.side_effect = [b"0.52.0\n", b"0.52.1\n"]
         rejected = subprocess.CompletedProcess([], 1, b"bb build setup", b"docker compose -p failed")
         def deploy(commit, *args, **kwargs):
             if commit in (failed, upgraded):
                 checkout.return_value.__exit__.assert_not_called()
             return rejected if commit == failed else None
         vm.deploy.side_effect = deploy
-        run.lifecycle(vm, revision)
-        refuse_queued.assert_called_once_with(vm, revision, upgraded)
+        run.lifecycle(vm, upgraded)
+        source.assert_called_once_with()
+        vm.test.assert_called_once_with("source", disposable=True)
+        refuse_queued.assert_called_once_with(vm, "intermediate", upgraded)
+        git.assert_called_once_with("-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", upgraded)
+        self.assertEqual(scenarios.read.call_args_list, [call(vm, "docker exec bb bb --version")] * 2)
+        self.assertEqual(scenarios.engine.call_count, 2)
         self.assertEqual(vm.deploy.call_args_list, [
             call("intermediate"), call(failed, capture=True, check=False), call(upgraded, "recover"),
             call(upgraded, "status"), call(upgraded, "status"),
         ])
-        scenarios.partial.assert_called_once_with(vm, revision, "intermediate", worker)
+        scenarios.partial.assert_called_once_with(vm, "source", "intermediate", worker)
+        scenarios.missing_upload.assert_called_once_with(vm, upgraded)
         scenarios.cleanup.assert_called_once_with(vm, upgraded)
         vm.ssh.assert_called_with("docker stop bb")
         boot.assert_called_once_with(vm, recovered)

@@ -186,11 +186,17 @@ def thread_samples(vm):
 
 def missing_upload(vm, revision):
     before = metadata(vm)
-    old = record(vm)["worker"]
+    saved = record(vm)
+    old = saved.get("worker")
     interrupt(vm, revision, "upload")
+    running = vm.ids()
     failure = vm.deploy(revision, check=False, capture=True)
     require(failure.returncode == 1 and b"continuity check failed (upload)" in failure.stderr
             and metadata(vm) == before, "Retry lost the original sampled upload")
-    vm.ssh("docker image inspect " + old["tag"] + " >/dev/null")
+    if old:
+        vm.ssh("docker image inspect " + old["tag"] + " >/dev/null")
+    else:
+        require(vm.ids() == running, "Retry replaced the running controller")
+        vm.ssh("docker image inspect " + saved["images"]["bb"] + " >/dev/null")
     vm.ssh("cd /srv/bb && python3 -I current/vm/fixtures/reinstate.py")
     return old

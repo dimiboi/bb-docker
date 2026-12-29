@@ -171,7 +171,7 @@ def fake_command(executable, args):
     elif args[0] == "inspect":
         print(json.dumps([containers[args[1]]]))
     elif args == ["exec", "bb", "bb", "--version"]:
-        print(state.get("version", "0.52.0"))
+        print(state.get("version", "0.52.1"))
     elif args[:5] == ["exec", "bb", "bb", "thread", "list"]:
         print(json.dumps(state["threads"].get(args[args.index("--offset") + 1], [])))
     elif args[:4] == ["exec", "-i", "-u", "node"]:
@@ -575,6 +575,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         }
         self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
                      for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
+        self.running_version = "0.52.1"
         self.client_tls = "original fingerprint"
         (self.root / "config").mkdir()
         self.bb_env = self.root / "config/bb.env"
@@ -654,7 +655,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         if args[:2] == ("network", "ls"):
             return host.NETWORK
         if args == ("exec", "bb", "bb", "--version"):
-            return "0.52.0"
+            return self.running_version
         if args[:4] == ("exec", "-u", "box", self.box.container):
             self.assertTrue(self.box.running)
             if args[4] == "/usr/bin/docker":
@@ -669,7 +670,8 @@ class UpstreamDeploymentTests(unittest.TestCase):
             state = dict(Status="running" if item["State"]["Running"] else "exited")
             labels = {"com.docker.compose.project": "bb-engine" if service in host.ENGINE else "bb",
                       "com.docker.compose.service": service}
-            return json.dumps([dict(item, State=state | item["State"], Config={"Labels": labels})])
+            return json.dumps([dict(item, State=state | item["State"],
+                                    Config={"Labels": labels, "Image": item.get("tag", "")})])
         if args[:2] == ("image", "ls"):
             return args[-1] + " " + self.tags[args[-1]] if args[-1] in self.tags else ""
         if args == ("ps", "-aq", "--no-trunc"):
@@ -688,8 +690,15 @@ class UpstreamDeploymentTests(unittest.TestCase):
                 group = ("policy", "engine") if args[2] == "bb-engine" else ("bb-security", "bb", "setup")
                 return json.dumps({"services": {s: self.model[s] for s in group},
                                    "volumes": {"data": {"name": "bb-engine_data"}}})
+            if "build" in args:
+                self.assertEqual(args[-1], "setup")
+                self.events.append(("build", "setup"))
+                self.tags[self.model["bb"]["image"]] = "sha256:" + "8" * 64
+                return ""
             self.assertIn("up", args)
             name = args[-1]
+            if name == "bb":
+                self.running_version = host.version(kwargs["cwd"])
             self.events.append(("up", name))
             if "--no-recreate" in args and name in self.live:
                 self.live[name]["State"].update(Running=True, Status="running")
@@ -697,7 +706,15 @@ class UpstreamDeploymentTests(unittest.TestCase):
             self.live[name] = {"Id": name + "-restored", "Image": self.tags[self.model[name]["image"]],
                                "State": {"Running": True}}
             return ""
+        if args[:2] == ("image", "rm"):
+            if args[-1].startswith(("bb-controller-local:", "bb-deploy/bb:")):
+                self.assertEqual(host.pointer(self.root, "current"), SECOND)
+            del self.tags[args[-1]]
+            return ""
         if args[:2] == ("image", "inspect"):
+            if len(args) == 3:
+                value = self.tags[args[-1]]
+                return json.dumps([dict(Id=value, RepoTags=[k for k, v in self.tags.items() if v == value])])
             return args[-1] if args[-1].startswith("sha256:") else self.tags[args[-1]]
         if args[:2] == ("image", "tag"):
             self.events.append(args)
@@ -723,6 +740,297 @@ class UpstreamDeploymentTests(unittest.TestCase):
                 with patch.object(host, "unpack", unpack):
                     return host.deploy(self.root, action, revision, Path(tmp))
             host.deploy(self.root, action, revision, Path(tmp))
+
+    def upgrade_fixture(self, source="0.52.0"):
+        (self.baseline / "controller/package.json").write_text(json.dumps({"dependencies": {"bb-app": source}}))
+        self.running_version = source
+        self.save_release(FIRST)
+        self.use_baseline_worker_image()
+        self.live["bb"]["tag"] = "bb-controller-local:" + source
+        self.tags[self.live["bb"]["tag"]] = self.live["bb"]["Image"]
+        self.tags.pop("fixture/bb:1", None)
+        for service in ("setup", "bb"):
+            self.model[service]["image"] = "bb-controller-local:0.52.1"
+        self.enterContext(patch.object(host, "worker_inputs", return_value="d" * 64))
+        self.enterContext(patch.object(host, "inputs", side_effect=lambda src, model, **kw: {
+            s: "target" if s == "bb" and host.version(src) == "0.52.1" else "input" for s in self.live}))
+
+    def test_upgrade_rechecks_identity_and_queue_after_build(self):
+        self.upgrade_fixture()
+        original = self.docker
+        def change(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if "build" in args:
+                self.running_version = "0.52.1"
+            return result
+        with patch.object(host, "docker", change), self.assertRaisesRegex(SystemExit, "Expected running BB"):
+            self.deploy("deploy")
+        self.running_version = "0.52.0"
+        with patch.object(host, "idle", side_effect=[None, SystemExit("queued")]), \
+                self.assertRaisesRegex(SystemExit, "queued"):
+            self.deploy("deploy")
+        self.assertNotIn(("up", "bb"), self.events)
+        self.assertFalse((self.root / ".attempt.json").exists())
+
+        # Selected 8a1f8be helpers do not accept the candidate's preview argument.
+        def selected(src, *, apply=False, status=False, machine_id=None):
+            self.assertEqual(src, self.baseline)
+            self.assertEqual(machine_id, MACHINE)
+            return False
+        with patch.object(self.controller, "converge", selected), patch.object(host, "provider_version", return_value="fixture"):
+            self.deploy("status")
+            self.deploy("recover")
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
+    def test_upgrade_managed_controller_only_replaces_bb(self):
+        self.upgrade_fixture()
+        with patch.object(box, "converge", wraps=box.converge) as converge, \
+                patch.object(self.controller, "converge", return_value=False) as settings:
+            self.deploy("deploy")
+        self.assertTrue(all(not call.kwargs["apply"] for call in converge.call_args_list))
+        self.assertTrue(any(call.kwargs.get("apply") for call in settings.call_args_list))
+        self.assertFalse(any("expected_version" in call.kwargs and call.kwargs.get("apply")
+                             for call in settings.call_args_list))
+        self.assertEqual([e for e in self.events if e[0] in ("build", "up")], [("build", "setup"), ("up", "bb")])
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(self.running_version, "0.52.1")
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+
+    def test_upgrade_wrong_version_before_settings_or_publication(self):
+        self.upgrade_fixture()
+        original = self.docker
+        def wrong(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if "up" in args:
+                self.running_version = "0.52.0"
+            return result
+        with patch.object(host, "docker", wrong), patch.object(self.controller, "converge", return_value=False) as helper, \
+                self.assertRaisesRegex(SystemExit, "Expected running BB 0.52.1"):
+            self.deploy("deploy")
+        self.assertFalse(any(call.kwargs.get("apply") for call in helper.call_args_list))
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertTrue((self.root / ".attempt.json").exists())
+
+    def test_upgrade_without_managed_worker_verifies_version_at_publication(self):
+        self.upgrade_fixture()
+        self.make_current_unmanaged()
+        def drift(*args, before=None, **kwargs):
+            if before is not None:
+                self.running_version = "0.52.0"
+            return {}
+        with patch.object(host.continuity, "observe", side_effect=drift), \
+                self.assertRaisesRegex(SystemExit, "Expected running BB"):
+            self.deploy("deploy")
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
+    def test_upgrade_controller_only(self):
+        self.upgrade_fixture()
+        self.make_current_unmanaged()
+        (self.root / "config/engine.env").unlink()
+        record = self.releases / (FIRST + ".json")
+        metadata = json.loads(record.read_text())
+        metadata["box"] = ""
+        for service in host.ENGINE:
+            del metadata["images"][service], metadata["inputs"][service], self.live[service]
+        record.write_text(json.dumps(metadata))
+        self.model["bb"]["environment"]["BB_BOX_ID"] = ""
+        self.enterContext(patch.object(host, "worker_id", return_value=(None, "")))
+        self.deploy("deploy")
+        self.assertEqual(self.running_version, "0.52.1")
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+
+    def interrupt_upgrade(self, *, before_start=False):
+        self.upgrade_fixture()
+        if before_start:
+            original = self.docker
+            def stop(*args, **kwargs):
+                if "up" in args:
+                    raise InterruptedError()
+                return original(*args, **kwargs)
+            with patch.object(host, "docker", stop), self.assertRaises(InterruptedError):
+                self.deploy("deploy")
+        else:
+            with patch.object(host.lifecycle.Journal, "publish", side_effect=InterruptedError), \
+                    self.assertRaises(InterruptedError):
+                self.deploy("deploy")
+        return host.lifecycle.read(self.root / ".pending.json")
+
+    def test_upgrade_armed_blocks_recovery_even_before_start(self):
+        pending = self.interrupt_upgrade(before_start=True)
+        replacement = pending["comparison"]["replacement"]
+        self.assertEqual((replacement["source"], replacement["target"]), host.BB_UPGRADE)
+        self.assertLessEqual(pending["built"]["bb"].items(), replacement.items())
+        self.deploy("plan")
+        self.assertIn("BB upgrade pending", self.output.getvalue())
+        for action in ("status", "recover"):
+            self.output.seek(0)
+            self.output.truncate()
+            self.assert_deploy_refused_without_writes(action, SystemExit, "pending")
+            self.assertIn("BB upgrade pending", self.output.getvalue())
+        self.live["bb"]["State"]["Running"] = False
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "unsafe")
+        self.assertEqual(host.lifecycle.read(self.root / ".pending.json"), pending)
+
+    def test_upgrade_retires_controller_tags_only_after_publication(self):
+        pending = self.interrupt_upgrade()
+        protected = pending["built"]["protect-bb"]["tag"]
+        for tag in ("bb-controller-local:0.52.0", protected):
+            self.assertEqual(self.tags[tag], pending["cleanup"][tag])
+        self.deploy("deploy")
+        self.assertNotIn("bb-controller-local:0.52.0", self.tags)
+        self.assertNotIn(protected, self.tags)
+        self.assertEqual(self.tags["bb-controller-local:0.52.1"], self.live["bb"]["Image"])
+
+    def test_upgrade_does_not_claim_moved_version_tag(self):
+        self.upgrade_fixture()
+        tag = "bb-controller-local:0.52.0"
+        self.tags[tag] = "other"
+        self.deploy("deploy")
+        self.assertEqual(self.tags[tag], "other")
+        self.assertNotIn(tag, host.lifecycle.read(self.root / ".pending.json")["cleanup"])
+
+    def test_upgrade_retry_reuses_prepared_image_before_start(self):
+        pending = self.interrupt_upgrade(before_start=True)
+        self.deploy("deploy")
+        self.assertEqual(self.events.count(("build", "setup")), 1)
+        self.assertEqual(self.events.count(("up", "bb")), 1)
+        self.assertEqual(self.live["bb"]["Image"], pending["comparison"]["replacement"]["image"])
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+
+    def test_upgrade_retry_keeps_original_upload_and_running_candidate(self):
+        self.upgrade_fixture()
+        sample = dict(path=["p", "attachment"], digest="initial")
+        reads = []
+        def observe(*args, before=None, **kwargs):
+            reads.append(before)
+            if before is None:
+                return dict(worker=True, upload=sample)
+            self.assertEqual(before["upload"], sample)
+            self.assertEqual(host.pointer(self.root, "current"), FIRST)
+            if len(reads) < 4:
+                raise SystemExit("Missing upload")
+            return {}
+        with patch.object(host.continuity, "observe", side_effect=observe):
+            for _ in range(2):
+                with self.assertRaisesRegex(SystemExit, "Missing upload"):
+                    self.deploy("deploy")
+                self.assertEqual(host.pointer(self.root, "current"), FIRST)
+                self.deploy("plan")
+                self.assertIn("Apply: no service changes", self.output.getvalue())
+            self.deploy("deploy")
+        self.assertEqual(reads.count(None), 1)
+        self.assertEqual(self.events.count(("build", "setup")), 1)
+        self.assertEqual(self.events.count(("up", "bb")), 1)
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+
+    def test_upgrade_legacy_engine_volume_checked_on_retry_and_publication(self):
+        pending = self.interrupt_upgrade(before_start=True)
+        self.assertNotIn("engineVolume", host._release_metadata(self.releases, FIRST))
+        self.assertEqual(pending["comparison"]["replacement"]["engineVolume"], "volume")
+        with patch.object(host, "engine_identity", return_value="changed"):
+            for action in ("plan", "deploy"):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "engine volume changed")
+        self.assertEqual(host.lifecycle.read(self.root / ".pending.json"), pending)
+        with patch.object(host, "engine_identity", return_value="volume") as volume:
+            def change(*args, **kwargs):
+                volume.return_value = "changed"
+                return {}
+            with patch.object(host.continuity, "observe", side_effect=change), \
+                    self.assertRaisesRegex(SystemExit, "Engine storage changed during apply"):
+                self.deploy("deploy")
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
+    def test_upgrade_retry_refuses_conflicts_without_mutation(self):
+        pending = self.interrupt_upgrade()
+        path = self.root / ".pending.json"
+        with self.assertRaisesRegex(SystemExit, "same commit"):
+            self.deploy("deploy", THIRD)
+        with patch.dict(self.live["bb"]["State"], Running=False):
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "stopped")
+        with patch.dict(self.live["bb"], Image="other"):
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "Unexpected running")
+        with patch.object(self, "running_version", "0.52.0"):
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "version transition")
+        with patch.dict(self.tags, {pending["built"]["bb"]["tag"]: "other"}):
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "image evidence")
+        self.assertEqual(host.lifecycle.read(path), pending)
+        for key in ("built", "intent", "comparison"):
+            host.lifecycle.write(path, {**pending, key: {}})
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "evidence")
+        self.assertEqual(self.events.count(("build", "setup")), 1)
+        self.assertEqual(self.events.count(("up", "bb")), 1)
+
+    def test_upgrade_offline_after_loss_of_both_records(self):
+        self.interrupt_upgrade()
+        self.live["bb"]["State"]["Running"] = False
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "unsafe")
+        for name in (".pending.json", ".attempt.json"):
+            (self.root / name).unlink()
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "Stopped BB")
+        self.live["bb"].update(Image=host._release_metadata(self.releases, FIRST)["images"]["bb"],
+                               tag="bb-controller-local:0.52.1")
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "Stopped BB")
+
+    def test_stopped_bound_same_version_replacement(self):
+        self.use_baseline_worker_image()
+        self.enterContext(patch.object(host, "worker_inputs", return_value="d" * 64))
+        with patch.object(host, "recovery_matches", return_value=False), \
+                self.assertRaisesRegex(SystemExit, "Recovery script differs"):
+            self.deploy("deploy")
+        self.live["bb"]["State"]["Running"] = False
+        self.assertNotEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, FIRST)["images"]["bb"])
+        self.deploy("recover")
+        self.assertEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, FIRST)["images"]["bb"])
+
+    def test_upgrade_published_before_interrupted_finish(self):
+        self.upgrade_fixture()
+        with patch.object(host.lifecycle.Journal, "finish", side_effect=InterruptedError), \
+                self.assertRaises(InterruptedError):
+            self.deploy("deploy")
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+        self.live["bb"]["State"]["Running"] = False
+        self.deploy("recover")
+        self.assertIn("Cleanup pending", self.output.getvalue())
+        self.assertNotIn("BB upgrade pending", self.output.getvalue())
+        self.assertEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, SECOND)["images"]["bb"])
+        self.assertEqual(self.running_version, "0.52.1")
+
+    def test_upgrade_preview(self):
+        self.upgrade_fixture()
+        with patch.object(self.controller, "converge", return_value=False) as helper:
+            self.deploy("plan")
+        self.assertEqual(helper.call_args.kwargs, dict(expected_version="0.52.0", status=False, machine_id=MACHINE))
+        self.assertIn("BB upgrade 0.52.0 -> 0.52.1", self.output.getvalue())
+        self.assertIn("Apply: bb\n", self.output.getvalue())
+        self.assertEqual(self.events, [("idle",)])
+        self.assertFalse((self.root / ".pending.json").exists())
+
+    def test_upgrade_refuses_version_image_and_mixed_changes(self):
+        self.upgrade_fixture()
+        for action in ("plan", "deploy"):
+            with patch.object(self, "running_version", "0.52.1"):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "version transition")
+            with patch.dict(self.live["bb"], Image="sha256:" + "7" * 64):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "image differs")
+            with patch.dict(self.live["policy"], Image="sha256:" + "7" * 64):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "only controller")
+            with patch.object(host, "worker_inputs", return_value="e" * 64):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "worker build")
+            with patch.object(self.box, "cores", 1):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "BB Box changes")
+        self.make_current_unmanaged()
+        self.bb_env.write_text("BB_MANAGE_WORKER=1\n")
+        for action in ("plan", "deploy"):
+            self.assert_deploy_refused_without_writes(action, SystemExit, "first worker management")
+        (self.root / "current").unlink()
+        for action in ("plan", "deploy"):
+            self.assert_deploy_refused_without_writes(action, SystemExit, "version transition")
+
+    def test_upgrade_refuses_unreviewed_downgrade_and_invalid_versions(self):
+        for source in ("0.51.9", "0.52.2", "0.052.0", "0.52.0-beta", 52):
+            self.upgrade_fixture(str(source))
+            for action in ("plan", "deploy"):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "version")
 
     def test_compatible_worker_update_preserves_home_installation_and_enrollment(self):
         self.deploy("plan")
@@ -1338,7 +1646,7 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 (dest / host.CODEX_POLICY).write_text("deny_read = []")
 
         with patch.dict(os.environ), patch.multiple(
-                host, version=lambda _: "0.52.0", environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
+                host, version=lambda _: "0.52.1", environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
                 worker_id=lambda **kw: (None, ""), bridge=lambda: None,
                 check_state=lambda *a: None, check_auth=lambda: None, idle=lambda: None,
                 recovery_matches=lambda _: True, unpack=unpack, command=command,

@@ -13,7 +13,7 @@ URL_KEY = "machineServerUrl"
 IDLE_KEY = "idleProviderSessionTimeoutMinutes"
 IDLE_VALUES = {0, 5, 10, 30, 60}
 GLOBAL_KEY = "concurrency"
-BB_VERSION = "0.52.0"
+BB_VERSION = "0.52.1"
 PLUGIN = "browser-automation"
 ENV_KEY = "BB_CLAUDE_CODE_EXECUTABLE"
 BEGIN = "<!-- BEGIN bb-docker managed worker instructions -->"
@@ -341,11 +341,13 @@ def _changes(config, body, machine_id):
     return changes
 
 
-def converge(src, *, apply=False, status=False, machine_id=None):
+def converge(src, *, apply=False, status=False, machine_id=None, expected_version=None):
     """Return whether owned state differs or was changed. Status asserts convergence."""
-    # bb and bb-server ship in the same globally installed bb-app package.
-    if _exec("Check BB package version", "bb", "--version").strip() != BB_VERSION.encode():
-        raise RuntimeError(f"Managed deployment requires BB {BB_VERSION}. Check the controller image.")
+    if expected_version is not None and (apply or status):
+        raise RuntimeError("Version override is only for read-only upgrade preview")
+    expected = BB_VERSION if expected_version is None else expected_version
+    if _exec("Check BB package version", "bb", "--version").strip() != expected.encode():
+        raise RuntimeError(f"Managed deployment requires BB {expected}. Check the controller image.")
     if status:
         print("BB controller", BB_VERSION)
     config, body = _desired(Path(src))

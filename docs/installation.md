@@ -100,7 +100,7 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 Use the [reviewed upstream BB Box v0.6.1 commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413). It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. On an existing installation, check both source fields before installing or changing anything. See [the source check](operations.md#existing-bb-box-source).
 
-Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. BB 0.52.0 cannot replace a commit-pinned plugin in place while preserving its state. Removing the plugin deletes its configuration, secrets and records.
+Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. BB 0.52.1 cannot replace a commit-pinned plugin in place while preserving its state. Removing the plugin deletes its configuration, secrets and records.
 
 ```sh
 docker exec -it bb bb plugin install git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413
