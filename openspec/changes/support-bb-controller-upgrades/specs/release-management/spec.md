@@ -72,8 +72,13 @@ Except during an unfinished forward-only controller upgrade, `just recover` SHAL
 #### Scenario: The controller is stopped
 
 - **WHEN** BB cannot answer the sign-in, idle and plugin checks
-- **THEN** only the verified controller and required loader may be prepared and restored before those checks pass
+- **THEN** recovery first requires the selected controller image or verified evidence of the exact same-version replacement before it may prepare and restore only the verified controller and required loader
 - **AND** a failed check reports preparatory changes and leaves ordinary stopped workers and engine services and tags untouched
+
+#### Scenario: A stopped newer controller survives loss of both attempt records
+
+- **WHEN** current selects an older version and the stopped controller indicates a different version or has an unverified image identity
+- **THEN** recovery refuses before retagging or starting any service even if no attempt records remain
 
 #### Scenario: The boot hook recognizes a missing AppArmor profile
 
@@ -119,7 +124,8 @@ The deployer SHALL allow a reviewed forward version pair from a verified current
 - **THEN** plan reports both versions and the replacement without mutation
 - **AND** deployment checks identity and idleness again after build, replaces only BB on the same data bind and verifies the target image and version before publication
 - **AND** the same managed worker reconnects with its enrollment and home, existing thread and file checks pass and unrelated services remain running
-- **AND** after publication only obsolete owned and unreferenced tags are retired and a repeat leaves services unchanged
+- **AND** after publication the old owned controller version and protection tags are retired when safe, preserving moved tags, shared images and references including stopped setup containers
+- **AND** a repeat leaves services unchanged
 
 #### Scenario: The transition is unsafe
 
@@ -140,5 +146,5 @@ The deployer SHALL allow a reviewed forward version pair from a verified current
 
 #### Scenario: Forward retry cannot be verified
 
-- **WHEN** the candidate differs, required evidence is missing or inconsistent, or the controller is unavailable or has an unexpected identity
+- **WHEN** the candidate differs, required evidence is missing or inconsistent, the engine volume differs from the original observation even on an older manifest, or the controller is unavailable or has an unexpected identity
 - **THEN** deployment stops for owner review without substituting an image, resetting the comparison or changing services
