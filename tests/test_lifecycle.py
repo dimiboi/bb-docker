@@ -84,6 +84,58 @@ class JournalTests(unittest.TestCase):
         self.assertTrue(other.exists())
         self.assertNotIn("cleanup", retry.data.get("intent", {}))
 
+    def test_partial_release_removal_rechecks_ownership_and_binds(self):
+        tree = self.releases / SECOND
+        manifest = tree.with_suffix(".json")
+        for name in ("one", "two"):
+            (tree / name).write_text(name)
+        archive = lifecycle.digest(host.files(tree))
+        lifecycle.write(manifest, dict(archive=archive))
+        self.j.own(SECOND, archive)
+        other = self.releases / ("c" * 40)
+        other.mkdir()
+        self.j.own(other.name, lifecycle.digest({}))
+        self.j.finish()
+        mounts = []
+
+        def docker(*args):
+            if args == ("ps", "-aq", "--no-trunc"):
+                return "stopped"
+            self.assertEqual(args, ("inspect", "stopped"))
+            return json.dumps([dict(Image=IMAGE, Mounts=mounts)])
+
+        def clean():
+            self.open().retire(FIRST, self.old, docker, host.files)
+
+        rmtree = lifecycle.shutil.rmtree
+        def interrupt(target):
+            if (target / "one").exists():
+                (target / "one").unlink()
+                raise InterruptedError
+            rmtree(target)
+
+        with patch.object(lifecycle.shutil, "rmtree", interrupt):
+            clean()
+        self.assertFalse(manifest.exists())
+        self.assertFalse(tree.exists())
+        self.assertFalse(other.exists())
+        remaining, = self.releases.glob("*/two")
+        self.assertTrue(self.open().data["cleanup"])
+        tree.mkdir()
+        (tree / "unrelated").touch()
+        mounts.append(dict(Type="bind", Source=str(remaining)))
+        clean()
+        self.assertEqual(remaining.read_text(), "two")
+        mounts.clear()
+        remaining.write_text("changed")
+        clean()
+        self.assertEqual(remaining.read_text(), "changed")
+        remaining.write_text("two")
+        clean()
+        self.assertFalse(remaining.parent.exists())
+        self.assertTrue((tree / "unrelated").exists())
+        self.assertFalse(self.open().data["cleanup"])
+
     def test_referenced_moved_shared_and_interrupted_cleanup(self):
         receipt = self.releases / ("worker-" + TAG.split(":")[1] + ".id")
         lifecycle.write(receipt, IMAGE.encode())

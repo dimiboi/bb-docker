@@ -746,7 +746,7 @@ def deploy(root, action, sha, tmp):
     engine = "bb-engine" in env
     managed_engine = "engine" in old.get("images", {})
     require(managed_engine == ("policy" in old.get("images", {})), "Incomplete current engine service set")
-    activation = None if journal.completed else journal.data.get("activation")
+    activation = journal.data.get("activation")
     require(not activation or journal.active and engine, "Pending engine activation needs configuration")
     activating = bool(current and engine and not managed_engine)
     require(not managed_engine or engine, "Managed engine needs config/engine.env")
@@ -1039,7 +1039,7 @@ def deploy(root, action, sha, tmp):
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
                           or box_or_controller_change or journal.active and not journal.completed)
     if journal.completed:
-        if not journal.active["start"]["current"] and current:
+        if journal.active and not journal.active["start"]["current"] and current:
             lifecycle.remove(setup_record)
             if managed:
                 lifecycle.remove(pending)
@@ -1320,12 +1320,12 @@ def deploy(root, action, sha, tmp):
             return
     if not selected and needs_mutation:
         journal.publish(sha, record, tmp)
-    journal.finish(recovered=selected or not needs_mutation)
-    journal.retire(sha, record, docker, files)
     if not current:
         lifecycle.remove(setup_record)
         if bootstrap and managed:
             lifecycle.remove(pending)
+    journal.finish(recovered=selected or not needs_mutation)
+    journal.retire(sha, record, docker, files)
     print("Verified", sha)
 
 

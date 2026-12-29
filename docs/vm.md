@@ -35,6 +35,7 @@ From the repository root, run `just e2e` for the fast suite. Run `just e2e-full`
 - The VM shuts down and boots again. The test checks the same containers return, the worker reconnects, and markers in the controller home and a development volume survive. It repeats the worker and application probes.
 
 - Both guests interrupt first engine activation just after the policy loader starts, before deployment records its ID. Recovery and retry must preserve its ID and start time. The next interruption leaves the engine created but stopped. Recovery must leave it stopped and retry must start it in place. Both guests interrupt again before publication, recover current and retry the same revision. The full guest stops the managed worker before this recovery. Both guests check daemon and certificate identities, a development volume marker and both published images.
+- Both guests interrupt activation again after publication, between removal of the attempt marker and cleanup of the comparison. Plan and status must report pending cleanup. A repeat must reconcile it with stable starts, IDs and release metadata, and recovery must still succeed.
 - A separate controller replacement fails before selection and is recovered in place. After an interrupted cleanup, a repeat must reclaim eligible resources without changing starts, IDs or release metadata. Unrelated tags, live binds, existing backup markers and nested data must survive.
 
 ### Fast suite

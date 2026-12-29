@@ -97,9 +97,11 @@ Keep `config/engine.env`, the bridge, firewall, TLS and original volume in place
 
 The deployer compares every listed thread's project, environment, attached environments, host, visibility and archive state. It samples the oldest available event in each category, one uploaded attachment and one file under the enrolled machine's thread storage when available. Checks use the service accounts and stream file hashes locally. This is a sample, so the owner still needs independent data protection. A new offline recovery reports which earlier checks were unavailable and verifies restored access.
 
-Keep the private `.pending.json`, `.attempt.json` and `.scratch.json` records with the installation. A failed verification keeps the original samples for retry and recovery. Lost or inconsistent evidence requires operator review. Never clear it to force a retry.
+Keep the private `.pending.json`, `.attempt.json` and `.scratch.json` records with the installation. A failed verification keeps the original samples for retry and recovery. If cleanup stops after publication, the matching attempt ID in the current manifest lets deployment discard the completed comparison safely. Lost or inconsistent evidence requires operator review. Never clear it to force a retry.
 
 Plan and status report outstanding cleanup separately. Deploy and recover retry cleanup after verification, even when no service changes. Docker can retain images shared with other tags or referenced by running or stopped containers. Old release trees stay while bind mounts use them. A moved tag or uncertain ownership requires review. No cleanup touches the nested daemon, backups, host volumes or shared build cache.
+
+Before deleting an obsolete release tree, deployment verifies its contents and moves it to a private `releases/.retiring-*` path recorded in the journal. Leave these paths in place. After interruption, cleanup checks the directory identity, remaining file hashes and bind mounts before continuing. A conflict leaves that tree pending while other eligible resources can still be removed.
 
 ## Host maintenance
 

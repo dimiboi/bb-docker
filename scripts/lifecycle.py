@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import tempfile
 
+CLEANUP_ERRORS = (OSError, subprocess.TimeoutExpired, RuntimeError, SystemExit,
+                  ValueError, KeyError, IndexError, TypeError)
+
 
 def require(ok, message="Deployment evidence inconsistent. Stop for operator review."):
     if not ok:
@@ -66,16 +69,20 @@ class Journal:
         self.start = dict(current=current, manifest=digest(old), storage=storage(root))
         require(old.get("storage", self.start["storage"]) == self.start["storage"],
                 "Controller storage changed. Stop for operator review.")
-        self.completed = False
+        # finish() retires the marker before discarding the comparison. In
+        # that gap only the selected manifest can prove publication.
+        attempt = self.active.get("attempt") if self.active else self.data.get("attempt")
+        self.completed = bool(attempt and current and old.get("attempt") == attempt)
         if self.active:
-            attempt = self.active["attempt"]
             require(attempt and self.active["storage"] == self.start["storage"])
-            self.completed = old.get("attempt") == attempt or (
+            self.completed = self.completed or (
                 self.active.get("recovered") and self.active["start"] == self.start)
             if not self.completed:
                 require(self.active["start"] == self.start and self.data.get("attempt") == attempt
                         and self.data.get("comparison") is not None
                         and self.binding() == self.active)
+        if self.completed:
+            self.data = dict(cleanup=self.data.get("cleanup", {}))
         if report and (self.data.get("cleanup") or self.completed):
             print("Cleanup pending. Recheck retained tags, receipts and release binds.", flush=True)
         if report and self.active and not self.completed:
@@ -161,6 +168,47 @@ class Journal:
         directory.mkdir(mode=0o700)
         return directory
 
+    def retire_release(self, key, archive, mounts, files):
+        tree = self.root / "releases" / key
+        manifest = tree.with_suffix(".json")
+        require(not tree.is_symlink() and not manifest.is_symlink())
+        if bound_path(tree, mounts) or bound_path(manifest, mounts):
+            print("Cleanup retained release with live bind", key)
+            return False
+        contents = None
+        if tree.exists():
+            require(tree.is_dir())
+            contents = files(tree)
+            require(digest(contents) == archive)
+        if manifest.exists():
+            require(read(manifest)["archive"] == archive)
+            remove(manifest)
+        if contents is not None:
+            # Record a private destination before the atomic move. Once
+            # deletion starts, the original archive digest no longer matches.
+            retired = tree.with_name(".retiring-" + secrets.token_hex(16))
+            require(not retired.is_symlink() and not retired.exists() and not bound_path(retired, mounts))
+            stat = tree.stat()
+            identity = dict(device=stat.st_dev, inode=stat.st_ino, files=contents)
+            self.own(retired.name, identity)
+            tree.rename(retired)
+            sync(tree.parent)
+            del self.data["cleanup"][key]
+            self.save()
+            self.remove_retired(retired.name, identity, mounts, files)
+            del self.data["cleanup"][retired.name]
+        return True
+
+    def remove_retired(self, key, identity, mounts, files):
+        tree = self.root / "releases" / key
+        require(not tree.is_symlink() and not bound_path(tree, mounts))
+        if tree.exists():
+            stat = tree.stat()
+            require(tree.is_dir() and (stat.st_dev, stat.st_ino) == (identity["device"], identity["inode"]))
+            require(files(tree).items() <= identity["files"].items())
+            shutil.rmtree(tree)
+            sync(tree.parent)
+
     def retire(self, current, record, docker, files, *, receipt_only=None):
         """Deletion is optional. Persist each success and retry failures independently."""
         targets = self.data.get("cleanup", {})
@@ -175,34 +223,31 @@ class Journal:
                 item = json.loads(docker("inspect", ident))[0]
                 references.add(item["Image"])
                 mounts.extend(Path(m["Source"]).resolve() for m in item["Mounts"] if m["Type"] == "bind")
-            for key, value in list(targets.items()):
+        except CLEANUP_ERRORS:
+            print("Cleanup pending. Check Docker references privately.", flush=True)
+            return
+        for key, value in list(targets.items()):
+            try:
                 if receipt_only is not None:
                     if key != receipt_only:
                         continue
                     require(not tagged(docker, key))
                 if re.fullmatch("[a-f0-9]{40}", key):
-                    if key != current:
-                        tree = self.root / "releases" / key
-                        require(not tree.is_symlink() and (not tree.exists() or digest(files(tree)) == value))
-                        if any(tree == path or tree in path.parents or path in tree.parents for path in mounts):
-                            print("Cleanup retained release with live bind", key)
-                            continue
-                        manifest = tree.with_suffix(".json")
-                        if manifest.exists():
-                            require(read(manifest)["archive"] == value)
-                            remove(manifest)
-                        if tree.exists():
-                            shutil.rmtree(tree)
-                else:
-                    if key == record.get("worker", {}).get("tag"):
-                        del targets[key]
+                    if key != current and not self.retire_release(key, value, mounts, files):
                         continue
+                elif re.fullmatch(r"\.retiring-[a-f0-9]{32}", key):
+                    self.remove_retired(key, value, mounts, files)
+                elif key != record.get("worker", {}).get("tag"):
                     if not retire_tag(self.root, key, value, references, docker, receipt_only=bool(receipt_only)):
                         continue
-                del targets[key]
+                targets.pop(key, None)
                 self.save()
-        except (OSError, subprocess.TimeoutExpired, RuntimeError, SystemExit, ValueError, KeyError, IndexError, TypeError):
-            print("Cleanup pending. Check ownership and Docker references privately.", flush=True)
+            except CLEANUP_ERRORS:
+                print("Cleanup pending. Check ownership and Docker references privately.", flush=True)
+
+
+def bound_path(target, mounts):
+    return any(target == path or target in path.parents or path in target.parents for path in mounts)
 
 
 def tagged(docker, tag):

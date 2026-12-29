@@ -27,7 +27,8 @@ def interrupt(vm, revision, point):
             zipfile.ZipFile(result, "w", zipfile.ZIP_DEFLATED) as changed:
         for name in original.namelist():
             data = original.read(name)
-            if name == "__main__.py":
+            module = "scripts/lifecycle.py" if point == "completion" else "__main__.py"
+            if name == module:
                 startup = '                compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--no-recreate", s)'
                 line, replacement = {
                     "policy": (startup, startup + '\n                if s == "policy":\n'
@@ -37,6 +38,8 @@ def interrupt(vm, revision, point):
                                  '                    raise SystemExit("fixture creation")\n' + startup),
                     "selection": ('        journal.publish(sha, record, tmp)',
                                   '        raise SystemExit("fixture selection")'),
+                    "completion": ('        remove(self.marker)',
+                                   '        remove(self.marker)\n        raise SystemExit("fixture completion")'),
                     "cleanup": ('    journal.retire(sha, record, docker, files)',
                                 '    raise SystemExit("fixture cleanup")'),
                     "upload": ('    observations(comparison)',
@@ -127,11 +130,15 @@ def activation(vm, revision):
     require(b"activation pending" in result.stdout and metadata(vm) == before, "Activation recovery published")
     for name in ("bb-engine", "bb-engine-policy"):
         require(vm.ids()[name] == pending[name], "Recovery replaced a pending service")
-    vm.deploy(revision)
+    interrupt(vm, revision, "completion")
     saved = record(vm)
     require({"engine", "policy"} <= saved["images"].keys(), "Activation did not publish both images")
     check_images(vm, saved)
+    for action in ("plan", "status"):
+        result = vm.deploy(revision, action, capture=True)
+        require(b"Cleanup pending" in result.stdout, "Published activation must report pending cleanup")
     stable(vm, revision)
+    vm.deploy(revision, "recover")
     require(read(vm, inspect_policy) == policy, "Retry replaced or restarted the policy loader")
     vm.script("check", "persist")
     require(engine(vm) == original, "Engine identity changed through activation recovery")

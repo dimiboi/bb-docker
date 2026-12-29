@@ -852,6 +852,59 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assert_deploy_refused_without_writes("recover", SystemExit, "settings")
         self.assert_activation_pending(saved, journal)
 
+    def test_markerless_activation_needs_matching_publication(self):
+        saved, journal = self.pending_activation()
+        journal.marker.unlink()
+        for action in ("status", "plan", "deploy", "recover"):
+            with self.assertRaisesRegex(SystemExit, "Pending engine activation"):
+                self.deploy(action, FIRST)
+        self.assertEqual(host._release_metadata(self.releases, FIRST), saved)
+        self.assertEqual(host.lifecycle.read(journal.path), journal.data)
+        self.assertEqual(self.events, [])
+
+    def test_published_activation_survives_interrupted_sample_removal(self):
+        saved, journal = self.pending_activation()
+        tree = self.releases / SECOND
+        tree.mkdir()
+        journal.own(SECOND, host.digest(host.files(tree)))
+        save = host.lifecycle.Journal.save
+
+        def interrupt_after_marker(pending):
+            if not pending.marker.exists():
+                raise InterruptedError
+            save(pending)
+
+        with patch.object(host.lifecycle.Journal, "save", interrupt_after_marker), \
+                self.assertRaises(InterruptedError):
+            self.deploy("deploy", FIRST)
+        published = host._release_metadata(self.releases, FIRST)
+        self.assertEqual(published["images"], saved["images"] | journal.data["activation"]["images"])
+        self.assertEqual(published["attempt"], journal.data["attempt"])
+        self.assertFalse(journal.marker.exists())
+        leftover = journal.path.read_bytes()
+        self.events.clear()
+        with patch.object(host, "provider_version", return_value="fixture"):
+            for action in ("status", "plan"):
+                self.deploy(action, FIRST)
+                self.assertEqual(journal.path.read_bytes(), leftover)
+                self.assertTrue(tree.exists())
+        for action in ("deploy", "recover"):
+            self.deploy(action, FIRST)
+            self.assertEqual(host.lifecycle.read(journal.path), {"cleanup": {}})
+            self.assertFalse(tree.exists())
+            self.assertEqual(host._release_metadata(self.releases, FIRST), published)
+        self.assertEqual(set(self.events), {("idle",)})
+        self.assertEqual(self.box.actions, [])
+
+        self.live["bb"]["State"]["Running"] = False
+        with patch.object(host.continuity, "observe", return_value={"offline": True}) as observe:
+            self.deploy("recover")
+        first = observe.call_args_list[0].kwargs
+        self.assertTrue(first["offline"])
+        self.assertIsNone(first["before"])
+        self.assertTrue(self.live["bb"]["State"]["Running"])
+        self.assertEqual(host._release_metadata(self.releases, FIRST), published)
+
     def test_resume_running_policy_before_id_was_saved(self):
         saved, journal = self.pending_activation()
         wanted = host.inputs()
