@@ -69,8 +69,7 @@ class Journal:
         self.start = dict(current=current, manifest=digest(old), storage=storage(root))
         require(old.get("storage", self.start["storage"]) == self.start["storage"],
                 "Controller storage changed. Stop for operator review.")
-        # finish() retires the marker before discarding the comparison. In
-        # that gap only the selected manifest can prove publication.
+        # Only the selected manifest can prove publication without a marker.
         attempt = self.active.get("attempt") if self.active else self.data.get("attempt")
         self.completed = bool(attempt and current and old.get("attempt") == attempt)
         if self.active:
@@ -81,6 +80,9 @@ class Journal:
                 require(self.active["start"] == self.start and self.data.get("attempt") == attempt
                         and self.data.get("comparison") is not None
                         and self.binding() == self.active)
+        elif not self.completed:
+            require("comparison" not in self.data,
+                    "Missing attempt marker. Stop for operator review.")
         if self.completed:
             self.data = dict(cleanup=self.data.get("cleanup", {}))
         if report and (self.data.get("cleanup") or self.completed):
@@ -102,7 +104,7 @@ class Journal:
             require(recovery or self.data["candidate"] == candidate,
                     "Interrupted deployment. Recover current before changing candidate.")
             return
-        if self.data.get("candidate") != candidate or "comparison" in self.data:
+        if self.data.get("candidate") != candidate:
             self.data = dict(cleanup=self.data.get("cleanup", {}))
         if "attempt" not in self.data:
             self.data.update(attempt=secrets.token_hex(16), candidate=candidate)
@@ -128,11 +130,17 @@ class Journal:
     def finish(self, *, recovered=False):
         if recovered:
             write(self.marker, dict(self.active, recovered=True))
+        # Recovery has no new manifest. Keep its proof until the comparison
+        # is durably retired, including when resuming an interrupted finish.
+        recovery = recovered or self.active.get("recovered")
+        self.data = dict(cleanup=self.data.get("cleanup", {}))
+        if recovery:
+            self.save()
         remove(self.marker)
+        if not recovery:
+            self.save()
         self.active = {}
         self.completed = False
-        self.data = dict(cleanup=self.data.get("cleanup", {}))
-        self.save()
 
     def intent(self, name, tag):
         self.data.setdefault("intent", {})[name] = tag

@@ -773,10 +773,12 @@ def deploy(root, action, sha, tmp):
                 "Engine resources lack matching activation evidence. Stop for operator review.")
     allow_stopped = restoring and bool(old.get("worker"))
     worker, box = worker_id(allow_stopped=allow_stopped)
-    if journal.active and not journal.completed:
-        install = journal.data["comparison"].get("install")
+    original = journal.data.get("comparison", {})
+    if original:
+        install = original.get("install")
         require(not install or worker and inspect(worker)["Config"]["Labels"]["bbbox.install"] == install,
                 "Interrupted deployment belongs to another installation. Stop for operator review.")
+        require(original.get("box", box) == box, "Interrupted adoption belongs to another box")
     network = bridge()
     offline = "bb" in live and not live["bb"]["State"]["Running"]
     fresh = "bb" not in live or (starting and offline)
@@ -850,6 +852,12 @@ def deploy(root, action, sha, tmp):
     require(not prior or managed, "Refusing to abandon a managed worker")
     adopting = managed and not bootstrap and not prior and not selected
     require(not adopting or worker, "First adoption requires an existing connected worker")
+    # Current has no managed enrollment during first adoption. Its recovery
+    # must still verify the original machine before retiring the comparison.
+    adoption_machine = original.get("machine", "")
+    if adoption_machine and not managed and not offline:
+        managed_box._existing_machine(managed_box._inspect_worker(worker, box), box,
+                                      adoption_machine, apply=False)
     controller_changed = False
     box_actions = []
 
@@ -894,7 +902,7 @@ def deploy(root, action, sha, tmp):
         require(not selected or desired and desired["inputs"] == key,
                 "Target release has no compatible managed worker")
         state = (desired.copy() if desired and desired["inputs"] == key else
-                 worker_image(releases, key, prior["machine"] if prior else ""))
+                 worker_image(releases, key, prior["machine"] if prior else adoption_machine))
         built = journal.data.get("built", {}).get("worker")
         retry_build = not state["image"] and built and built["tag"] == state["tag"]
         if retry_build:
@@ -1045,6 +1053,8 @@ def deploy(root, action, sha, tmp):
                 lifecycle.remove(pending)
         journal.finish()
     if not needs_mutation and not journal.data.get("candidate"):
+        if managed:
+            check_codex(codex, worker, box, final=True)
         verify(worker, engine and (not selected or managed_engine))
         journal.retire(current, old, docker, files)
         return
@@ -1097,9 +1107,7 @@ def deploy(root, action, sha, tmp):
         require(not selected or expected[s] == saved["images"][s], "Recovery tag drift")
         journal.bound(s, tag, expected[s])
 
-    deferred = set()
-    if managed and offline and not fresh:
-        deferred = {"policy", "engine"}
+    deferred = ENGINE if offline and not fresh else ()
     for s in changed:
         if s not in deferred:
             prepare(s)
@@ -1155,6 +1163,8 @@ def deploy(root, action, sha, tmp):
         if managed and worker:
             result["endpoint"] = endpoint
             result["install"] = inspect(worker)["Config"]["Labels"]["bbbox.install"]
+            if adopting:
+                result.update(box=box, machine=state["machine"])
             require(not (before or {}).get("install") or result["install"] == before["install"],
                     "Installation changed during deployment")
         return result
@@ -1240,11 +1250,14 @@ def deploy(root, action, sha, tmp):
                 compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
             if deferred and offline:
                 print(f"Recreated {s} for offline controller recovery", flush=True)
-            if s == "bb" and managed and worker:
+            if s == "bb" and worker and (managed or adoption_machine):
                 _wait_box_cli()
-                if inspect(worker)["State"]["Running"]:
-                    require(managed_box.check_plugin(pin) == "running", "BB Box source check failed")
-                    managed_box._wait_connected(box, managed_box.WORKER_NAME, state["machine"])
+                selected_worker = managed_box._inspect_worker(worker, box)
+                if selected_worker.running:
+                    if managed:
+                        require(managed_box.check_plugin(pin) == "running", "BB Box source check failed")
+                    managed_box._wait_connected(box, selected_worker.name,
+                                                state["machine"] if managed else adoption_machine)
             if s == "bb" and offline and not fresh:
                 verify(None, False)
                 idle()
@@ -1300,6 +1313,9 @@ def deploy(root, action, sha, tmp):
     require(worker_id()[0] == worker and final_network and (not network or network == final_network),
             "Worker/network changed")
     observations(comparison)
+    if comparison.get("machine"):
+        managed_box._existing_machine(managed_box._inspect_worker(worker, box), box,
+                                      comparison["machine"], apply=False)
     require(images == expected, "Verified service image mismatch")
     record = dict(archive=digest(files(src)), inputs=wanted, images=images, network=final_network,
                   box=box, firewall=firewall)

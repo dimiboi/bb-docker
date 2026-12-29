@@ -599,6 +599,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.enterContext(patch.object(box.subprocess, "run", new=self.run_box))
         self.enterContext(patch.object(box.time, "sleep"))
         self.enterContext(patch.object(host.continuity, "observe", return_value={}))
+        self.real_check_codex = host.check_codex
         self.enterContext(patch.multiple(
             host, SOCKET=str(socket), docker=self.docker,
             command=self.command,
@@ -787,6 +788,18 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.live["bb"]["State"]["Running"] = False
         self.assert_deploy_refused_without_writes("recover", SystemExit, "operator review")
 
+    def test_lost_marker_cannot_discard_missing_upload(self):
+        self.use_baseline_worker_image()
+        journal = host.lifecycle.Journal(self.root, FIRST, host._release_metadata(self.releases, FIRST))
+        journal.begin(SECOND, False)
+        journal.arm(dict(worker=True, upload={"path": ["p", "file"], "digest": "original"}))
+        journal.marker.unlink()
+        with patch.object(host.continuity, "observe", return_value={"upload": None}) as observe:
+            for action in ("recover", "deploy"):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "operator review")
+                self.assertEqual(host.lifecycle.read(journal.path), journal.data)
+            observe.assert_not_called()
+
     def test_unverified_candidate_cannot_publish_its_source(self):
         self.box.fail_rebuild = True
         with self.assertRaisesRegex(RuntimeError, "Rebuild BB Box machine failed"):
@@ -856,7 +869,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         saved, journal = self.pending_activation()
         journal.marker.unlink()
         for action in ("status", "plan", "deploy", "recover"):
-            with self.assertRaisesRegex(SystemExit, "Pending engine activation"):
+            with self.assertRaisesRegex(SystemExit, "Missing attempt marker"):
                 self.deploy(action, FIRST)
         self.assertEqual(host._release_metadata(self.releases, FIRST), saved)
         self.assertEqual(host.lifecycle.read(journal.path), journal.data)
@@ -1026,6 +1039,33 @@ class UpstreamDeploymentTests(unittest.TestCase):
             with patch.multiple(self.box, **changes):
                 self.assert_deploy_refused_without_writes("deploy", RuntimeError, "source|pin|revision")
 
+    def test_interrupted_adoption_requires_original_enrollment(self):
+        self.matching_adoption()
+        with patch.object(host, "verify", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.deploy("deploy")
+        pending = self.root / ".pending.json"
+        original = pending.read_bytes()
+        comparison = json.loads(original)["comparison"]
+        self.assertEqual((comparison["box"], comparison["machine"]), (BOX_ID, MACHINE))
+        with patch.object(self.box, "machine", "replacement-enrollment"):
+            for action in ("deploy", "recover"):
+                self.assert_deploy_refused_without_writes(action, RuntimeError, "machine ID changed")
+                self.assertEqual(pending.read_bytes(), original)
+        self.deploy("deploy")
+        self.assertEqual(host._release_metadata(self.releases, SECOND)["worker"]["machine"], MACHINE)
+
+    def test_adoption_rechecks_enrollment_before_publication(self):
+        self.matching_adoption()
+        def sample(*args, before=None, **kwargs):
+            if before is not None:
+                self.box.machine = "replacement-enrollment"
+            return {}
+        with patch.object(host.continuity, "observe", side_effect=sample), \
+                self.assertRaisesRegex(RuntimeError, "machine ID changed"):
+            self.deploy("deploy")
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+        self.assertTrue((self.root / ".attempt.json").exists())
+
     def test_identity_changed_during_build(self):
         original = self.command
         def changed(*args, **kwargs):
@@ -1087,6 +1127,49 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertEqual((self.box.container, self.box.image, self.box.machine),
                          (NEW, IMAGE, MACHINE))
         self.assertTrue(self.box.running)
+
+    def test_noop_recovery_refuses_codex_drift_before_cleanup(self):
+        self.use_baseline_worker_image()
+        inventory = dict(homes={"bb.local-38886": True}, locked=True, policy="drift")
+        with patch.object(host, "check_codex", self.real_check_codex), \
+                patch.object(host, "codex_inventory", return_value=inventory), \
+                patch.object(host.lifecycle.Journal, "retire") as retire:
+            with self.assertRaisesRegex(SystemExit, "Codex policy drift"):
+                self.deploy("recover")
+            retire.assert_not_called()
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(set(self.events), {("idle",)})
+
+    def test_controller_recovery_waits_for_selected_box_name(self):
+        self.use_baseline_worker_image()
+        self.live["bb"]["State"]["Running"] = False
+        with patch("test_box.NAME", "other-box"):
+            self.deploy("recover")
+        self.assertIn(("up", "bb"), self.events)
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(self.box.machine, MACHINE)
+
+    def test_offline_unmanaged_recovery_defers_engine_tags_until_verified_idle(self):
+        self.make_current_unmanaged()
+        tags = [self.model[s]["image"] for s in host.ENGINE]
+        for tag in tags:
+            self.tags[tag] = "sha256:" + "9" * 64
+        for check in ("verify", "idle"):
+            with self.subTest(check=check):
+                for service in ("bb", *host.ENGINE):
+                    self.live[service]["State"]["Running"] = False
+                with patch.object(host, check, side_effect=SystemExit("refused")), \
+                        self.assertRaisesRegex(SystemExit, "refused"):
+                    self.deploy("recover")
+                self.assertTrue(self.live["bb"]["State"]["Running"])
+                for tag in tags:
+                    self.assertEqual(self.tags[tag], "sha256:" + "9" * 64)
+                self.assertFalse(any(tag.startswith(("bb-deploy/policy:", "bb-deploy/engine:"))
+                                     for tag in self.tags))
+        self.live["bb"]["State"]["Running"] = False
+        self.deploy("recover")
+        for service in host.ENGINE:
+            self.assertTrue(self.live[service]["State"]["Running"])
 
     def use_baseline_worker_image(self):
         self.box.tag = host._release_metadata(self.releases, FIRST)["worker"]["tag"]

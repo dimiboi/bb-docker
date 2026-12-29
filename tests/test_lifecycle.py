@@ -53,6 +53,19 @@ class JournalTests(unittest.TestCase):
         j.begin(FIRST, True)
         self.assertTrue(j.arm(dict(offline=True))["offline"])
 
+    def test_recovery_retires_comparison_before_removing_marker(self):
+        self.j.own(TAG, IMAGE)
+        self.j.arm({"upload": "original"})
+        def unlink_then_crash(path):
+            path.unlink()
+            raise InterruptedError
+        with patch.object(lifecycle, "remove", unlink_then_crash), self.assertRaises(InterruptedError):
+            self.j.finish(recovered=True)
+        retry = self.open()
+        self.assertEqual(retry.data, {"cleanup": {TAG: IMAGE}})
+        retry.begin(FIRST, True)
+        self.assertEqual(retry.arm({"offline": True}), {"offline": True})
+
     def test_atomic_selection_after_staged_manifest(self):
         self.j.arm({"threads": {}})
         record = {"images": {}}
