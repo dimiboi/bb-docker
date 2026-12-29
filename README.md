@@ -15,7 +15,7 @@ Start a task from your laptop or phone, close the lid, and let the agent keep wo
 - **Controller.** The BB server runs in Docker and stores threads, identity and plugin data in `data/`. The host publishes only `127.0.0.1:38886`. The managed controller sets `machineServerUrl` to `http://bb.local:38886`. Worker sessions connect directly over the Docker bridge. Client access still uses BB Connect, so no inbound port is needed.
 - **Persistent worker.** An Ubuntu container where Codex, Claude Code and Pi edit repositories and run commands. BB Box can replace the container while keeping checkouts, sign-ins and machine identity on a per-box home volume.
 - **Optional development engine.** A separate rootless Docker daemon, reached over mutual TLS. Agents can build images and run Compose stacks without access to the host socket.
-- **Reviewed deployments.** Preview the changes, deploy a Git commit over SSH, check for drift and recover or roll back using retained images.
+- **Reviewed deployments.** Preview the changes, deploy a Git commit over SSH, check for drift and recover the verified current release using its exact images.
 - **Agent setup.** The [worker image](worker/Dockerfile) supplies OpenSpec and ten skills, Chrome for Testing, sandbox policies, the BB CLI and Docker launchers, and pinned fnm 1.39.0 with Node.js 26.15.1 for agents while keeping BB on bundled Node 24.21.0.
 - **Tests.** Offline checks, plus an end-to-end deployment suite in a disposable Debian VM that also runs on GitHub Actions.
 
@@ -68,10 +68,6 @@ Existing installations keep their worker unmanaged until you opt in. Review the 
 | `just deploy` | Deploys the committed `HEAD` over SSH. |
 | `just status` | Shows the current release and service health. |
 | `just recover` | Repair a failed upgrade by reapplying the last verified release. |
-| `just backup` | Create and verify a narrowed state backup on the host (images skipped by default). |
-| `just backup-images` | Create a backup including compressed service image archives. |
-| `just restore <backup-id>` | Restore a verified backup. A full restore discards later changes outside preserved excluded worker paths. |
-| `just rollback` | Reapplies the previous release. Persistent data is not reverted. |
 | `just e2e` | Fast VM lifecycle and deployment checks. |
 | `just e2e-full` | Full worker image upgrade, recovery and sandbox suite in a disposable VM. |
 
@@ -85,7 +81,7 @@ Run `just` for the full list. The [deployment guide](docs/operations.md#deploy-r
 | [Agents](docs/agents.md) | Provider sign-in, Codex and Claude Code sandbox policies, browser automation, Pi and local inference. |
 | [Security model](docs/security.md) | Trust boundaries, command sandboxes, AppArmor and seccomp, network rules and credential exposure. |
 | [Development engine](docs/development-engine.md) | The rootless Docker daemon for tests, its TLS client and adapting real projects. |
-| [Operations](docs/operations.md) | Deployments, updates, capacity, troubleshooting, backups and start order. |
+| [Operations](docs/operations.md) | Deployments, updates, capacity, troubleshooting, independent data protection and start order. |
 | [VM tests](docs/vm.md) | The disposable Debian guest, GitHub Actions and what the suite proves. |
 | [Third-party notices](docs/third-party.md) | Adapted Moby security profiles and dependencies. |
 

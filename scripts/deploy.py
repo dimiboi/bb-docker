@@ -11,14 +11,6 @@ import subprocess
 import zipfile
 
 
-BACKUP_ID = re.compile(r"[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9][A-Za-z0-9-]{0,159}")
-
-
-def backup_reason(value):
-    text = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:48].strip("-")
-    return text or "manual"
-
-
 def target(path):
     settings = {}
     if path.exists():
@@ -52,7 +44,7 @@ def release(revision):
     return git("archive", "--format=tar", revision)
 
 
-def payload(action, root, revision, *extra):
+def payload(action, root, revision):
     # Send importable modules from the same commit as the release. Compress
     # the application to stay below Linux's 128 KiB per-argument limit.
     app = io.BytesIO()
@@ -60,43 +52,25 @@ def payload(action, root, revision, *extra):
         bundle.writestr("__main__.py", git("show", revision + ":scripts/host.py"))
         for package in ("scripts", "worker"):
             bundle.writestr(package + "/__init__.py", b"")
-        for module in ("scripts/archive.py", "scripts/box.py", "worker/codex_guard.py"):
+        for module in ("scripts/continuity.py", "scripts/sample.py", "scripts/lifecycle.py", "scripts/box.py", "worker/codex_guard.py"):
             bundle.writestr(module, git("show", revision + ":" + module))
     encoded = base64.b64encode(app.getvalue()).decode()
     launcher = git("show", revision + ":scripts/ssh.py").decode()
-    command = shlex.join(["python3", "-I", "-c", launcher, encoded, action, root, revision, *extra])
+    command = shlex.join(["python3", "-I", "-c", launcher, encoded, action, root, revision])
     return command, release(revision) if action in ("plan", "deploy") else b""
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "deploy", "status", "rollback", "recover",
-                                           "backup", "restore"))
-    parser.add_argument("argument", nargs="?")
-    parser.add_argument("--images", action="store_true",
-                        help="include compressed service image archives in a backup")
-    arguments = parser.parse_args()
-    action = arguments.action
-    extra = ()
-    if arguments.images and action != "backup":
-        raise SystemExit("--images is only valid with backup")
-    if action == "restore":
-        if not arguments.argument or not BACKUP_ID.fullmatch(arguments.argument):
-            raise SystemExit("restore requires one exact backup ID")
-        extra = (arguments.argument,)
-    elif action == "backup":
-        extra = (backup_reason(arguments.argument or "manual"),)
-        if arguments.images:
-            extra += ("--images",)
-    elif arguments.argument is not None:
-        raise SystemExit(f"{action} does not take an argument")
+    parser.add_argument("action", choices=("plan", "deploy", "status", "recover"))
+    action = parser.parse_args().action
     os.chdir(Path(__file__).resolve().parents[1])
     host, root = target(Path(".deploy.env"))
     if action in ("plan", "deploy") and git("status", "--porcelain", "--untracked-files=all"):
         raise SystemExit("Commit or set aside local changes first. Only committed files are deployed.")
 
     revision = git("rev-parse", "--verify", "HEAD").decode().strip()
-    command, archive = payload(action, root, revision, *extra)
+    command, archive = payload(action, root, revision)
     print(f"{action} on {host} in {root} (client revision {revision[:12]})", flush=True)
     return subprocess.run(
         ["ssh", "-T", "-a", "-o", "BatchMode=yes", host, command], input=archive

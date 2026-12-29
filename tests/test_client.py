@@ -28,14 +28,16 @@ class ClientTests(unittest.TestCase):
             shutil.copy(ROOT / "scripts/deploy.py", root / "scripts")
             shutil.copy(ROOT / ".gitignore", root)
             shutil.copy(ROOT / "scripts/ssh.py", root / "scripts")
-            archive = "ARCHIVE = True\n"
-            (root / "scripts/archive.py").write_text(archive)
+            (root / "scripts/lifecycle.py").write_text("journal")
+            for name in ("continuity", "sample"):
+                (root / f"scripts/{name}.py").write_text(name)
             box = "BOX = True\n"
             (root / "scripts/box.py").write_text(box)
             host_program = "print('host script')\n"
             (root / "worker").mkdir()
             (root / "worker/codex_guard.py").write_text("guard")
-            program = {"__main__.py": host_program, "scripts/archive.py": archive, "scripts/box.py": box,
+            program = {"__main__.py": host_program, "scripts/box.py": box, "scripts/lifecycle.py": "journal",
+                       "scripts/sample.py": "sample", "scripts/continuity.py": "continuity",
                        "worker/codex_guard.py": "guard", "scripts/__init__.py": "", "worker/__init__.py": ""}
             (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")
@@ -75,31 +77,10 @@ class ClientTests(unittest.TestCase):
             revision = run("git", "rev-parse", "HEAD")
             (root / "command").unlink()
             (root / "input").unlink()
-            run(*client, "backup", "My Reason")
-            sent, remote_args = remote((root / "command").read_text())
-            self.assertEqual(sent, program)
-            self.assertEqual(remote_args, ["backup", "/srv/bb", revision, "my-reason"])
-            self.assertEqual((root / "input").read_bytes(), b"")
-            (root / "command").unlink()
-            (root / "input").unlink()
-            run(*client, "backup", "My Reason", "--images")
-            sent, remote_args = remote((root / "command").read_text())
-            self.assertEqual(sent, program)
-            self.assertEqual(remote_args, ["backup", "/srv/bb", revision, "my-reason", "--images"])
-            self.assertEqual((root / "input").read_bytes(), b"")
-            (root / "command").unlink()
-            (root / "input").unlink()
-            run(*client, "plan", "--images", success=False)
-            backup_id = "20261223T142500Z-manual"
-            run(*client, "restore", backup_id)
-            sent, remote_args = remote((root / "command").read_text())
-            self.assertEqual(sent, program)
-            self.assertEqual(remote_args, ["restore", "/srv/bb", revision, backup_id])
-            self.assertEqual((root / "input").read_bytes(), b"")
-            (root / "command").unlink()
-            run(*client, "restore", "../escape", success=False)
-            self.assertFalse((root / "command").exists())
-            (root / "command").unlink(missing_ok=True)
+            for args in (("backup",), ("backup-images",), ("restore", "id"), ("rollback",),
+                         ("plan", "--images"), ("deploy", "extra")):
+                run(*client, *args, success=False)
+                self.assertFalse((root / "command").exists())
             (root / "README.md").write_text("uncommitted")
             run(*client, "deploy", success=False)
             run("git", "add", "-f", ".deploy.env", "README.md")
@@ -307,32 +288,6 @@ class CodexPolicyTests(unittest.TestCase):
             self.host.check_codex(self.target, "worker", "example", replacement_image="sha256:" + "b" * 64)
             self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"])
             copy.assert_not_called()
-
-    def test_restore_refuses_stopped_policy_drift_before_compose(self):
-        image = "sha256:" + "a" * 64
-        item = {"State": {"Running": False, "Status": "exited"}, "Image": image, "Mounts": []}
-        revision = "a" * 40
-        release = self.root / "releases" / revision
-        (release / "config").mkdir(parents=True)
-        shutil.copyfile(self.controller, release / "config/controller.json")
-        (release / self.host.CODEX_POLICY).parent.mkdir(parents=True)
-        (release / self.host.CODEX_POLICY).write_text(self.original)
-        (release / "docker-compose.yaml").touch()
-        metadata = release.with_suffix(".json")
-        metadata.write_text(json.dumps({
-            "archive": self.host.digest(self.host.files(release)),
-            "bbBoxSource": {"origin": self.host.managed_box.REPO, "commit": self.host.managed_box.PIN},
-        }))
-        metadata.chmod(0o600)
-        manifest = {"releases": {"current": revision},
-                    "worker": {"present": True, "box": "example", "image": image}}
-        with patch.object(self.host, "environment", return_value={}), patch.object(
-                self.host, "inspect", return_value=item), patch.object(
-                self.host, "docker", return_value=json.dumps(self.live)) as docker, patch.object(
-                self.host.subprocess, "run", return_value=self.policy_archive("changed")), patch(
-                "sys.stdout", new=io.StringIO()), self.assertRaisesRegex(SystemExit, "policy drift"):
-            self.host._restore_release_containers(self.root, manifest, {"container": "c" * 64})
-        self.assertEqual([call.args[0] for call in docker.call_args_list], ["volume", "run"])
 
     @staticmethod
     def policy_archive(policy):

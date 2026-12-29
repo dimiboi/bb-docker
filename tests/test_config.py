@@ -102,6 +102,7 @@ class ComposeConfigTests(OfflineTest):
         rev = "a" * 40
         src = self.root / "releases" / rev
         (src / "engine").mkdir(parents=True)
+        (self.root / "data").mkdir()
         (src / "engine/seccomp.json").write_text('{"syscalls":[]}')
         (self.root / "current").symlink_to("releases/" + rev)
         options = ["apparmor=bb-rootless-v1", "systempaths=unconfined"]
@@ -141,7 +142,7 @@ class ComposeConfigTests(OfflineTest):
                 return out.getvalue()
 
         with patch.dict(os.environ), patch.multiple(
-                host, environment=lambda _: {"bb-engine": "env"}, inventory=lambda *a, **kw: live,
+                host, engine_identity=lambda: "volume", version=lambda _: rendered, environment=lambda _: {"bb-engine": "env"}, inventory=lambda *a, **kw: live,
                 worker_id=lambda **kw: (BOX_ID, BOX), bridge=lambda: "bridge",
                 docker=lambda *a, **kw: rendered, check_auth=lambda: None, idle=lambda: None,
                 check_state=lambda *a: None, recovery_matches=lambda _: True,

@@ -50,5 +50,5 @@ jobs:
           test -r /dev/kvm
           test -w /dev/kvm
           limactl validate vm/debian.yaml
-      - name: Test installation, upgrade, rollback and cold boot
+      - name: Test installation, upgrade, current recovery and cold boot
         run: python3 -m vm.run "${{ matrix.suite }}"

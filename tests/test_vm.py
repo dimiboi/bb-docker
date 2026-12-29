@@ -58,6 +58,8 @@ class ClaudeVMTests(unittest.TestCase):
             return next(self.checks)
         if args[5:7] == ("project", "create"):
             return b'{"id":"proj_fixture"}'
+        if args[5:8] == ("project", "attachment", "upload"):
+            return b'{"path":"fixture-upload.txt"}'
         if args[5:7] == ("thread", "stop"):
             self.assertEqual(args[7], "second")
         if args[5:7] == ("project", "delete"):
@@ -81,6 +83,16 @@ class ClaudeVMTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "another native Goal evaluation"):
             check_claude.main(self.worker, "machine")
         self.assertEqual(self.cleanup, ["project", "server", "context", "directory"])
+
+    def test_seed_uses_real_project_upload_without_changing_provider_prompt(self):
+        with patch.object(Path, "write_text") as save:
+            check_claude.main(self.worker, "machine", "seed")
+        self.command.assert_any_call("docker", "exec", "-i", "bb", "bb", "project", "attachment",
+                                     "upload", "proj_fixture", "--client-file", "/tmp/fixture.txt",
+                                     "--json", data=None)
+        self.turn.assert_called_with("proj_fixture", "ordinary")
+        self.assertEqual(json.loads(save.call_args.args[0]), ["first", "second", "second", "fixture-upload.txt"])
+        self.assertNotIn("project", self.cleanup)
 
     def test_replacement_only_runs_ordinary_probe(self):
         check_claude.main(self.worker, "machine", "ordinary")
@@ -254,7 +266,7 @@ class VMTests(unittest.TestCase):
     @patch("vm.run.full_lifecycle")
     @patch("vm.run.lifecycle")
     @patch("vm.run.VM", autospec=True)
-    def test_suites_use_distinct_provisioning_and_lifecycles(self, vm_factory, fast, full):
+    def test_suites_use_one_guest_each_with_distinct_lifecycles(self, vm_factory, fast, full):
         guest = vm_factory.return_value
         guest.directory = run.HOME / "unused"
         guest.name = "disposable-test-guest"
@@ -266,11 +278,10 @@ class VMTests(unittest.TestCase):
         self.assertRegex(full_guest.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
         self.assertEqual(guest.script.call_args_list,
                          [call("provision", "fast"), call("provision", "full")])
-        guest.test.assert_called_once_with(revision)
+        guest.test.assert_called_once_with(revision, disposable=True)
         fast.assert_called_once_with(guest, revision)
         full.assert_called_once_with(guest, revision)
-        self.assertEqual(guest.stop.call_args_list,
-                         [call(destroy=True), call(destroy=True)])
+        self.assertEqual(guest.stop.call_args_list, [call(destroy=True)] * 2)
 
     @patch("vm.run.git", return_value=b"echo committed worker checks")
     @patch.object(run.VM, "worker", return_value="b" * 64)
@@ -323,30 +334,37 @@ class VMTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "reviewed upstream pin"):
                     self.vm.verify_box_source()
 
+    @patch("vm.run.scenarios")
     @patch("vm.run.cold_boot")
     @patch("vm.run.refuse_queued_upgrade")
     @patch("vm.run.fixture_checkout")
     @patch("vm.run.current_release")
     @patch("vm.run.worker_state")
     @patch("vm.run.VM", autospec=True)
-    def test_fast_lifecycle_preserves_worker_through_recovery_rollback_and_boot(
-            self, factory, worker, current, checkout, refuse_queued, boot):
+    def test_fast_lifecycle_preserves_worker_through_recovery_and_boot(
+            self, factory, worker, current, checkout, refuse_queued, boot, scenarios):
         vm = factory.return_value
         revision, upgraded, failed = ("a" * 40, "b" * 40, "c" * 40)
-        controller, new_controller, rolled_back = (dict(bb=value, worker="worker")
-                                                   for value in ("original", "new", "rollback"))
-        vm.ids.side_effect = [controller, new_controller, new_controller, rolled_back]
-        checkout.return_value.__enter__.return_value.side_effect = [upgraded, failed]
+        controller, new_controller, recovered = (dict(bb=value, worker="worker")
+                                                   for value in ("original", "new", "recovered"))
+        vm.ids.side_effect = [controller, new_controller, new_controller, recovered]
+        checkout.return_value.__enter__.return_value.side_effect = ["intermediate", upgraded, failed]
         rejected = subprocess.CompletedProcess([], 1, b"bb build setup", b"docker compose -p failed")
-        vm.deploy.side_effect = [None, rejected, None, None, None, None]
+        def deploy(commit, *args, **kwargs):
+            if commit in (failed, upgraded):
+                checkout.return_value.__exit__.assert_not_called()
+            return rejected if commit == failed else None
+        vm.deploy.side_effect = deploy
         run.lifecycle(vm, revision)
         refuse_queued.assert_called_once_with(vm, revision, upgraded)
         self.assertEqual(vm.deploy.call_args_list, [
-            call(upgraded), call(failed, capture=True, check=False), call(upgraded, "recover"),
-            call(upgraded, "status"), call(revision, "rollback"), call(revision, "status"),
+            call("intermediate"), call(failed, capture=True, check=False), call(upgraded, "recover"),
+            call(upgraded, "status"), call(upgraded, "status"),
         ])
-        vm.ssh.assert_called_once_with("docker stop bb")
-        boot.assert_called_once_with(vm, rolled_back)
+        scenarios.partial.assert_called_once_with(vm, revision, "intermediate", worker)
+        scenarios.cleanup.assert_called_once_with(vm, upgraded)
+        vm.ssh.assert_called_with("docker stop bb")
+        boot.assert_called_once_with(vm, recovered)
         self.assertEqual(worker.call_count, 5)
         vm.verify_box_source.assert_called_once_with()
         self.assertEqual(vm.script.call_args_list,

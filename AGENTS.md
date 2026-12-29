@@ -51,7 +51,7 @@ See [Claude Goals](docs/agents.md#claude-goals).
 
 2. **Make containers disposable.** Treat every container's writable layer
    as temporary. Give each durable path a named volume or bind mount and
-   document its purpose, backup and restore procedure. Keep controller
+   document its purpose and owner-managed data protection. Keep controller
    state in `data/`, development engine data in its own volume and worker
    state in a per-box home volume. Preserve checkouts, sign-ins, machine
    identity and client certificates across rebuilds.
@@ -68,7 +68,7 @@ See [Claude Goals](docs/agents.md#claude-goals).
 
 5. **Pin build and deployment inputs.** Record exact versions, commits or
    image digests for base images, tools, plugins and other dependencies.
-   Make upgrades reviewable and retain the previous images for rollback.
+   Make upgrades reviewable and protect current images until verified publication.
 
 6. **Expose drift.** For each managed setting, make `just plan` preview
    changes without applying them, `just deploy` apply the reviewed commit,
@@ -79,8 +79,9 @@ See [Claude Goals](docs/agents.md#claude-goals).
    For lifecycle changes, extend `just e2e` in the disposable VM. Rebuild
    onto a different image, verify the new tools and effective sandbox
    policies, and check that the same BB machine reconnects with its files
-   intact. Exercise failure recovery and rollback. Rolling back a release
-   must leave persistent data in place.
+   intact. Exercise recovery of the verified current release in place.
+   Test compatible software reversions as reviewed deployments. The owner
+   handles disaster recovery separately.
 
 8. **Preserve least privilege.** Follow the [security model](docs/security.md).
    Keep the worker unprivileged, enforce AppArmor, seccomp and provider

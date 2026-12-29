@@ -8,128 +8,170 @@ Define how operators preview, apply and recover reviewed SSH releases while pres
 
 ### Requirement: Managed releases use a clean committed candidate
 
-Operators SHALL make deployment changes in the repository first. Plan and deploy SHALL use the clean, committed `HEAD` as the candidate. Private settings, credentials and runtime state MUST stay outside the release. Deployment SHALL apply only required changes.
+Plan and deploy SHALL use a clean, committed HEAD. Private settings, credentials and runtime state MUST stay outside the release. Deployment SHALL apply only required changes. Production operations SHALL be limited to plan, deploy, status and recover. No operation SHALL create, require, rotate, restore or remove backups.
 
 #### Scenario: An operator previews a reviewed commit
 
-- **WHEN** the operator runs `just plan` from a clean checkout
-- **THEN** the plan reports candidate changes without building images, restarting services, creating a backup or changing release pointers
+- **WHEN** the operator runs `just plan`
+- **THEN** it reports planned changes, refusals and cleanup without building, stopping services, publishing or deleting anything
 
 #### Scenario: A reviewed candidate changes a service
 
-- **WHEN** the operator deploys the clean commit after reviewing its plan
-- **THEN** deployment uses that commit's archive and applies the affected services
+- **WHEN** the operator deploys the clean commit
+- **THEN** the deployer uses that commit's source archive and applies the affected services without stopping other services for capture
 
 #### Scenario: The deployed revision already matches
 
-- **WHEN** the same revision is deployed again and the managed state matches
-- **THEN** deployment makes no changes and creates no backup
+- **WHEN** managed state matches the selected revision and no cleanup is pending
+- **THEN** repeat deployment leaves images, service starts, settings, release metadata and persistent state unchanged
+
+#### Scenario: Retired commands are requested
+
+- **WHEN** an operator requests backup, backup-images, restore, rollback or an image archive option
+- **THEN** the repository offers no such recipe and rejects unsupported client and remote requests before host changes
 
 ### Requirement: Adoption preserves the existing installation
 
-Before adopting a healthy installation, the operator MUST make a consistent backup and verify that the private deployment root uses the existing controller data mount and any enabled engine's live TLS material and data volume. Adoption SHALL preserve service project and bridge identities, required sign-in and worker identity.
+Adoption SHALL preserve the existing data bind, private configuration, service projects, bridge, sign-in, TLS, worker identity and named volumes. The deployer MUST refuse an unsafe adoption or a known destructive or incompatible state transition for separate owner maintenance.
 
 #### Scenario: Adoption plan reveals differences
 
-- **WHEN** the operator prepares the first deployment of an existing installation
-- **THEN** the operator MUST carry over applicable host overrides and resolve planned differences in mounts, profiles, firewall rules and settings before applying
+- **WHEN** the operator previews adoption
+- **THEN** the plan identifies differences in overrides, resources, mounts, policies, firewall and managed settings for review
 
 #### Scenario: The deployment root cannot use the existing state paths
 
-- **WHEN** the live mounts or deployment root ownership cannot meet the adoption prerequisites
-- **THEN** the operator MUST arrange a separate migration before adoption
+- **WHEN** deployed storage, ownership or identity cannot be verified or a transition needs incompatible state changes
+- **THEN** deployment stops before replacing services or initializing substitute state
+
+#### Scenario: An update would change the installed BB version
+
+- **WHEN** the installed BB version differs from the candidate's declared version
+- **THEN** the ordinary update refuses before starting candidate services and directs the owner to separate maintenance
 
 #### Scenario: The first adopted release is verified
 
-- **WHEN** the first managed SSH deployment of an existing installation succeeds
-- **THEN** it establishes the current release with no previous release
-- **AND** the operator keeps the original deployment copy until the adoption is verified
-
-### Requirement: Deployment requires a verified pre-deploy backup and successful checks
-
-Deployment MUST complete a verified pre-deploy backup before applying candidate changes. Capture may briefly stop and restart the existing services unchanged. Deployment SHALL advance release pointers only after checking service health, required sign-in, policy loaders and controller reachability from any existing worker. When the development engine is enabled, verification SHALL also check worker access to it.
-
-#### Scenario: The pre-deploy backup fails
-
-- **WHEN** the backup cannot complete successfully
-- **THEN** deployment stops before applying the candidate
-
-#### Scenario: Applying or verifying a candidate fails
-
-- **WHEN** a service has changed but apply or verification fails
-- **THEN** the release pointers remain unchanged and live services may need recovery
-
-### Requirement: Status exposes drift from the verified release
-
-`just status` SHALL report the current and previous revisions, service health and observable differences between the live state and the deployed release, including running images, managed settings, worker identity and sandbox configuration. Status MUST NOT create a backup.
-
-#### Scenario: An interruption leaves the previous pointer out of sync
-
-- **WHEN** the previous pointer disagrees with the rollback target recorded by the current verified release
-- **THEN** status reports drift and exits unsuccessfully
-- **AND** plan reports the mismatch without changing it
+- **WHEN** adoption succeeds
+- **THEN** it publishes one current release with the original installation and no rollback target
 
 ### Requirement: Releases retain their verified image identities
 
-Release builds SHALL use the reviewed, pinned inputs. Live package repositories can yield different worker images from the same commit. Operators MUST retain the images and release metadata needed for current release recovery and previous release rollback. Successful image creation alone MUST NOT mark a release verified.
+The deployer SHALL build from reviewed pinned inputs, record exact image identities and keep the verified current release recoverable until a successor passes verification and is published. Building or moving a mutable tag MUST NOT invalidate that recovery path.
 
 #### Scenario: A deployment retry needs the recorded worker image
 
-- **WHEN** the recorded worker image is missing or its tag points to another image
-- **THEN** the operation stops until the recorded image is recovered
+- **WHEN** a required verified worker image is missing or the expected tag resolves to another ID
+- **THEN** recovery fails safely and reports the discrepancy without substituting an unverified build
 
-### Requirement: Recovery and rollback preserve persistent data
+#### Scenario: A build fails after changing a service tag
 
-`just recover` SHALL reapply the current verified release. `just rollback` SHALL reapply the previous successful release using retained images and current host overrides. Both SHALL leave persistent controller data, worker homes, TLS and application volumes in place. The operator MUST check data compatibility before rolling back software and arrange an explicit migration for AppArmor, development engine policy or engine topology changes.
+- **WHEN** a candidate build fails
+- **THEN** running services and current selection remain unchanged and the verified images remain available by identity
+
+### Requirement: Status distinguishes current drift from pending cleanup
+
+`just status` SHALL report the selected current revision, service health and observable drift in images, settings, worker identity and sandbox configuration. It MUST distinguish pending cleanup from a failed deployment and leave the installation unchanged.
+
+#### Scenario: Cleanup stopped after publication
+
+- **WHEN** status finds verified current services and pending cleanup
+- **THEN** it identifies the published revision and remaining cleanup without deleting anything or selecting another revision
+
+#### Scenario: A live image differs from current
+
+- **WHEN** a managed service runs an unexpected image
+- **THEN** status reports drift and exits unsuccessfully without repairing it
+
+### Requirement: Publication requires a healthy installation with accessible thread data
+
+The deployer MUST verify controllers, policy loaders, required sign-in, applicable worker and engine connectivity, sandbox enforcement and continuity of existing thread data before publishing. The current release SHALL be the sole authority after publication.
+
+#### Scenario: Verification fails after partial replacement
+
+- **WHEN** a service changed and any required check fails
+- **THEN** the candidate remains unpublished, the operator can identify partial changes and the original release, images and required files remain available to recover
+
+#### Scenario: Publication is interrupted
+
+- **WHEN** deployment stops during publication
+- **THEN** the selected record describes either the complete prior verified release or the complete newly verified release, with no dependency on a previous link
+
+### Requirement: Recovery reapplies the verified current release in place
+
+`just recover` SHALL reapply current using its recorded images, policy and managed settings with live host overrides. Recovery MUST preserve persistent state and enforce the selected BB Box source before worker or engine changes. It MUST NOT rewind data, select another release or cross installation boundaries.
+
+#### Scenario: The controller is reachable with source drift
+
+- **WHEN** either installed source field differs from the recorded upstream pin
+- **THEN** recovery refuses before changing services, tags, worker, engine or plugin state
 
 #### Scenario: The controller is stopped
 
-- **WHEN** recovery cannot use the stopped controller to check sign-in and queued work
-- **THEN** it restores the verified controller image and required loader before performing those checks
+- **WHEN** BB cannot answer the sign-in, idle and plugin checks
+- **THEN** only the verified controller and required loader may be prepared and restored before those checks pass
+- **AND** a failed check reports preparatory changes and leaves ordinary stopped workers and engine services and tags untouched
 
-#### Scenario: Rollback selects a predecessor
+#### Scenario: The boot hook recognizes a missing AppArmor profile
 
-- **WHEN** the operator requests rollback
-- **THEN** the current manifest determines the target, falling back to the previous link for older manifests without a predecessor field
-- **AND** rollback reconciles the target release's managed settings subject to the worker adoption boundary
+- **WHEN** startup finds the exact existing worker or engine with the recognized missing-profile error
+- **THEN** it may retry only that container once after loader readiness, preserving home checks and prohibiting replacement or unrelated starts
 
-#### Scenario: The current release exists after an interrupted deployment
+#### Scenario: A first installation fails before publication
 
-- **WHEN** the operator recovers the current release
-- **THEN** recovery verifies that release and reconciles any drift in its previous pointer
+- **WHEN** there is no verified current release
+- **THEN** recovery reports that fact and preserves setup records and data
+- **AND** retry of the same commit can resume successful setup only with matching setup identity and image
 
-#### Scenario: A first installation fails before a release is verified
+#### Scenario: First engine activation stops before publication
 
-- **WHEN** there is no verified release to recover
-- **THEN** the operator preserves the setup container and data, resolves the failure and retries the same commit
-- **AND** successful setup can resume when its private record matches the commit and completed setup image
+- **GIVEN** current includes neither engine service and the pending activation matches the live configuration and resources
+- **WHEN** recovery follows an interrupted activation, including after creation of the engine
+- **THEN** it restores and verifies only the recorded current services and applicable worker with their original images and continuity checks
+- **AND** the deployer reports activation as pending, preserves its inputs, TLS, bridge and volume and neither disables the engine nor selects, retags, starts or replaces pending services
+- **AND** the independent boot hook retains only its existing missing-profile retry for the exact container
+- **AND** it leaves current unchanged and retains the original comparison until activation verifies and publishes
 
-### Requirement: Managed recovery and rollback respect the selected plugin pin
+#### Scenario: Deployment resumes the first engine activation
 
-Recovery and rollback MUST verify the installed BB Box source against the selected managed release before applying worker or development engine changes. If BB is offline, the deployer SHALL limit preparatory changes to the verified controller and its required loader until sign-in, idle work and source checks pass. Refusal MUST preserve plugin state and release pointers.
+- **WHEN** the same reviewed candidate is retried with matching activation evidence, settings, policy, image identities and existing resources
+- **THEN** deployment resumes under the usual guards with the original TLS identities and any already-created engine volume
+- **AND** it publishes both engine service identities only after all checks including rootless access from the worker over mutual TLS and thread continuity pass, even at the same revision
 
-#### Scenario: The installed source has drifted from the current release
+#### Scenario: Engine activation cannot be identified safely
 
-- **GIVEN** the reachable controller reports a source different from the current release's pin
-- **WHEN** the operator requests recovery after an interrupted deployment
-- **THEN** recovery refuses the incompatible source before changing the worker, engine or their image tags
-- **AND** it leaves the installed plugin and original release selection intact
+- **WHEN** an existing engine lacks configuration, pending resources lack matching activation evidence, a recorded volume is missing, or ownership, settings or identities conflict
+- **THEN** the operation refuses the unsafe transition for operator review without substituting images, credentials or storage
+- **AND** once current includes the engine, recovery requires the full recorded service set and rejects removal of engine configuration
 
-#### Scenario: Rollback selects an incompatible predecessor
+### Requirement: Cleanup retires only obsolete deployment resources
 
-- **GIVEN** the current release and installed plugin agree on a pin and the predecessor declares a different pin
-- **WHEN** the operator requests rollback with BB reachable
-- **THEN** rollback refuses the predecessor without changing services, image tags, plugin state or release pointers
+After verified publication the deployer SHALL automatically remove obsolete owned host tags, allowing Docker to reclaim unreferenced images, and remove obsolete owned receipts, release files and scratch. Cleanup MUST preserve selected and in-use resources, persistent state, backups, shared caches, unrelated host resources and all development engine contents.
 
-#### Scenario: A stopped controller prevents the initial source check
+#### Scenario: A successful update supersedes a worker image
 
-- **GIVEN** the controller and a normally stopped managed worker are offline
-- **WHEN** recovery or rollback brings up the required loader and controller and discovers an incompatible plugin
-- **THEN** the deployer reports the refusal and any controller or loader changes
-- **AND** the worker stays stopped, engine and engine-policy tags and services are unchanged, and neither release pointer moves
+- **WHEN** the new worker and thread data have passed verification and the new release is current
+- **THEN** cleanup retires the unreferenced old worker tag and corresponding receipt together so future builds can reuse those inputs
 
-#### Scenario: The controller boot hook recognizes a missing profile
+#### Scenario: An older release is still referenced
 
-- **WHEN** the controller starts before BB can report the source and an identified worker or engine exited with the recognized missing-AppArmor-profile error
-- **THEN** the existing boot hook may retry only that exact container once its loader is ready
-- **AND** this exception MUST NOT authorize other starts, replacement, engine retagging or bypassing the source check
+- **WHEN** a running or stopped container, an active bind source, a shared tag or a pending recovery still needs an asset
+- **THEN** cleanup protects that dependency and reports the reason
+- **AND** unknown ownership or changed tag identity never authorizes deletion
+
+#### Scenario: Cleanup can establish only partial ownership
+
+- **WHEN** the deployer can verify an obsolete owned tag and its recorded image identity
+- **THEN** it removes only that eligible tag without force or parent pruning
+- **AND** it never targets bare image IDs, unrelated aliases or unverified build results
+
+#### Scenario: Removal stops between a worker tag and its receipt
+
+- **WHEN** the verified obsolete tag was removed but the old receipt remains
+- **THEN** the next mutating operation reconciles the receipt against remaining references before using those worker inputs
+- **AND** recovery still rejects an unavailable required current image
+
+#### Scenario: An attempt leaves temporary files or cleanup fails
+
+- **WHEN** a later deploy or recover finds abandoned deployment scratch or unfinished cleanup
+- **THEN** it rechecks ownership and references, retries safe cleanup and reports any remaining failures
+- **AND** cleanup alone never triggers a build, restart, publication or reversal of a successful deployment
