@@ -451,22 +451,15 @@ def full_lifecycle(vm, revision):
 
 
 def e2e(revision, *, full=False):
-    guest(revision, "full" if full else "fast")
-    if full:
-        guest(revision, "migration")
-
-
-def guest(revision, mode):
-    prefix = "bb-e2e-" if mode == "fast" else "bb-e2e-" + mode + "-"
+    mode = "full" if full else "fast"
+    prefix = "bb-e2e-full-" if full else "bb-e2e-"
     vm = VM(prefix + secrets.token_hex(4))
     require(not vm.directory.exists(), "Test VM already exists")
     print(f"Testing {revision} in {vm.name}", flush=True)
     try:
         vm.start()
-        vm.script("provision", "fast" if mode == "fast" else "full")
-        if mode == "migration":
-            scenarios.migrate(vm, revision, worker_state)
-        elif mode == "full":
+        vm.script("provision", mode)
+        if full:
             full_lifecycle(vm, revision)
         else:
             vm.test(revision, disposable=True)

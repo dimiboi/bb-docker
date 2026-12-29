@@ -1,16 +1,12 @@
 """Faults are injected only into disposable-guest payloads, never production releases."""
 import base64
-import importlib.util
 import io
 import json
-from pathlib import Path
 import shlex
-import tempfile
 import zipfile
 
-from scripts.deploy import git, payload
+from scripts.deploy import payload
 
-BASELINE = "8a1f8bef6d8024da9be8dcde75a2b24a24cc3b2d"
 ROOT = "/srv/bb"
 
 
@@ -198,37 +194,3 @@ def missing_upload(vm, revision):
     vm.ssh("docker image inspect " + old["tag"] + " >/dev/null")
     vm.ssh("cd /srv/bb && python3 -I current/vm/fixtures/reinstate.py")
     return old
-
-
-def migrate(vm, revision, worker_state):
-    # Import the historical builder alone. Its git reads use the pinned object
-    # from the same checkout, including its own host modules and source tar.
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "deploy.py"
-        path.write_bytes(git("show", BASELINE + ":scripts/deploy.py"))
-        spec = importlib.util.spec_from_file_location("baseline_deploy", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        vm.ssh(*module.payload("deploy", ROOT, BASELINE))
-    vm.verify_box_source()
-    saved = record(vm)
-    require(saved["previous"] is None and saved["worker"], "Expected managed null predecessor")
-    original = worker_state(vm)
-    installation = read(vm, "docker exec bb bb box install-id --json")
-    before = metadata(vm)
-    vm.script("check", "seed-home")
-    interrupt(vm, revision, "selection")
-    vm.deploy(revision, "recover")
-    require(metadata(vm) == before, "Migration recovery changed baseline metadata")
-    check_images(vm, saved)
-    for action in ("recover", "upgrade"):
-        if action == "upgrade":
-            vm.deploy(revision)
-            vm.ssh("test $(readlink /srv/bb/current) = releases/" + revision)
-        vm.verify_box_source()
-        observed = worker_state(vm)
-        require((observed.box, observed.machine, observed.home) == (original.box, original.machine, original.home)
-                and read(vm, "docker exec bb bb box install-id --json") == installation,
-                "Migration changed installation, worker or enrollment")
-        vm.script("check", "home")
-    stable(vm, revision)

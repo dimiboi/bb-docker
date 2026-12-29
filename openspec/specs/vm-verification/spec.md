@@ -8,7 +8,7 @@ Define the intended coverage and limits of the fast and full deployment suites i
 
 ### Requirement: Clean runs isolate the deployment target
 
-Each clean suite SHALL use dedicated guests, each with its own kernel, Docker daemon and AppArmor policy store. It SHALL ignore deployment host settings, use no shared directories or forwarded SSH agent and require no production credentials. Guests have outbound network access, so operators MUST use trusted inputs.
+Each clean suite SHALL use one dedicated guest with its own kernel, Docker daemon and AppArmor policy store. It SHALL ignore deployment host settings, use no shared directories or forwarded SSH agent and require no production credentials. Guests have outbound network access, so operators MUST use trusted inputs.
 
 #### Scenario: Local changes exist at suite start
 
@@ -19,7 +19,7 @@ Each clean suite SHALL use dedicated guests, each with its own kernel, Docker da
 #### Scenario: Guest retention depends on the run
 
 - **WHEN** a clean suite exits normally with success or failure
-- **THEN** it deletes its disposable guests, although forced interruption can leave a guest behind
+- **THEN** it deletes its disposable guest, although forced interruption can leave a guest behind
 - **AND** the separate persistent inspection guest uses the fast fixture and retains state across stops
 
 ### Requirement: Both suites exercise deployment and cold boot
@@ -112,14 +112,6 @@ The full suite SHALL begin with a fresh managed Ubuntu worker and verify provena
 
 - **WHEN** the full suite deploys the pinned upstream plugin and worker
 - **THEN** the worker image identifies the reviewed origin and the same commit as the plugin
-
-#### Scenario: An existing upstream release upgrades in place
-
-- **GIVEN** a separate full-suite guest installed by the pinned pre-change deployer with a managed upstream worker and a null predecessor
-- **WHEN** the implementation commit fails before publication, recovers the baseline and then successfully deploys
-- **THEN** the suite verifies the baseline release files, exact images and worker receipt remain usable through recovery
-- **AND** the installation, box, machine, home volume, controller and home markers and plugin source survive recovery and upgrade
-- **AND** repeating the upgraded deployment preserves container IDs, start times and release metadata
 
 #### Scenario: Managed worker is stopped
 

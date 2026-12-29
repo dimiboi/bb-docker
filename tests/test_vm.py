@@ -263,29 +263,25 @@ class VMTests(unittest.TestCase):
         self.assertEqual(lima.call_args.args[:2], ("delete", "--force"))
         self.assertTrue(lima.call_args.args[2].startswith("bb-e2e-"))
 
-    @patch("vm.run.scenarios.migrate")
     @patch("vm.run.full_lifecycle")
     @patch("vm.run.lifecycle")
     @patch("vm.run.VM", autospec=True)
-    def test_suites_use_distinct_provisioning_and_lifecycles(self, vm_factory, fast, full, migrate):
+    def test_suites_use_one_guest_each_with_distinct_lifecycles(self, vm_factory, fast, full):
         guest = vm_factory.return_value
         guest.directory = run.HOME / "unused"
         guest.name = "disposable-test-guest"
         revision = "a" * 40
         run.e2e(revision)
         run.e2e(revision, full=True)
-        fast_guest, full_guest, migration_guest = vm_factory.call_args_list
+        fast_guest, full_guest = vm_factory.call_args_list
         self.assertRegex(fast_guest.args[0], r"^bb-e2e-[0-9a-f]{8}$")
         self.assertRegex(full_guest.args[0], r"^bb-e2e-full-[0-9a-f]{8}$")
         self.assertEqual(guest.script.call_args_list,
-                         [call("provision", "fast"), call("provision", "full"), call("provision", "full")])
-        self.assertIn("migration", migration_guest.args[0])
-        migrate.assert_called_once_with(guest, revision, run.worker_state)
+                         [call("provision", "fast"), call("provision", "full")])
         guest.test.assert_called_once_with(revision, disposable=True)
         fast.assert_called_once_with(guest, revision)
         full.assert_called_once_with(guest, revision)
-        self.assertEqual(guest.stop.call_args_list,
-                         [call(destroy=True)] * 3)
+        self.assertEqual(guest.stop.call_args_list, [call(destroy=True)] * 2)
 
     @patch("vm.run.git", return_value=b"echo committed worker checks")
     @patch.object(run.VM, "worker", return_value="b" * 64)

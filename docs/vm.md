@@ -4,7 +4,7 @@ Use a Debian 12 VM to try a release before deploying it to your Docker host. Lim
 
 ## GitHub Actions
 
-[Deployment E2E](../.github/workflows/e2e.yaml) runs both `just e2e` and `just e2e-full` on every pull request, including documentation and spec changes. The fast suite gets one disposable Debian guest and the full suite gets two in sequence. Manual dispatch also runs both. Only pushes to `main` use the [suite selector](../vm/suites.py) to skip the full suite when deployment inputs are unchanged. A missing comparison base runs both.
+[Deployment E2E](../.github/workflows/e2e.yaml) runs both `just e2e` and `just e2e-full` on every pull request, including documentation and spec changes. Each suite uses one disposable Debian guest. Manual dispatch also runs both. Only pushes to `main` use the [suite selector](../vm/suites.py) to skip the full suite when deployment inputs are unchanged. A missing comparison base runs both.
 
 [Validate](../.github/workflows/validate.yaml) runs offline tests, checks shell scripts, validates OpenSpec specs and active changes with the locked worker CLI, scans for credentials and builds images.
 
@@ -12,7 +12,7 @@ Before submitting a PR, run focused offline tests, `git diff --check` and releva
 
 Check **Validate** and both **Debian 12 / amd64** jobs on the latest PR revision. Fix any failures on the branch and wait for fresh results. A cancelled, skipped or missing run leaves that revision unverified. Agents hand the PR link, commit and results to a human for approval and manual merge. Production deployment is a separate step.
 
-The job uses [Lima on an Ubuntu 24.04 runner](https://lima-vm.io/docs/examples/gha/) with QEMU and KVM. The VM gets two CPUs and 6 GiB of RAM. The test sets the controller memory limit to 1536 MiB and reduces BB Box’s memory reserve to 1024 MiB inside this guest so the 3 GiB worker fits. Production settings stay unchanged. The fast job has a 30-minute timeout and the full job has 120 minutes. A newer run for the same event and ref cancels the previous one.
+The job uses [Lima on an Ubuntu 24.04 runner](https://lima-vm.io/docs/examples/gha/) with QEMU and KVM. The VM gets two CPUs and 6 GiB of RAM. The test sets the controller memory limit to 1536 MiB and reduces BB Box’s memory reserve to 1024 MiB inside this guest so the 3 GiB worker fits. Production settings stay unchanged. The fast job has a 30-minute timeout and the full job has 75 minutes. A newer run for the same event and ref cancels the previous one.
 
 No deployment secrets or self-hosted runner are needed. The workflow uses a read-only repository token for setup, disables Git credential persistence and sends only the checked-out release and test scripts to the guest. The cold boot restarts the guest. It leaves the runner and your deployment host alone.
 
@@ -47,8 +47,6 @@ From the repository root, run `just e2e` for the fast suite. Run `just e2e-full`
 `just e2e-full` starts with managed deployment on an empty host. It builds the Ubuntu [worker image](../worker/Dockerfile), checks both BB Box source fields and both image provenance labels, enrolls the machine, and checks that a second deploy reuses the plugin and containers. After engine provisioning it seeds persistent markers, stops the worker through BB Box and recovers the unchanged release. The same container, image, box, machine and named home must reconnect with its markers and mTLS engine access. A separate image change replaces the worker and preserves its box, machine and home.
 
 A local scripted Claude responder seeds ordinary, hidden and archived BB history without external inference. The fixture uploads synthetic bytes through BB and writes a file in the enrolled worker's thread storage. During replacement it temporarily moves the sampled upload. Verification and retry must fail until the exact file returns. The suite compares associations, archived history, engine identity and file bytes and checks retirement of the obsolete worker tag and receipt.
-
-The separate migration guest installs the source and matching SSH builder from commit `8a1f8bef6d8024da9be8dcde75a2b24a24cc3b2d`. The deployment job checks out full history and fails if the commit is unavailable. It verifies the managed null-predecessor baseline, interrupts the upgrade before selection, recovers with baseline inputs and checks installation, enrollment, home, plugin and markers through upgrade and repeat. Each disposable guest is deleted on success or failure.
 
 The suite injects controller drift and a failed worker build, checks recovery and cold-boots the verified release. Both suites use the same upstream source throughout.
 
