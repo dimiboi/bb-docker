@@ -763,6 +763,10 @@ def deploy(root, action, sha, tmp):
                 "Engine resources lack matching activation evidence. Stop for operator review.")
     allow_stopped = restoring and bool(old.get("worker"))
     worker, box = worker_id(allow_stopped=allow_stopped)
+    if journal.active and not journal.completed:
+        install = journal.data["comparison"].get("install")
+        require(not install or worker and inspect(worker)["Config"]["Labels"]["bbbox.install"] == install,
+                "Interrupted deployment belongs to another installation. Stop for operator review.")
     network = bridge()
     offline = "bb" in live and not live["bb"]["State"]["Running"]
     fresh = "bb" not in live or (starting and offline)
@@ -778,6 +782,11 @@ def deploy(root, action, sha, tmp):
             print("Resume after successful setup")
     else:
         require(network and "bb-security" in live, "Missing controller network or loader")
+        if starting:
+            private(setup_record)
+            require("setup" in live and json.loads(setup_record.read_text()) ==
+                    dict(revision=sha, image=live["setup"]["Image"]) and any((root / "data").iterdir()),
+                    "Setup does not match this release")
     require(not engine or worker, "Enable the engine after worker provisioning")
     require(not old or old["network"] == network, "Controller network changed")
     require(not old.get("box") or old["box"] == box, "Worker identity changed")
@@ -877,19 +886,16 @@ def deploy(root, action, sha, tmp):
         state = (desired.copy() if desired and desired["inputs"] == key else
                  worker_image(releases, key, prior["machine"] if prior else ""))
         built = journal.data.get("built", {}).get("worker")
-        if not state["image"] and built and built["tag"] == state["tag"]:
+        retry_build = not state["image"] and built and built["tag"] == state["tag"]
+        if retry_build:
             require(image_id(state["tag"]) == built["image"], "Interrupted worker build tag drifted")
             state["image"] = built["image"]
-            if action == "deploy":
-                releases.mkdir(exist_ok=True)
-                journal.own(state["tag"], state["image"])
-                lifecycle.write(releases / ("worker-" + key + ".id"), state["image"].encode())
         if state["image"] and not selected and not status and state["tag"] in journal.data.get("cleanup", {}) and (
                 not prior or prior["tag"] != state["tag"]) and not lifecycle.tagged(docker, state["tag"]):
             require(not journal.active and journal.data["cleanup"][state["tag"]] == state["image"],
                     "Cannot reconcile worker receipt")
             if action == "deploy":
-                journal.retire(current, old, docker, files)
+                journal.retire(current, old, docker, files, receipt_only=state["tag"])
                 require(state["tag"] not in journal.data["cleanup"], "Worker receipt still referenced")
             state["image"] = None
         if state["image"]:
@@ -901,8 +907,18 @@ def deploy(root, action, sha, tmp):
         elif not offline:
             check_controller()
         if not offline or fresh:
-            check_codex(codex, worker, box, final=status, prior=deployed,
+            check_codex(codex, worker, box, final=status or adopting, prior=deployed,
                         replacement_image=state["image"])
+    engine_src = None
+    if activation and selected:
+        # A pending opt-in may target different engine build inputs from current.
+        # Only render its checked source. Never run its services in recovery.
+        candidate = journal.data["candidate"]
+        require(re.fullmatch(SHA, candidate), "Invalid pending candidate")
+        engine_src = releases / candidate
+        require(not engine_src.is_symlink() and engine_src.is_dir()
+                and digest(files(engine_src)) == activation["archive"],
+                "Pending activation source changed. Stop for operator review.")
     if network:
         (tmp / "network.json").write_text(json.dumps({
             "networks": {"default": {"name": NETWORK, "external": True}}}))
@@ -910,7 +926,7 @@ def deploy(root, action, sha, tmp):
     def compose(service, *args):
         secondary = service in ("engine", "policy")
         project = "bb-engine" if secondary else "bb"
-        cwd = src / "engine" if secondary else src
+        cwd = (engine_src or src) / "engine" if secondary else src
         flags = ["-p", project, "--env-file", env.get(project, os.devnull), "-f", "docker-compose.yaml"]
         if network and not secondary:
             flags.extend(["-f", str(tmp / "network.json")])
@@ -937,20 +953,30 @@ def deploy(root, action, sha, tmp):
         settings = model["engine"]["environment"]
         for cidr in settings["EXTRA_BLOCKED_CIDRS"].split():
             require("/" in cidr and ipaddress.IPv4Network(cidr).prefixlen, "Invalid blocked CIDR")
-        firewall = firewall_policy(src, settings)
+        firewall = firewall_policy(engine_src or src, settings)
         if managed_engine:
             check_engine_policies(releases / current, src)
             baseline = old.get("firewall")
             if not baseline and "engine" in live:
                 baseline = firewall_policy(releases / current, settings)
             require(firewall == baseline, "Engine firewall change requires migration")
-    check_state(live, root, src, model, not old)
+
+    def verify_mounts(items, adoption=False):
+        if engine_src:
+            check_state({k: v for k, v in items.items() if k in ENGINE}, root, engine_src, model, False)
+            items = {k: v for k, v in items.items() if k not in ENGINE}
+        check_state(items, root, src, model, adoption)
+
+    verify_mounts(live, not old)
     if not fresh and not offline:
         check_auth()
     wanted = inputs(src, model)
     if activating:
         if activation:
-            binding = activation_binding(root, network, worker, firewall, wanted)
+            require(selected or digest(files(src)) == activation["archive"],
+                    "Pending activation candidate changed. Stop for operator review.")
+            engine_inputs = inputs(engine_src, model) if engine_src else wanted
+            binding = activation_binding(root, network, worker, firewall, engine_inputs)
             check_activation(activation, binding, live, storage_id)
         if selected:
             print("Engine activation pending" if activation else "Engine opt-in not yet applied")
@@ -999,12 +1025,19 @@ def deploy(root, action, sha, tmp):
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
                           or box_or_controller_change or journal.active and not journal.completed)
     if journal.completed:
+        if not journal.active["start"]["current"] and current:
+            lifecycle.remove(setup_record)
+            if managed:
+                lifecycle.remove(pending)
         journal.finish()
     if not needs_mutation and not journal.data.get("candidate"):
         verify(worker, engine and (not selected or managed_engine))
         journal.retire(current, old, docker, files)
         return
     journal.begin(sha, restoring)
+    if not restoring:
+        journal.data["stage"] = tmp.name
+        journal.save()
     expected = dict(old.get("images", {}))
     if managed and not state["image"]:
         journal.intent("worker", state["tag"])
@@ -1013,7 +1046,7 @@ def deploy(root, action, sha, tmp):
                 env=dict(os.environ, TMPDIR=str(tmp)))
         state["image"] = image_id(state["tag"])
         journal.bound("worker", state["tag"], state["image"])
-        journal.own(state["tag"], state["image"])
+    if managed and (build_pending or retry_build):
         releases.mkdir(exist_ok=True)
         lifecycle.write(releases / ("worker-" + key + ".id"), state["image"].encode())
         if adopting:
@@ -1099,10 +1132,14 @@ def deploy(root, action, sha, tmp):
         journal.own(sha, digest(files(src)))
 
     def observations(before=None):
-        running = managed and worker and inspect(worker)["State"]["Running"]
-        result = continuity.observe(docker, worker if running else None, codex["endpoint"] if managed else None,
+        # Recovering a failed first adoption still owes the original worker read,
+        # even though current does not manage that worker's settings.
+        endpoint = (before or {}).get("endpoint") or (codex["endpoint"] if managed else None)
+        running = endpoint and worker and inspect(worker)["State"]["Running"]
+        result = continuity.observe(docker, worker if running else None, endpoint,
                                     offline=before is None and (offline or fresh), before=before)
         if managed and worker:
+            result["endpoint"] = endpoint
             result["install"] = inspect(worker)["Config"]["Labels"]["bbbox.install"]
             require(not (before or {}).get("install") or result["install"] == before["install"],
                     "Installation changed during deployment")
@@ -1116,10 +1153,17 @@ def deploy(root, action, sha, tmp):
                 "Interrupted deployment belongs to another installation. Stop for operator review.")
     if (comparison.get("offline") and current) or (managed and not comparison.get("worker") and prior):
         print("Offline recovery. Earlier observations unavailable for stopped services.", flush=True)
+    rendered_at = src
+    if not target.exists():
+        releases.mkdir(exist_ok=True)
+        src.rename(target)
+        lifecycle.sync(releases)
+    src = target
+
     if activating and not selected:
         if not activation:
             activation = journal.data["activation"] = dict(
-                binding=binding, images={s: expected[s] for s in ENGINE},
+                archive=digest(files(src)), binding=binding, images={s: expected[s] for s in ENGINE},
                 tags={s: model[s]["image"] for s in ENGINE}, containers={})
             journal.save()
         check_activation(activation, activation_binding(root, network, worker, firewall, wanted),
@@ -1138,12 +1182,6 @@ def deploy(root, action, sha, tmp):
             activation["volume"] = storage_id
             journal.save()
         volume = engine_volume(True, live, tmp)
-    rendered_at = src
-    if not target.exists():
-        releases.mkdir(exist_ok=True)
-        src.rename(target)
-        lifecycle.sync(releases)
-    src = target
 
     if changed:
         before = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
@@ -1204,6 +1242,7 @@ def deploy(root, action, sha, tmp):
                 == expected_policy, "Controller worker policy differs from release")
         check_codex(codex, worker, box, prior=deployed,
                     replacement_image=state["image"])
+        guard()
         created = not worker
         worker, box, state["machine"] = managed_box.converge(
             src, state["tag"], state["image"], worker, box, state["machine"],
@@ -1227,7 +1266,7 @@ def deploy(root, action, sha, tmp):
     verify(worker, engine and (not selected or managed_engine))
     require(recovery_matches(src), "Recovery script differs after apply")
     after = inventory(engine, restore=bool(selected and activating))
-    check_state(after, root, src, model, False)
+    verify_mounts(after)
     images = {s: after[s]["Image"] for s in wanted}
     for service in wanted:
         mismatch = (limit_mismatch(after[service], model[service])
@@ -1260,9 +1299,9 @@ def deploy(root, action, sha, tmp):
     journal.finish(recovered=selected or not needs_mutation)
     journal.retire(sha, record, docker, files)
     if not current:
-        setup_record.unlink(missing_ok=True)
-    if bootstrap and managed:
-        pending.unlink(missing_ok=True)
+        lifecycle.remove(setup_record)
+        if bootstrap and managed:
+            lifecycle.remove(pending)
     print("Verified", sha)
 
 
@@ -1361,7 +1400,7 @@ def main(action, path, sha, *extra):
         else:
             current = pointer(root, "current")
             old = _release_metadata(root / "releases", current) if current else {}
-            journal = lifecycle.Journal(root, current, old)
+            journal = lifecycle.Journal(root, current, old, report=False)
             tmp = journal.stage()
             try:
                 deploy(root, action, sha, tmp)

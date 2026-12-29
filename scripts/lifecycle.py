@@ -5,8 +5,8 @@ import os
 from pathlib import Path
 import re
 import secrets
-import subprocess
 import shutil
+import subprocess
 import tempfile
 
 
@@ -57,7 +57,7 @@ def storage(root):
 
 
 class Journal:
-    def __init__(self, root, current, old):
+    def __init__(self, root, current, old, *, report=True):
         self.root = root
         self.path = root / ".pending.json"
         self.marker = root / ".attempt.json"
@@ -76,9 +76,9 @@ class Journal:
                 require(self.active["start"] == self.start and self.data.get("attempt") == attempt
                         and self.data.get("comparison") is not None
                         and self.binding() == self.active)
-        if self.data.get("cleanup"):
+        if report and (self.data.get("cleanup") or self.completed):
             print("Cleanup pending. Recheck retained tags, receipts and release binds.", flush=True)
-        if self.active and not self.completed:
+        if report and self.active and not self.completed:
             print("Incomplete apply. Check current and recover before retrying.", flush=True)
 
     def binding(self):
@@ -134,6 +134,8 @@ class Journal:
     def bound(self, name, tag, image):
         require(self.data["intent"][name] == tag)
         self.data.setdefault("built", {})[name] = dict(tag=tag, image=image)
+        if name == "worker":
+            self.data.setdefault("cleanup", {})[tag] = image
         self.save()
 
     def own(self, key, identity):
@@ -159,7 +161,7 @@ class Journal:
         directory.mkdir(mode=0o700)
         return directory
 
-    def retire(self, current, record, docker, files):
+    def retire(self, current, record, docker, files, *, receipt_only=None):
         """Deletion is optional. Persist each success and retry failures independently."""
         targets = self.data.get("cleanup", {})
         if not targets:
@@ -174,6 +176,10 @@ class Journal:
                 references.add(item["Image"])
                 mounts.extend(Path(m["Source"]).resolve() for m in item["Mounts"] if m["Type"] == "bind")
             for key, value in list(targets.items()):
+                if receipt_only is not None:
+                    if key != receipt_only:
+                        continue
+                    require(not tagged(docker, key))
                 if re.fullmatch("[a-f0-9]{40}", key):
                     if key != current:
                         tree = self.root / "releases" / key
@@ -191,7 +197,7 @@ class Journal:
                     if key == record.get("worker", {}).get("tag"):
                         del targets[key]
                         continue
-                    if not retire_tag(self.root, key, value, references, docker):
+                    if not retire_tag(self.root, key, value, references, docker, receipt_only=bool(receipt_only)):
                         continue
                 del targets[key]
                 self.save()
@@ -204,7 +210,7 @@ def tagged(docker, tag):
     return dict(row.split() for row in rows.splitlines()).get(tag)
 
 
-def retire_tag(root, tag, expected, references, docker):
+def retire_tag(root, tag, expected, references, docker, *, receipt_only=False):
     match = re.fullmatch(r"bb-deploy/(worker|bb|bb-security|policy|engine):([a-f0-9]{64})", tag)
     require(match and re.fullmatch("sha256:[a-f0-9]{64}", expected))
     actual = tagged(docker, tag)
@@ -215,6 +221,7 @@ def retire_tag(root, tag, expected, references, docker):
         print("Cleanup retained referenced image", tag)
         return False
     if actual:
+        require(not receipt_only)
         info = json.loads(docker("image", "inspect", tag))[0]
         require(info["Id"] == expected)
         if any(alias != tag for alias in info["RepoTags"] or []):

@@ -196,7 +196,7 @@ class Fixture:
                 return subprocess.CompletedProcess(args, 1, SECRET, SECRET)
             before = self.image
             self.rebuilt_from = self.container
-            self.container = NEW
+            self.container = NEW if self.container != NEW else "4" * 64
             self.image = OLD_IMAGE if self.bad_rebuild else self.rebuild_image
             self.mounted = True
             self.options = self.replacement_options

@@ -723,6 +723,38 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertEqual(set(self.events), {("idle",)})
         self.assertEqual(self.box.actions, ["config", "rebuild"])
 
+    def test_retry_and_recovery_keep_a_missing_upload_until_verified(self):
+        original = dict(worker=True, install=INSTALL, upload={"path": ["p", "fixture"], "digest": "original"})
+        def sample(*args, before=None, **kwargs):
+            if before is None:
+                return original.copy()
+            self.assertEqual(before, dict(original, endpoint="bb.local-38886"))
+            raise SystemExit("Missing upload")
+
+        with patch.object(host.continuity, "observe", side_effect=sample):
+            for action in ("deploy", "deploy", "recover"):
+                if action == "recover":
+                    self.use_baseline_worker_image()
+                with self.assertRaisesRegex(SystemExit, "Missing upload"):
+                    self.deploy(action)
+                self.assertEqual(host.pointer(self.root, "current"), FIRST)
+                self.assertTrue((self.root / ".attempt.json").exists())
+        self.deploy("recover")
+        self.assertFalse((self.root / ".attempt.json").exists())
+        self.assertEqual(self.events.count(("build",)), 1)
+
+    def test_interrupted_worker_receipt_reuses_bound_build(self):
+        write = host.lifecycle.write
+        def interrupt(path, value):
+            if path.suffix == ".id":
+                raise InterruptedError()
+            write(path, value)
+        with patch.object(host.lifecycle, "write", interrupt), self.assertRaises(InterruptedError):
+            self.deploy("deploy")
+        self.deploy("deploy")
+        self.assertEqual(self.events.count(("build",)), 1)
+        self.assertEqual((self.releases / ("worker-" + "e" * 64 + ".id")).read_text(), IMAGE)
+
     def test_lost_pending_record_blocks_recovery_even_offline(self):
         self.box.fail_rebuild = True
         with self.assertRaises(RuntimeError):
@@ -754,7 +786,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         j.begin(FIRST, False)
         j.arm(dict(worker=True, upload="original"))
         self.live.update(additions)
-        j.data["activation"] = dict(binding="settings", volume="volume",
+        j.data["activation"] = dict(binding="settings", volume="volume", archive=saved["archive"],
                                     images={s: additions[s]["Image"] for s in host.ENGINE},
                                     tags={s: self.model[s]["image"] for s in host.ENGINE},
                                     containers={s: additions[s]["Id"] for s in host.ENGINE})
