@@ -1174,6 +1174,11 @@ def deploy(root, action, sha, tmp):
         lifecycle.sync(releases)
     src = target
 
+    def record_addition(container_id):
+        service = activation.pop("creating")
+        activation["containers"][service] = container_id
+        journal.save()
+
     if activating and not selected:
         if not activation:
             activation = journal.data["activation"] = dict(
@@ -1196,6 +1201,11 @@ def deploy(root, action, sha, tmp):
             activation["volume"] = storage_id
             journal.save()
         volume = engine_volume(True, live, tmp)
+        # Compose may have started the service before its ID was saved.
+        # Bind the validated container before another creation can take its place.
+        creating = activation.get("creating")
+        if creating in ENGINE and creating in live:
+            record_addition(live[creating]["Id"])
 
     if changed:
         before = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
@@ -1225,9 +1235,7 @@ def deploy(root, action, sha, tmp):
                 compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--no-recreate", s)
                 started = inspect(NAMES[s])["Id"]
                 require(s not in live or live[s]["Id"] == started, "Pending engine container changed")
-                activation["containers"][s] = started
-                del activation["creating"]
-                journal.save()
+                record_addition(started)
             else:
                 compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--force-recreate", s)
             if deferred and offline:

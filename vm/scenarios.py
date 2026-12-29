@@ -30,6 +30,8 @@ def interrupt(vm, revision, point):
             if name == "__main__.py":
                 startup = '                compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--no-recreate", s)'
                 line, replacement = {
+                    "policy": (startup, startup + '\n                if s == "policy":\n'
+                               '                    raise SystemExit("fixture policy")'),
                     "creation": (startup, '                if s == "engine":\n'
                                  '                    compose(s, "up", "--no-start", "--no-build", "--no-deps", "--no-recreate", s)\n'
                                  '                    raise SystemExit("fixture creation")\n' + startup),
@@ -101,6 +103,12 @@ def activation(vm, revision):
     before = metadata(vm)
     current = record(vm)
     require(not {"policy", "engine"}.intersection(current["images"]), "Expected first activation")
+    interrupt(vm, revision, "policy")
+    inspect_policy = "docker inspect --format '{{.Id}} {{.State.StartedAt}}' bb-engine-policy"
+    policy = read(vm, inspect_policy)
+    vm.deploy(revision, "recover")
+    require(read(vm, inspect_policy) == policy and metadata(vm) == before,
+            "Recovery changed the pending policy loader or published it")
     interrupt(vm, revision, "creation")
     inspect_engine = "docker inspect --format '{{.Id}} {{.State.Status}}' bb-engine"
     created = read(vm, inspect_engine)
@@ -124,6 +132,7 @@ def activation(vm, revision):
     require({"engine", "policy"} <= saved["images"].keys(), "Activation did not publish both images")
     check_images(vm, saved)
     stable(vm, revision)
+    require(read(vm, inspect_policy) == policy, "Retry replaced or restarted the policy loader")
     vm.script("check", "persist")
     require(engine(vm) == original, "Engine identity changed through activation recovery")
 

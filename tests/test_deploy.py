@@ -852,6 +852,41 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assert_deploy_refused_without_writes("recover", SystemExit, "settings")
         self.assert_activation_pending(saved, journal)
 
+    def test_resume_running_policy_before_id_was_saved(self):
+        saved, journal = self.pending_activation()
+        wanted = host.inputs()
+        for service in host.ENGINE:
+            del self.live[service]
+        activation = journal.data["activation"]
+        activation["containers"].clear()
+        journal.save()
+        save = host.lifecycle.Journal.save
+
+        def interrupt_after_start(pending):
+            if "policy" in pending.data["activation"]["containers"]:
+                raise InterruptedError
+            save(pending)
+
+        with patch.object(host, "inputs", side_effect=lambda *a: wanted.copy()):
+            with patch.object(host.lifecycle.Journal, "save", interrupt_after_start), \
+                    self.assertRaises(InterruptedError):
+                self.deploy("deploy", FIRST)
+            policy = self.live["policy"]["Id"]
+            journal = host.lifecycle.Journal(self.root, FIRST, saved)
+            self.assertEqual(journal.data["activation"]["creating"], "policy")
+            self.assertEqual(journal.data["activation"]["containers"], {})
+            self.events.clear()
+            self.deploy("recover")
+            self.assert_activation_pending(saved, journal)
+            self.deploy("deploy", FIRST)
+            published = host._release_metadata(self.releases, FIRST)
+            self.assertEqual(published["images"], saved["images"] | activation["images"])
+            self.assertFalse(journal.marker.exists())
+            self.deploy("deploy", FIRST)
+            self.assertEqual(host._release_metadata(self.releases, FIRST), published)
+            self.assertEqual(self.live["policy"]["Id"], policy)
+            self.assertEqual([e for e in self.events if e[0] == "up"], [("up", "engine")])
+
     def resume_pending_engine(self, status):
         saved, journal = self.pending_activation()
         activation = journal.data["activation"]
