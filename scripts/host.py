@@ -181,7 +181,7 @@ def environment(root):
     return env
 
 
-def inventory(engine, *, restore=False):
+def inventory(engine, *, allow_stopped=()):
     names = docker("ps", "-a", "--format", "{{.Names}}").splitlines()
     live = {}
     for service, name in NAMES.items():
@@ -197,7 +197,8 @@ def inventory(engine, *, restore=False):
             require(item["State"]["Status"] == "exited" and item["State"]["ExitCode"] == 0,
                     "Setup still running or failed")
         else:
-            require(item["State"]["Running"] or restore and item["State"]["Status"] in ("created", "exited"),
+            require(item["State"]["Running"] or service in allow_stopped
+                    and item["State"]["Status"] in ("created", "exited"),
                     f"{name} stopped. Check manually.")
         live[service] = item
     require(engine or not {"policy", "engine"}.intersection(live),
@@ -703,19 +704,25 @@ def engine_identity():
 
 
 def activation_binding(root, network, worker, firewall, wanted):
-    tls = digest(files(root / "engine/server"))
+    host = digest([network, firewall, files(root / "engine/server"), files(root / "config"),
+                   [wanted[s] for s in ENGINE], "bb-engine_data"])
+    if not worker:
+        return dict(host=host)
     client = docker("exec", "-u", "box", worker, "/usr/bin/docker", "context", "inspect", "dev-engine",
                     "--format", "{{.Storage.TLSPath}}")
     require(re.fullmatch("/home/box/.docker/contexts/tls/[0-9a-f]{64}", client),
             "Cannot verify engine client context")
     fingerprint = docker("exec", "-u", "box", worker, "sha256sum",
                          client + "/docker/ca.pem", client + "/docker/cert.pem")
-    return digest([network, firewall, tls, fingerprint, files(root / "config"),
-                   [wanted[s] for s in ENGINE], "bb-engine_data"])
+    return dict(host=host, client=digest(fingerprint))
 
 
-def check_activation(activation, binding, live, volume):
-    require(activation["binding"] == binding and activation.get("volume") == volume,
+def check_activation(activation, binding, live, volume, *, defer_client=False):
+    expected = activation["binding"]
+    if defer_client:
+        require(isinstance(expected, dict) and expected.get("client"), "Missing engine client binding")
+        expected = dict(host=expected["host"])
+    require(expected == binding and activation.get("volume") == volume,
             "Engine activation settings or storage changed. Stop for operator review.")
     for s in ENGINE:
         image = activation["images"][s]
@@ -748,7 +755,10 @@ def deploy(root, action, sha, tmp):
     require(action != "recover" or current, "No verified current release")
     setup_record = releases / "setup.json"
     starting = not current and action in ("plan", "deploy") and setup_record.exists()
-    live = inventory(engine, restore=restoring or starting)
+    stopped = NAMES if restoring or starting else ()
+    if activating and activation and action in ("plan", "deploy"):
+        stopped = ENGINE
+    live = inventory(engine, allow_stopped=stopped)
     volume = engine_volume(managed_engine, live, tmp)
     storage_id = engine_identity() if engine else None
     if managed_engine:
@@ -976,8 +986,11 @@ def deploy(root, action, sha, tmp):
             require(selected or digest(files(src)) == activation["archive"],
                     "Pending activation candidate changed. Stop for operator review.")
             engine_inputs = inputs(engine_src, model) if engine_src else wanted
-            binding = activation_binding(root, network, worker, firewall, engine_inputs)
-            check_activation(activation, binding, live, storage_id)
+            # A stopped worker cannot expose its client context until BB Box
+            # has checked its enrollment and home and brought it back online.
+            defer_client = allow_stopped and not inspect(worker)["State"]["Running"]
+            binding = activation_binding(root, network, None if defer_client else worker, firewall, engine_inputs)
+            check_activation(activation, binding, live, storage_id, defer_client=defer_client)
         if selected:
             print("Engine activation pending" if activation else "Engine opt-in not yet applied")
             require(not status, "Engine differs from current release")
@@ -987,7 +1000,8 @@ def deploy(root, action, sha, tmp):
         require(wanted.keys() == saved["images"].keys(), "Engine topology changed. Migrate manually.")
     drift = {s: runtime_mismatch(s, live[s], model[s], src) for s in wanted if s in live}
     if activation and not selected:
-        require(not any(drift.get(s) for s in ENGINE), "Pending engine runtime drift")
+        require(not any(drift[s] or limit_mismatch(live[s], model[s]) for s in ENGINE if s in live),
+                "Pending engine runtime drift")
     for service, field in drift.items():
         if field:
             print(f"{service} drift: {field}", flush=True)
@@ -1098,7 +1112,7 @@ def deploy(root, action, sha, tmp):
         require(not network or bridge() == network, "Network changed during build")
         before_build = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
         now = {s: (item["Id"], item["State"]["Running"])
-               for s, item in inventory(engine, restore=restoring or starting).items()}
+               for s, item in inventory(engine, allow_stopped=stopped).items()}
         require(before_build == now, "Deployment changed during build")
 
     if activating and not selected and not activation:
@@ -1186,7 +1200,7 @@ def deploy(root, action, sha, tmp):
     if changed:
         before = {s: (item["Id"], item["State"]["Running"]) for s, item in live.items()}
         now = {s: (item["Id"], item["State"]["Running"])
-               for s, item in inventory(engine, restore=restoring or starting).items()}
+               for s, item in inventory(engine, allow_stopped=stopped).items()}
         require(worker_id(allow_stopped=allow_stopped)[0] == worker and network == bridge() and before == now,
                 "Deployment changed during build")
         if fresh and not resume:
@@ -1209,7 +1223,9 @@ def deploy(root, action, sha, tmp):
                 activation["creating"] = s
                 journal.save()
                 compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--no-recreate", s)
-                activation["containers"][s] = inspect(NAMES[s])["Id"]
+                started = inspect(NAMES[s])["Id"]
+                require(s not in live or live[s]["Id"] == started, "Pending engine container changed")
+                activation["containers"][s] = started
                 del activation["creating"]
                 journal.save()
             else:
@@ -1265,7 +1281,7 @@ def deploy(root, action, sha, tmp):
         check_codex(codex, worker, box, final=True)
     verify(worker, engine and (not selected or managed_engine))
     require(recovery_matches(src), "Recovery script differs after apply")
-    after = inventory(engine, restore=bool(selected and activating))
+    after = inventory(engine, allow_stopped=ENGINE if selected and activating else ())
     verify_mounts(after)
     images = {s: after[s]["Image"] for s in wanted}
     for service in wanted:
@@ -1289,8 +1305,8 @@ def deploy(root, action, sha, tmp):
         require(engine_identity() == storage_id, "Engine storage changed during apply")
         record["engineVolume"] = storage_id
     if activation:
-        check_activation(activation, activation_binding(root, network, worker, firewall, wanted)
-                         if not selected else binding, after, storage_id)
+        binding = activation_binding(root, network, worker, firewall, engine_inputs if selected else wanted)
+        check_activation(activation, binding, after, storage_id)
         if selected:
             print("Recovered current. Engine activation pending. Retry the same deployment.")
             return

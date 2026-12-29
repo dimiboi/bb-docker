@@ -28,7 +28,11 @@ def interrupt(vm, revision, point):
         for name in original.namelist():
             data = original.read(name)
             if name == "__main__.py":
+                startup = '                compose(s, "up", "-d", "--wait", "--no-build", "--no-deps", "--no-recreate", s)'
                 line, replacement = {
+                    "creation": (startup, '                if s == "engine":\n'
+                                 '                    compose(s, "up", "--no-start", "--no-build", "--no-deps", "--no-recreate", s)\n'
+                                 '                    raise SystemExit("fixture creation")\n' + startup),
                     "selection": ('        journal.publish(sha, record, tmp)',
                                   '        raise SystemExit("fixture selection")'),
                     "cleanup": ('    journal.retire(sha, record, docker, files)',
@@ -95,11 +99,22 @@ def engine(vm):
 
 def activation(vm, revision):
     before = metadata(vm)
-    require(not {"policy", "engine"}.intersection(record(vm)["images"]), "Expected first activation")
+    current = record(vm)
+    require(not {"policy", "engine"}.intersection(current["images"]), "Expected first activation")
+    interrupt(vm, revision, "creation")
+    inspect_engine = "docker inspect --format '{{.Id}} {{.State.Status}}' bb-engine"
+    created = read(vm, inspect_engine)
+    require(created.split()[1] == b"created", "Expected an unstarted engine")
+    vm.deploy(revision, "recover")
+    require(read(vm, inspect_engine) == created and metadata(vm) == before,
+            "Recovery changed the unstarted engine or published it")
     interrupt(vm, revision, "selection")
+    require(vm.ids()["bb-engine"] == created.split()[0].decode(), "Retry replaced the unstarted engine")
     vm.script("check", "seed")
     original = engine(vm)
     pending = vm.ids()
+    if "worker" in current:
+        vm.ssh(shlex.join(["docker", "exec", "bb", "bb", "box", "stop", current["box"], "--machine"]))
     result = vm.deploy(revision, "recover", capture=True)
     require(b"activation pending" in result.stdout and metadata(vm) == before, "Activation recovery published")
     for name in ("bb-engine", "bb-engine-policy"):

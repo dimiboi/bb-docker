@@ -89,6 +89,8 @@ Recovery cannot rewind persistent state. To return to compatible older software,
 
 ### Interrupted engine activation
 
+If the engine stopped between creation and startup, recovery leaves it stopped. Only a matching deploy can start it in place. If the managed worker stopped, recovery checks the host configuration and server TLS first, then verifies the original client certificates after BB Box reconnects the worker.
+
 Keep `config/engine.env`, the bridge, firewall, TLS and original volume in place. If you configured the engine before creating any resources, recovery reports the unapplied opt-in. During first activation, recovery checks the pending inputs and only reapplies services already in current. A pending activation keeps its images and original observations. Retry the same reviewed deployment with matching overrides to finish. Both the loader and daemon must verify together, including rootless access through the worker's mutual TLS context. Missing ownership evidence or conflicting settings require owner review. Never remove the configuration to bypass these checks.
 
 ### Thread access and cleanup

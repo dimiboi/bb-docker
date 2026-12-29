@@ -575,6 +575,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         }
         self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
                      for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
+        self.client_tls = "original fingerprint"
         (self.root / "config").mkdir()
         self.bb_env = self.root / "config/bb.env"
         self.bb_env.touch(mode=0o600)
@@ -600,7 +601,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.enterContext(patch.object(host.continuity, "observe", return_value={}))
         self.enterContext(patch.multiple(
             host, SOCKET=str(socket), docker=self.docker,
-            command=self.command, inventory=lambda *a, **kw: self.live,
+            command=self.command,
             bridge=lambda: "network", engine_identity=lambda: "volume", engine_volume=lambda *a: None,
             check_state=lambda *a: None, check_codex=self.check_codex,
             release_module=lambda *a: self.controller, _wait_box_cli=lambda: None,
@@ -653,6 +654,21 @@ class UpstreamDeploymentTests(unittest.TestCase):
             return host.NETWORK
         if args == ("exec", "bb", "bb", "--version"):
             return "0.52.0"
+        if args[:4] == ("exec", "-u", "box", self.box.container):
+            self.assertTrue(self.box.running)
+            if args[4] == "/usr/bin/docker":
+                return "/home/box/.docker/contexts/tls/" + "a" * 64
+            if args[4] == "sha256sum":
+                return self.client_tls
+        if args == ("ps", "-a", "--format", "{{.Names}}"):
+            return "\n".join(host.NAMES[s] for s in self.live)
+        if args[0] == "inspect" and args[1] in host.NAMES.values():
+            service, = [s for s in self.live if host.NAMES[s] == args[1]]
+            item = self.live[service]
+            state = dict(Status="running" if item["State"]["Running"] else "exited")
+            labels = {"com.docker.compose.project": "bb-engine" if service in host.ENGINE else "bb",
+                      "com.docker.compose.service": service}
+            return json.dumps([dict(item, State=state | item["State"], Config={"Labels": labels})])
         if args[:2] == ("image", "ls"):
             return args[-1] + " " + self.tags[args[-1]] if args[-1] in self.tags else ""
         if args == ("ps", "-aq", "--no-trunc"):
@@ -674,6 +690,9 @@ class UpstreamDeploymentTests(unittest.TestCase):
             self.assertIn("up", args)
             name = args[-1]
             self.events.append(("up", name))
+            if "--no-recreate" in args and name in self.live:
+                self.live[name]["State"].update(Running=True, Status="running")
+                return ""
             self.live[name] = {"Id": name + "-restored", "Image": self.tags[self.model[name]["image"]],
                                "State": {"Running": True}}
             return ""
@@ -695,9 +714,14 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.box.tag = args[-1]
         self.tags[self.box.tag] = IMAGE
 
-    def deploy(self, action):
+    def deploy(self, action, revision=SECOND):
         with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            host.deploy(self.root, action, SECOND, Path(tmp))
+            if revision == FIRST:
+                def unpack(destination):
+                    shutil.copytree(self.baseline, destination, dirs_exist_ok=True)
+                with patch.object(host, "unpack", unpack):
+                    return host.deploy(self.root, action, revision, Path(tmp))
+            host.deploy(self.root, action, revision, Path(tmp))
 
     def test_compatible_worker_update_preserves_home_installation_and_enrollment(self):
         self.deploy("plan")
@@ -771,33 +795,97 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertIsNone(host.pointer(self.root, "previous"))
         self.assertFalse((self.releases / (SECOND + ".json")).exists())
 
-    def test_current_recovery_before_activation_and_after_engine_creation(self):
+    def before_activation(self):
         self.use_baseline_worker_image()
         additions = {s: self.live.pop(s) for s in host.ENGINE}
         self.save_release(FIRST)
         saved = host._release_metadata(self.releases, FIRST)
         self.assertNotIn("engine", saved["images"])
+        return saved, additions
+
+    def test_current_recovery_before_activation(self):
+        self.before_activation()
         with patch.object(host, "inputs", return_value={s: "input" for s in (*self.live, *host.ENGINE)}), \
                 patch.object(host, "engine_identity", return_value=None), patch.object(host, "verify") as verify:
             self.deploy("recover")
             verify.assert_called_with(OLD, False)
             self.assertIn("opt-in not yet applied", self.output.getvalue())
+
+    def pending_activation(self):
+        saved, additions = self.before_activation()
         j = host.lifecycle.Journal(self.root, FIRST, saved)
         j.begin(FIRST, False)
-        j.arm(dict(worker=True, upload="original"))
+        j.arm(dict(worker=True, install=INSTALL, upload="original"))
         self.live.update(additions)
-        j.data["activation"] = dict(binding="settings", volume="volume", archive=saved["archive"],
+        binding = host.activation_binding(self.root, "network", OLD, "firewall", host.inputs())
+        j.data["activation"] = dict(binding=binding, volume="volume", archive=saved["archive"],
                                     images={s: additions[s]["Image"] for s in host.ENGINE},
                                     tags={s: self.model[s]["image"] for s in host.ENGINE},
                                     containers={s: additions[s]["Id"] for s in host.ENGINE})
         j.save()
-        with patch.object(host, "activation_binding", return_value="settings"):
+        return saved, j
+
+    def assert_activation_pending(self, saved, journal):
+        self.assertEqual(host._release_metadata(self.releases, FIRST), saved)
+        self.assertEqual(host.lifecycle.read(journal.path), journal.data)
+        self.assertTrue(journal.marker.exists())
+        self.assertFalse(any(event[0] in ("image", "up") for event in self.events))
+
+    def test_pending_activation_recovers_stopped_worker_and_rechecks_tls(self):
+        saved, journal = self.pending_activation()
+        self.box.running = self.box.connected = False
+        with patch.object(self, "client_tls", "changed"), self.assertRaisesRegex(SystemExit, "settings"):
             self.deploy("recover")
-            self.assertIn("activation pending", self.output.getvalue())
-            self.assertEqual(host._release_metadata(self.releases, FIRST), saved)
-            self.assertEqual(j.arm({})["upload"], "original")
-            self.assertTrue(j.marker.exists())
-            self.assertFalse(any(event[0] in ("image", "up") for event in self.events))
+        self.assertEqual(self.box.actions, ["start"])
+        self.assert_activation_pending(saved, journal)
+        self.assertNotIn("Recovered current", self.output.getvalue())
+        self.box.running = self.box.connected = False
+        self.deploy("recover")
+        self.assertEqual(self.box.actions, ["start", "start"])
+        self.assertIn("Recovered current. Engine activation pending", self.output.getvalue())
+        self.assert_activation_pending(saved, journal)
+
+    def test_pending_activation_checks_host_before_starting_worker(self):
+        saved, journal = self.pending_activation()
+        self.box.running = self.box.connected = False
+        (self.root / "engine/server/ca.pem").write_bytes(b"changed")
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "settings")
+        self.assert_activation_pending(saved, journal)
+
+    def resume_pending_engine(self, status):
+        saved, journal = self.pending_activation()
+        activation = journal.data["activation"]
+        activation["creating"] = "engine"
+        original = activation["containers"].pop("engine")
+        journal.save()
+        self.live["engine"]["State"].update(Running=False, Status=status)
+        self.deploy("recover")
+        self.assert_activation_pending(saved, journal)
+        self.assertEqual(self.live["engine"]["State"]["Status"], status)
+        self.deploy("plan", FIRST)
+        self.assert_activation_pending(saved, journal)
+        self.deploy("deploy", FIRST)
+        self.assertFalse(journal.marker.exists())
+        published = host._release_metadata(self.releases, FIRST)
+        self.assertEqual(published["images"], saved["images"] | activation["images"])
+        self.assertEqual(self.live["engine"]["Id"], original)
+        self.assertTrue(self.live["engine"]["State"]["Running"])
+        self.deploy("deploy", FIRST)
+        self.assertEqual(host._release_metadata(self.releases, FIRST), published)
+        self.assertEqual([e for e in self.events if e[0] == "up"], [("up", "engine")])
+
+    def test_resume_created_engine(self):
+        self.resume_pending_engine("created")
+
+    def test_resume_exited_engine(self):
+        self.resume_pending_engine("exited")
+
+    def test_pending_activation_does_not_allow_stopped_controller_on_deploy(self):
+        self.pending_activation()
+        self.live["bb"]["State"]["Running"] = False
+        with self.assertRaisesRegex(SystemExit, "bb stopped"):
+            self.deploy("deploy", FIRST)
+        self.assertEqual(self.events, [])
 
     def test_managed_engine_requires_configuration(self):
         (self.root / "config/engine.env").unlink()

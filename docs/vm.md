@@ -34,7 +34,8 @@ From the repository root, run `just e2e` for the fast suite. Run `just e2e-full`
 - Repeating the deployment preserves running container IDs. A deliberate image build failure leaves the successful release selected. Recovery reapplies the verified current release.
 - The VM shuts down and boots again. The test checks the same containers return, the worker reconnects, and markers in the controller home and a development volume survive. It repeats the worker and application probes.
 
-- Both guests interrupt first engine activation after creation, recover current and retry the same revision. They check daemon and certificate identities, a development volume marker and both published images. A separate controller replacement fails before selection and is recovered in place. After an interrupted cleanup, a repeat must reclaim eligible resources without changing starts, IDs or release metadata. Unrelated tags, live binds, existing backup markers and nested data must survive.
+- Both guests interrupt first engine activation before startup. Recovery must leave the new container stopped and a retry must start it in place. They interrupt again before publication, recover current and retry the same revision. The full guest stops the managed worker before this recovery. Both guests check daemon and certificate identities, a development volume marker and both published images.
+- A separate controller replacement fails before selection and is recovered in place. After an interrupted cleanup, a repeat must reclaim eligible resources without changing starts, IDs or release metadata. Unrelated tags, live binds, existing backup markers and nested data must survive.
 
 ### Fast suite
 
