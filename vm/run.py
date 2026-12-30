@@ -24,6 +24,7 @@ ROOT = "/srv/bb"
 MARKER = "bb-docker-test-v1"
 GUARD = f'test "$(cat /etc/bb-docker-test)" = {MARKER} && test "$(id -un)" = bbtest || exit 81; '
 MACHINE_URL = "http://bb.local:38886"
+SOURCE_BB = "0.52.0"
 
 
 def require(condition, error):
@@ -158,19 +159,17 @@ def fixture_commit(*paths):
 
 
 def source_fixture():
-    # The two published bb-app packages share the same dependency graph.
-    pins = ("Dockerfile", "controller/package.json", "controller/package-lock.json",
-            "docker-compose.yaml", "scripts/controller.py", "vm/fixtures/reduced.Dockerfile")
-    for name in pins:
-        path = Path(name)
-        text = path.read_text()
-        require("0.52.1" in text, f"Review the controller fixture pin in {name}")
-        text = text.replace("0.52.1", "0.52.0")
-        if name == "controller/package-lock.json":
-            integrity = json.loads(text)["packages"]["node_modules/bb-app"]["integrity"]
-            text = text.replace(integrity, "sha512-2EwkbNZceNoGGfTqrbJRYrxbsL/iTsPLrALzS29Gxf0AsdGxHLE6FVdqiJuWuMoLbzRwDtO54XdU39361g5R9g==")
-        path.write_text(text)
-    return fixture_commit(*pins)
+    # This fixture shares the target's dependency graph. Review it when dependencies change.
+    manifest, lock = Path("controller/package.json"), Path("controller/package-lock.json")
+    package, locked = json.loads(manifest.read_text()), json.loads(lock.read_text())
+    packages = locked["packages"]
+    package["dependencies"]["bb-app"] = packages[""]["dependencies"]["bb-app"] = SOURCE_BB
+    packages["node_modules/bb-app"].update(
+        version=SOURCE_BB, resolved=f"https://registry.npmjs.org/bb-app/-/bb-app-{SOURCE_BB}.tgz",
+        integrity="sha512-2EwkbNZceNoGGfTqrbJRYrxbsL/iTsPLrALzS29Gxf0AsdGxHLE6FVdqiJuWuMoLbzRwDtO54XdU39361g5R9g==")
+    manifest.write_text(json.dumps(package) + "\n")
+    lock.write_text(json.dumps(locked, indent=2) + "\n")
+    return fixture_commit(str(manifest), str(lock))
 
 
 @contextmanager
@@ -268,6 +267,7 @@ def refuse_queued_upgrade(vm, current, candidate, *, browser=False):
 
 def lifecycle(vm, upgraded):
     with fixture_checkout(upgraded) as fixture:
+        target = json.loads(Path("controller/package.json").read_text())["dependencies"]["bb-app"]
         source = source_fixture()
         vm.test(source, disposable=True)
         vm.script("check", "seed")
@@ -278,17 +278,17 @@ def lifecycle(vm, upgraded):
         vm.deploy(intermediate)
         base = vm.ids()
         obsolete = scenarios.record(vm)["images"]["bb"]
-        require(scenarios.read(vm, "docker exec bb bb --version").strip() == b"0.52.0", "Wrong source BB")
+        require(scenarios.read(vm, "docker exec bb bb --version").strip() == SOURCE_BB.encode(), "Wrong source BB")
         refuse_queued_upgrade(vm, intermediate, upgraded)
         scenarios.missing_upload(vm, upgraded)
         replacement = vm.ids()
-        require(scenarios.read(vm, "docker exec bb bb --version").strip() == b"0.52.1", "Wrong target BB")
+        require(scenarios.read(vm, "docker exec bb bb --version").strip() == target.encode(), "Wrong target BB")
         current_release(vm, intermediate)
         scenarios.cleanup(vm, upgraded)
         current_release(vm, upgraded)
         require(vm.ids() == replacement, "Forward retry replaced containers")
         require(scenarios.engine(vm) == engine, "Controller upgrade changed engine storage or TLS")
-        vm.ssh("! docker image inspect bb-controller-local:0.52.0 >/dev/null 2>&1")
+        vm.ssh(f"! docker image inspect bb-controller-local:{SOURCE_BB} >/dev/null 2>&1")
         retired = "bb-deploy/bb:" + obsolete.split(":")[1]
         vm.ssh(f"! docker image inspect {retired} >/dev/null 2>&1")
         vm.ssh(f"test ! -e /srv/bb/releases/{intermediate}")

@@ -47,7 +47,7 @@ Read [the security model](security.md) before granting the controller its socket
 | `data/` | Create this directory for the image's `node` user, UID 1000. Use mode 0700. Check filesystem ACLs and any user namespace remapping. |
 | [box.example.json](box.example.json) | Review the one-box limit, 4608 MiB memory reserve and two-core, 3 GiB preset. The network must be the one created below. |
 
-The [Dockerfile](../Dockerfile) installs the controller with `npm ci` from the [reviewed lockfile](../controller/package-lock.json). Compose builds use the default Docker network. To check a host’s builder without cached layers, run `docker compose -p bb build --no-cache setup bb-security` after preparing the environment below. For the engine, run `docker compose -p bb-engine build --no-cache engine` from the prepared engine directory. If resolution fails, check DNS and firewall access from the build network before retrying.
+The [Dockerfile](../Dockerfile) installs the controller with `npm ci` from the [reviewed lockfile](../controller/package-lock.json). The SSH deployer derives the image tag from the package pin. Standalone Compose defaults to `bb-controller-local:manual` and builds from the same package files. Compose builds use the default Docker network. To check a host’s builder without cached layers, run `docker compose -p bb build --no-cache setup bb-security` after preparing the environment below. For the engine, run `docker compose -p bb-engine build --no-cache engine` from the prepared engine directory. If resolution fails, check DNS and firewall access from the build network before retrying.
 
 For a fresh deployment, create the ignored `.env` file from the socket metadata. If the file already exists, update the setting there instead.
 
@@ -100,7 +100,7 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 Use the [reviewed upstream BB Box v0.6.1 commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413). It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. On an existing installation, check both source fields before installing or changing anything. See [the source check](operations.md#existing-bb-box-source).
 
-Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. BB 0.52.1 cannot replace a commit-pinned plugin in place while preserving its state. Removing the plugin deletes its configuration, secrets and records.
+Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. Removing the plugin deletes its configuration, secrets and records.
 
 ```sh
 docker exec -it bb bb plugin install git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413

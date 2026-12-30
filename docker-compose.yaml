@@ -5,7 +5,7 @@ x-data: &data
   bind:
     create_host_path: false
 x-base: &base
-  image: bb-controller-local:0.52.1
+  image: bb-controller-local:${BB_CONTROLLER_VERSION:-manual}
   pull_policy: never
   init: true
   volumes:

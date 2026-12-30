@@ -2,8 +2,8 @@
 
 ## 1. Pin and preview the controller upgrade
 
-- [x] 1.1 Pin bb-app 0.52.1 in the controller package, regenerated lockfile, Dockerfile, shared Compose image, controller check and reduced VM base. Update fixture defaults and version documentation. Extend pin checks to verify agreement and review lockfile integrity changes.
-- [x] 1.2 Teach the host and controller checks to distinguish the reviewed 0.52.0 to 0.52.1 step from fresh install, adoption and unchanged versions. Test the read-only preview and refusal before build for drift, unsupported versions, downgrade, first management and mixed changes. Document eligibility in the operations guide.
+- [x] 1.1 Pin bb-app 0.52.1 in the controller package, regenerate the lockfile and derive the build check, managed Compose tag, controller check and reduced VM base from the release. Test pin agreement and review lockfile integrity changes.
+- [x] 1.2 Distinguish numeric forward upgrades from fresh install, adoption and unchanged versions. Test the read-only preview and refusal before build for drift, invalid versions, downgrade, first management and mixed changes. Document eligibility in the operations guide.
 - [x] 1.3 Recheck identity and idleness before replacement. Require the candidate image and version before writes and publication, and verify BB Box without applying changes. Test wrong versions after startup and direct upgrade in managed and controller-only cases. Use a selected helper with the actual `8a1f8be` signature for status and pre-arm recovery and exercise the candidate's read-only version override.
 
 ## 2. Retry safely and retire obsolete tags

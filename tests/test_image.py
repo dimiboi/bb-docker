@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts import box, controller, host
+from scripts import box, host
 from vm.fixtures import box_source
 from worker import codex_guard
 
@@ -399,17 +399,10 @@ class WorkerImageTests(unittest.TestCase):
         manifest = json.loads((ROOT / "controller/package.json").read_text())
         self.assertEqual(lock[""]["dependencies"], manifest["dependencies"])
         version = manifest["dependencies"]["bb-app"]
-        self.assertEqual(version, "0.52.1")
+        self.assertEqual(host.version(ROOT), version)
         self.assertEqual(lock["node_modules/bb-app"]["version"], version)
         self.assertEqual(lock["node_modules/bb-app"]["resolved"],
                          f"https://registry.npmjs.org/bb-app/-/bb-app-{version}.tgz")
-        self.assertEqual(controller.BB_VERSION, version)
-        self.assertIn(f"ARG BB_VERSION={version}", (ROOT / "Dockerfile").read_text().splitlines())
-        tag = f"bb-controller-local:{version}"
-        compose = (ROOT / "docker-compose.yaml").read_text()
-        self.assertIn(f"  image: {tag}", compose.splitlines())
-        self.assertEqual(compose.count("<<: *base"), 2)
-        self.assertIn(f"FROM {tag}", (ROOT / "vm/fixtures/reduced.Dockerfile").read_text().splitlines())
         for path, package in lock.items():
             if path and not package.get("inBundle"):
                 self.assertTrue(package["integrity"].startswith("sha512-"), path)

@@ -682,9 +682,6 @@ def _managed_release_pin(record):
     return pin["commit"]
 
 
-BB_UPGRADE = ("0.52.0", "0.52.1")
-
-
 def version(src):
     declared = json.loads((src / "controller/package.json").read_text())["dependencies"]["bb-app"]
     require(isinstance(declared, str) and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", declared),
@@ -845,6 +842,7 @@ def deploy(root, action, sha, tmp):
         if target.exists():
             require(files(target) == files(src), "Existing release differs from archive")
     candidate_version = version(src)
+    os.environ["BB_CONTROLLER_VERSION"] = candidate_version
     source_version = version(releases / current) if current else candidate_version
     upgrade = source_version != candidate_version
     on_source = upgrade
@@ -853,9 +851,8 @@ def deploy(root, action, sha, tmp):
                 "Pending BB upgrade version evidence differs")
         on_source = live["bb"]["Image"] == old["images"]["bb"]
     if upgrade:
-        require((source_version, candidate_version) == BB_UPGRADE
-                and tuple(map(int, source_version.split("."))) < tuple(map(int, candidate_version.split("."))),
-                "Unreviewed BB version transition. Check the reviewed upgrade pair.")
+        require(tuple(map(int, source_version.split("."))) < tuple(map(int, candidate_version.split("."))),
+                "BB version downgrade refused. Review the pinned controller package.")
         require(not activating and (not journal.active or journal.completed or retry) and box == old["box"],
                 "Upgrade requires a settled release with unchanged worker and engine")
         if retry and not on_source:
@@ -875,7 +872,7 @@ def deploy(root, action, sha, tmp):
     if not fresh and not offline:
         running_version = source_version if on_source else candidate_version
         require(docker("exec", "bb", "bb", "--version") == running_version,
-                "Installed BB version transition requires separate owner maintenance")
+                "Installed BB version differs from the expected release")
     prior = old.get("worker")
     # A partial first install may already have started the controller.
     pending = releases / "worker-bootstrap"

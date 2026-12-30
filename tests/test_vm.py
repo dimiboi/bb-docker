@@ -338,8 +338,7 @@ class VMTests(unittest.TestCase):
         root = Path.cwd()
         self.addCleanup(os.chdir, root)
         os.chdir(self.vm.directory)
-        paths = ("Dockerfile", "controller/package.json", "controller/package-lock.json",
-                 "docker-compose.yaml", "scripts/controller.py", "vm/fixtures/reduced.Dockerfile")
+        paths = ("controller/package.json", "controller/package-lock.json")
         for name in paths:
             path = Path(name)
             path.parent.mkdir(exist_ok=True, parents=True)
@@ -349,7 +348,6 @@ class VMTests(unittest.TestCase):
         commit.assert_called_once_with(*paths)
         for name in paths:
             self.assertIn("0.52.0", Path(name).read_text())
-            self.assertNotIn("0.52.1", Path(name).read_text())
         packages = json.loads(Path("controller/package-lock.json").read_text())["packages"]
         self.assertEqual(packages[""]["dependencies"], {"bb-app": "0.52.0"})
         app = packages["node_modules/bb-app"]
@@ -375,7 +373,8 @@ class VMTests(unittest.TestCase):
                                                    for value in ("original", "new", "recovered"))
         vm.ids.side_effect = [controller, new_controller, new_controller, new_controller, new_controller, recovered]
         checkout.return_value.__enter__.return_value.side_effect = ["intermediate", failed]
-        scenarios.read.side_effect = [b"0.52.0\n", b"0.52.1\n"]
+        target = json.loads(Path("controller/package.json").read_text())["dependencies"]["bb-app"]
+        scenarios.read.side_effect = [b"0.52.0\n", target.encode()]
         rejected = subprocess.CompletedProcess([], 1, b"bb build setup", b"docker compose -p failed")
         def deploy(commit, *args, **kwargs):
             if commit in (failed, upgraded):

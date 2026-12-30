@@ -111,9 +111,9 @@ docs/                Guides
 
 ## Status
 
-**Existing installations** keep their original worker management by default. Managed deployment reuses an exact upstream pin. BB 0.52.1 cannot switch an existing Git pin in place while preserving plugin state. Keep incompatible installations intact and follow the [source and recovery checks](docs/operations.md#existing-bb-box-source) before opting in.
+**Existing installations** keep their original worker management by default. Managed deployment reuses an exact upstream pin. Keep incompatible installations intact and follow the [source and recovery checks](docs/operations.md#existing-bb-box-source) before opting in.
 
-The earlier personal reference installation runs on amd64 with Linux 6.18, Docker Engine 29.6, Compose v5 and BB 0.52.0. Fresh installation and cold boot were also tested in a Debian 12 ARM64 VM. Docker Desktop and host OS upgrades are untested.
+The reference host uses amd64, Linux 6.18, Docker Engine 29.6 and Compose v5. Fresh installation and cold boot were also tested in a Debian 12 ARM64 VM. Docker Desktop and host OS upgrades are untested.
 
 Manual checks on the reference host covered shell sandboxing for Codex and Claude Code, Pi inference, multi-stage builds, Compose HTTP requests and volume persistence across an engine restart. The Claude Docker test used a simulated model response. The engine rejected a client without a certificate and blocked sample connections to private destinations. The [VM guide](docs/vm.md#what-the-test-proves) and the [agent checks](docs/agents.md#check-the-result) list what the automated tests cover and what they skip.
 

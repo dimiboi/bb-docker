@@ -1,9 +1,8 @@
 FROM docker:29.6.2-cli@sha256:be132a9f282288de4afaf63379dff75711fda0147c6b72a9df44e51841402144 AS dockercli
 FROM node:24-bookworm@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
-ARG BB_VERSION=0.52.1
 COPY controller/package*.json /opt/bb/
 RUN cd /opt/bb && npm ci --omit=dev --no-audit --no-fund \
-    && test "$(node -p "require('./node_modules/bb-app/package.json').version")" = "$BB_VERSION" \
+    && node -e "require('node:assert/strict').equal(require('./node_modules/bb-app/package.json').version, require('./package.json').dependencies['bb-app'])" \
     && for tool in bb bb-app bb-server bb-host-daemon; do ln -s "/opt/bb/node_modules/.bin/$tool" "/usr/local/bin/$tool"; done \
     && mkdir -p /home/node/projects /home/node/.local/bin \
     && chown -R node:node /home/node

@@ -189,7 +189,7 @@ After verified publication the deployer SHALL automatically remove obsolete owne
 
 ### Requirement: Reviewed controller upgrades proceed in place
 
-The deployer SHALL allow a reviewed forward version pair from a verified current release on an otherwise matching installation. It MUST check the running controller against its release and preserve persistent state. Once replacement could start a newer controller, the upgrade MUST proceed forward only.
+The exact stable `bb-app` dependency in the reviewed commit’s `controller/package.json` SHALL determine the deployment target. On an otherwise matching installation with a verified current release, the deployer SHALL accept a higher numeric major.minor.patch version without a separate list of version pairs. It MUST check the running controller against its release and preserve persistent state. Once replacement could start a newer controller, the upgrade MUST proceed forward only.
 
 #### Scenario: The reviewed version increases
 
@@ -202,7 +202,7 @@ The deployer SHALL allow a reviewed forward version pair from a verified current
 
 #### Scenario: The transition is unsafe
 
-- **WHEN** the live version or image drifts, the pins are invalid, the candidate requests a downgrade or unreviewed step, or the upgrade requires other service or worker changes
+- **WHEN** the live version or image drifts, the pins are invalid, the candidate requests a downgrade, or the upgrade requires other service or worker changes
 - **THEN** plan and deploy refuse before building or changing services
 
 #### Scenario: An upgrade fails before replacement is authorized

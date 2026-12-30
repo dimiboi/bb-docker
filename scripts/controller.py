@@ -1,4 +1,4 @@
-"""Reconcile the deployment-owned settings on the BB 0.52 controller."""
+"""Reconcile the deployment-owned settings on the BB controller."""
 
 import json
 from pathlib import Path
@@ -13,7 +13,6 @@ URL_KEY = "machineServerUrl"
 IDLE_KEY = "idleProviderSessionTimeoutMinutes"
 IDLE_VALUES = {0, 5, 10, 30, 60}
 GLOBAL_KEY = "concurrency"
-BB_VERSION = "0.52.1"
 PLUGIN = "browser-automation"
 ENV_KEY = "BB_CLAUDE_CODE_EXECUTABLE"
 BEGIN = "<!-- BEGIN bb-docker managed worker instructions -->"
@@ -345,11 +344,13 @@ def converge(src, *, apply=False, status=False, machine_id=None, expected_versio
     """Return whether owned state differs or was changed. Status asserts convergence."""
     if expected_version is not None and (apply or status):
         raise RuntimeError("Version override is only for read-only upgrade preview")
-    expected = BB_VERSION if expected_version is None else expected_version
+    expected = expected_version
+    if expected is None:
+        expected = json.loads((Path(src) / "controller/package.json").read_text())["dependencies"]["bb-app"]
     if _exec("Check BB package version", "bb", "--version").strip() != expected.encode():
         raise RuntimeError(f"Managed deployment requires BB {expected}. Check the controller image.")
     if status:
-        print("BB controller", BB_VERSION)
+        print("BB controller", expected)
     config, body = _desired(Path(src))
     changes = _changes(config, body, machine_id)
     pending = ", ".join(changes)

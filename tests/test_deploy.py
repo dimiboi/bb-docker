@@ -23,6 +23,7 @@ if __name__ != "__main__":
 
 
 REPO = Path(__file__).resolve().parents[1]
+TARGET = json.loads((REPO / "controller/package.json").read_text())["dependencies"]["bb-app"]
 FIRST, SECOND, THIRD = ("a" * 40, "b" * 40, "c" * 40)
 WORKER = "1" * 64
 SERVICES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb"}
@@ -171,7 +172,7 @@ def fake_command(executable, args):
     elif args[0] == "inspect":
         print(json.dumps([containers[args[1]]]))
     elif args == ["exec", "bb", "bb", "--version"]:
-        print(state.get("version", "0.52.1"))
+        print(state.get("version", TARGET))
     elif args[:5] == ["exec", "bb", "bb", "thread", "list"]:
         print(json.dumps(state["threads"].get(args[args.index("--offset") + 1], [])))
     elif args[:4] == ["exec", "-i", "-u", "node"]:
@@ -515,7 +516,7 @@ class DeploymentTests(unittest.TestCase):
         before = self.state()
         self.revision(SECOND)
         self.set_state(dict(before, version="0.51.0"))
-        self.run_action("deploy", "version transition")
+        self.run_action("deploy", "Installed BB version differs")
         (self.host / "data").rename(self.host / "original-data")
         (self.host / "data").mkdir()
         self.run_action("deploy", "storage changed")
@@ -575,7 +576,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         }
         self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
                      for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
-        self.running_version = "0.52.1"
+        self.running_version = TARGET
         self.client_tls = "original fingerprint"
         (self.root / "config").mkdir()
         self.bb_env = self.root / "config/bb.env"
@@ -750,10 +751,10 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.tags[self.live["bb"]["tag"]] = self.live["bb"]["Image"]
         self.tags.pop("fixture/bb:1", None)
         for service in ("setup", "bb"):
-            self.model[service]["image"] = "bb-controller-local:0.52.1"
+            self.model[service]["image"] = f"bb-controller-local:{TARGET}"
         self.enterContext(patch.object(host, "worker_inputs", return_value="d" * 64))
         self.enterContext(patch.object(host, "inputs", side_effect=lambda src, model, **kw: {
-            s: "target" if s == "bb" and host.version(src) == "0.52.1" else "input" for s in self.live}))
+            s: "target" if s == "bb" and host.version(src) == TARGET else "input" for s in self.live}))
 
     def test_upgrade_rechecks_identity_and_queue_after_build(self):
         self.upgrade_fixture()
@@ -761,7 +762,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         def change(*args, **kwargs):
             result = original(*args, **kwargs)
             if "build" in args:
-                self.running_version = "0.52.1"
+                self.running_version = TARGET
             return result
         with patch.object(host, "docker", change), self.assertRaisesRegex(SystemExit, "Expected running BB"):
             self.deploy("deploy")
@@ -793,7 +794,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
                              for call in settings.call_args_list))
         self.assertEqual([e for e in self.events if e[0] in ("build", "up")], [("build", "setup"), ("up", "bb")])
         self.assertEqual(self.box.actions, [])
-        self.assertEqual(self.running_version, "0.52.1")
+        self.assertEqual(self.running_version, TARGET)
         self.assertEqual(host.pointer(self.root, "current"), SECOND)
 
     def test_upgrade_wrong_version_before_settings_or_publication(self):
@@ -805,7 +806,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
                 self.running_version = "0.52.0"
             return result
         with patch.object(host, "docker", wrong), patch.object(self.controller, "converge", return_value=False) as helper, \
-                self.assertRaisesRegex(SystemExit, "Expected running BB 0.52.1"):
+                self.assertRaisesRegex(SystemExit, f"Expected running BB {TARGET}"):
             self.deploy("deploy")
         self.assertFalse(any(call.kwargs.get("apply") for call in helper.call_args_list))
         self.assertEqual(host.pointer(self.root, "current"), FIRST)
@@ -836,7 +837,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.model["bb"]["environment"]["BB_BOX_ID"] = ""
         self.enterContext(patch.object(host, "worker_id", return_value=(None, "")))
         self.deploy("deploy")
-        self.assertEqual(self.running_version, "0.52.1")
+        self.assertEqual(self.running_version, TARGET)
         self.assertEqual(host.pointer(self.root, "current"), SECOND)
 
     def interrupt_upgrade(self, *, before_start=False):
@@ -858,7 +859,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
     def test_upgrade_armed_blocks_recovery_even_before_start(self):
         pending = self.interrupt_upgrade(before_start=True)
         replacement = pending["comparison"]["replacement"]
-        self.assertEqual((replacement["source"], replacement["target"]), host.BB_UPGRADE)
+        self.assertEqual((replacement["source"], replacement["target"]), ("0.52.0", TARGET))
         self.assertLessEqual(pending["built"]["bb"].items(), replacement.items())
         self.deploy("plan")
         self.assertIn("BB upgrade pending", self.output.getvalue())
@@ -879,7 +880,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.deploy("deploy")
         self.assertNotIn("bb-controller-local:0.52.0", self.tags)
         self.assertNotIn(protected, self.tags)
-        self.assertEqual(self.tags["bb-controller-local:0.52.1"], self.live["bb"]["Image"])
+        self.assertEqual(self.tags[f"bb-controller-local:{TARGET}"], self.live["bb"]["Image"])
 
     def test_upgrade_does_not_claim_moved_version_tag(self):
         self.upgrade_fixture()
@@ -950,7 +951,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         with patch.dict(self.live["bb"], Image="other"):
             self.assert_deploy_refused_without_writes("deploy", SystemExit, "Unexpected running")
         with patch.object(self, "running_version", "0.52.0"):
-            self.assert_deploy_refused_without_writes("deploy", SystemExit, "version transition")
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "Installed BB version differs")
         with patch.dict(self.tags, {pending["built"]["bb"]["tag"]: "other"}):
             self.assert_deploy_refused_without_writes("deploy", SystemExit, "image evidence")
         self.assertEqual(host.lifecycle.read(path), pending)
@@ -968,7 +969,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
             (self.root / name).unlink()
         self.assert_deploy_refused_without_writes("recover", SystemExit, "Stopped BB")
         self.live["bb"].update(Image=host._release_metadata(self.releases, FIRST)["images"]["bb"],
-                               tag="bb-controller-local:0.52.1")
+                               tag=f"bb-controller-local:{TARGET}")
         self.assert_deploy_refused_without_writes("recover", SystemExit, "Stopped BB")
 
     def test_stopped_bound_same_version_replacement(self):
@@ -993,14 +994,14 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertIn("Cleanup pending", self.output.getvalue())
         self.assertNotIn("BB upgrade pending", self.output.getvalue())
         self.assertEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, SECOND)["images"]["bb"])
-        self.assertEqual(self.running_version, "0.52.1")
+        self.assertEqual(self.running_version, TARGET)
 
     def test_upgrade_preview(self):
         self.upgrade_fixture()
         with patch.object(self.controller, "converge", return_value=False) as helper:
             self.deploy("plan")
         self.assertEqual(helper.call_args.kwargs, dict(expected_version="0.52.0", status=False, machine_id=MACHINE))
-        self.assertIn("BB upgrade 0.52.0 -> 0.52.1", self.output.getvalue())
+        self.assertIn(f"BB upgrade 0.52.0 -> {TARGET}", self.output.getvalue())
         self.assertIn("Apply: bb\n", self.output.getvalue())
         self.assertEqual(self.events, [("idle",)])
         self.assertFalse((self.root / ".pending.json").exists())
@@ -1008,8 +1009,8 @@ class UpstreamDeploymentTests(unittest.TestCase):
     def test_upgrade_refuses_version_image_and_mixed_changes(self):
         self.upgrade_fixture()
         for action in ("plan", "deploy"):
-            with patch.object(self, "running_version", "0.52.1"):
-                self.assert_deploy_refused_without_writes(action, SystemExit, "version transition")
+            with patch.object(self, "running_version", TARGET):
+                self.assert_deploy_refused_without_writes(action, SystemExit, "Installed BB version differs")
             with patch.dict(self.live["bb"], Image="sha256:" + "7" * 64):
                 self.assert_deploy_refused_without_writes(action, SystemExit, "image differs")
             with patch.dict(self.live["policy"], Image="sha256:" + "7" * 64):
@@ -1024,10 +1025,18 @@ class UpstreamDeploymentTests(unittest.TestCase):
             self.assert_deploy_refused_without_writes(action, SystemExit, "first worker management")
         (self.root / "current").unlink()
         for action in ("plan", "deploy"):
-            self.assert_deploy_refused_without_writes(action, SystemExit, "version transition")
+            self.assert_deploy_refused_without_writes(action, SystemExit, "Installed BB version differs")
 
-    def test_upgrade_refuses_unreviewed_downgrade_and_invalid_versions(self):
-        for source in ("0.51.9", "0.52.2", "0.052.0", "0.52.0-beta", 52):
+    def test_upgrade_matches_the_manifest_without_a_version_allowlist(self):
+        self.upgrade_fixture("0.9.9")
+        with patch.dict(os.environ, BB_CONTROLLER_VERSION="9.9.9"):
+            self.deploy("deploy")
+            self.assertEqual(os.environ["BB_CONTROLLER_VERSION"], TARGET)
+        self.assertEqual(self.running_version, TARGET)
+        self.assertEqual(host.pointer(self.root, "current"), SECOND)
+
+    def test_upgrade_refuses_downgrade_and_invalid_versions(self):
+        for source in ("999.0.0", "0.052.0", "0.52.0-beta", 52):
             self.upgrade_fixture(str(source))
             for action in ("plan", "deploy"):
                 self.assert_deploy_refused_without_writes(action, SystemExit, "version")
@@ -1646,7 +1655,7 @@ class ManagedBuildOrderTests(unittest.TestCase):
                 (dest / host.CODEX_POLICY).write_text("deny_read = []")
 
         with patch.dict(os.environ), patch.multiple(
-                host, version=lambda _: "0.52.1", environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
+                host, version=lambda _: TARGET, environment=lambda _: {}, docker=docker, inventory=lambda *a, **kw: {},
                 worker_id=lambda **kw: (None, ""), bridge=lambda: None,
                 check_state=lambda *a: None, check_auth=lambda: None, idle=lambda: None,
                 recovery_matches=lambda _: True, unpack=unpack, command=command,
