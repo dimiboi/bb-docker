@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from scripts import box as managed_box, box_pin, continuity, lifecycle
+from scripts import box as managed_box, box_pin, continuity, controller as required_controller, lifecycle
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -986,6 +986,9 @@ def deploy(root, action, sha, tmp):
 
     def check_controller():
         nonlocal controller_changed, box_actions
+        if not managed:
+            controller_changed = required_controller.converge_browser(status=status or box_upgrade)
+            return
         observed_pin = previous_pin if on_source else pin
         target_state = prior if box_upgrade and on_source else state
         transition = {"upgrade_from": prior["tag"]} if box_upgrade and not on_source else {}
@@ -1005,6 +1008,11 @@ def deploy(root, action, sha, tmp):
             require(not controller_changed and (not box_actions or
                     not state["image"] and box_actions == ["Compare the BB Box worker image after the build"]),
                     "First adoption requires an exact match. Resolve worker and settings drift separately.")
+
+    def apply_browser():
+        if required_controller.converge_browser(status=box_upgrade):
+            idle()
+            required_controller.converge_browser(apply=True)
 
     if managed:
         if prior and prior.get("install"):
@@ -1123,8 +1131,7 @@ def deploy(root, action, sha, tmp):
         check_auth()
         check_box_image(previous_pin if on_source else pin)
         check_unmanaged_upgrade()
-        if managed:
-            check_controller()
+        check_controller()
     if managed and (not offline or fresh):
         check_codex(codex, worker, box, final=status or adopting, prior=deployed,
                     replacement_image=state["image"])
@@ -1211,13 +1218,13 @@ def deploy(root, action, sha, tmp):
         # BB can answer the idle check. Never do worker or engine work first.
         changed.sort(key=("bb-security", "bb", "policy", "engine").index)
     print("Apply:", " ".join(changed) or "no service changes", flush=True)
-    if (changed or managed and action != "plan") and not fresh and not offline:
+    if (changed or (managed or controller_changed) and action != "plan") and not fresh and not offline:
         idle()
     if action == "plan":
         return
 
     build_pending = bool(managed and not state["image"])
-    box_or_controller_change = bool(managed and (controller_changed or box_actions))
+    box_or_controller_change = bool(controller_changed or box_actions)
     publication = bool(not target.exists() or current != sha or adopting or old.get("box") != box)
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
                           or box_or_controller_change or journal.active and not journal.completed)
@@ -1337,8 +1344,7 @@ def deploy(root, action, sha, tmp):
             require(worker_id(allow_stopped=allow_stopped) == (worker, box),
                     "Worker changed before apply")
             require(bridge() == network, "Network changed before apply")
-            if managed:
-                check_controller()
+            check_controller()
             if worker_transition:
                 require(lifecycle.tagged(docker, prior["tag"]) == prior["image"]
                         and lifecycle.tagged(docker, state["tag"]) == state["image"],
@@ -1485,6 +1491,8 @@ def deploy(root, action, sha, tmp):
                     check_controller()
                     check_codex(codex, worker, box, prior=deployed,
                                 replacement_image=state["image"])
+                else:
+                    apply_browser()
                 offline = False
 
     if managed:
@@ -1526,6 +1534,8 @@ def deploy(root, action, sha, tmp):
         controller.converge(src, machine_id=state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
     verify(worker, engine and (not selected or managed_engine))
+    if not managed:
+        apply_browser()
     require(recovery_matches(src), "Recovery script differs after apply")
     after = inventory(engine, allow_stopped=ENGINE if selected and activating else ())
     verify_mounts(after)

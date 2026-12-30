@@ -25,6 +25,7 @@ if __name__ != "__main__":
 REPO = Path(__file__).resolve().parents[1]
 TARGET = json.loads((REPO / "controller/package.json").read_text())["dependencies"]["bb-app"]
 PIN = json.loads((REPO / "controller/bb-box.json").read_text())
+BROWSER = {"id": "browser-automation", "source": "builtin:browser-automation", "enabled": True, "status": "running"}
 DIST = "/opt/bb-box/dist"
 TMPFS = "rw,nosuid,nodev,uid=1000,gid=1000,mode=0755"
 FIRST, SECOND, THIRD = ("a" * 40, "b" * 40, "c" * 40)
@@ -179,6 +180,16 @@ def fake_command(executable, args):
         print(json.dumps([containers[args[1]]]))
     elif args == ["exec", "bb", "bb", "--version"]:
         print(state.get("version", TARGET))
+    elif args == ["exec", "bb", "bb", "plugin", "list", "--json"]:
+        print(json.dumps({"plugins": state["plugins"]}))
+    elif args == ["exec", "bb", "bb", "plugin", "install", BROWSER["source"], "--yes"]:
+        assert not any(row["id"] == BROWSER["id"] for row in state["plugins"])
+        state["plugins"].append(BROWSER)
+        state["actions"].append(args)
+    elif args == ["exec", "bb", "bb", "plugin", "enable", BROWSER["id"]]:
+        browser, = (row for row in state["plugins"] if row["id"] == BROWSER["id"])
+        browser.update(BROWSER)
+        state["actions"].append(args)
     elif args[:5] == ["exec", "bb", "bb", "thread", "list"]:
         print(json.dumps(state["threads"].get(args[args.index("--offset") + 1], [])))
     elif args[:4] == ["exec", "-i", "-u", "node"]:
@@ -239,7 +250,8 @@ class DeploymentTests(unittest.TestCase):
         scripts.mkdir()
         (self.work / "worker").mkdir()
         shutil.copyfile(REPO / "worker/codex_guard.py", self.work / "worker/codex_guard.py")
-        for name in ("deploy.py", "continuity.py", "sample.py", "lifecycle.py", "box.py", "box_pin.py", "host.py", "ssh.py"):
+        for name in ("deploy.py", "continuity.py", "sample.py", "lifecycle.py", "box.py", "box_pin.py", "controller.py",
+                     "host.py", "ssh.py"):
             shutil.copyfile(REPO / "scripts" / name, scripts / name)
         driver = scripts / "host.py"
         driver.write_text(driver.read_text().replace("/var/run/docker.sock", str(self.work / "docker.sock"), 1))
@@ -251,7 +263,7 @@ class DeploymentTests(unittest.TestCase):
         self.env = {"PATH": str(self.work), "DEPLOY_FIXTURE": str(self.work)}
         self.docker = self.work / "docker.json"
         self.set_state({"containers": {}, "tags": {}, "actions": [], "network": None,
-                        "threads": {}, "fail_up": None})
+                        "threads": {}, "fail_up": None, "plugins": [BROWSER]})
 
     def state(self):
         return json.loads(self.docker.read_text())
@@ -304,6 +316,31 @@ class DeploymentTests(unittest.TestCase):
                         "Name": "bbbox-fixture-home", "RW": True}],
         }
         self.set_state(state)
+
+    def test_controller_only_installs_and_repairs_browser_automation(self):
+        self.revision(FIRST)
+        optional = {"id": "personal-plugin", "source": "path:/personal", "enabled": False, "status": "disabled"}
+        state = self.state()
+        state["plugins"] = [optional]
+        self.set_state(state)
+        self.run_action("deploy")
+        self.assertEqual(self.state()["plugins"], [optional, BROWSER])
+        for browser in (None, dict(BROWSER, enabled=False, status="disabled")):
+            with self.subTest(browser=browser):
+                state = self.state()
+                state["plugins"] = [optional] + ([browser] if browser else [])
+                self.set_state(state)
+                self.run_action("status", error="Browser Automation drift")
+                preview = self.run_action("plan")
+                self.assertIn("enable browser-automation" if browser else "install browser-automation", preview)
+                self.assertEqual(self.state(), state)
+                self.run_action("recover" if browser else "deploy")
+                self.assertEqual(self.state()["plugins"], [optional, BROWSER])
+                self.assertNotIn(WORKER, self.state()["containers"])
+                healthy = self.state()
+                self.assertIn("Health checks passed", self.run_action("status"))
+                self.run_action("deploy")
+                self.assertEqual(self.state(), healthy)
 
     def test_plan_deploy_repeat_and_recover_preserve_state(self):
         self.revision(FIRST)
@@ -607,6 +644,8 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.tags = {self.model[s]["image"]: item["Image"] for s, item in self.live.items()}
         self.events = []
         self.controller = types.SimpleNamespace(converge=lambda *a, **kw: False)
+        self.browser = BROWSER.copy()
+        self.enterContext(patch.object(host.required_controller, "_exec", side_effect=self.read_required_browser))
         self.output = self.enterContext(patch("sys.stdout", new=io.StringIO()))
         self.save_release(FIRST)
         (self.root / "current").symlink_to("releases/" + FIRST)
@@ -627,6 +666,10 @@ class UpstreamDeploymentTests(unittest.TestCase):
             worker_inputs=lambda src, **kw: "d" * 64 if (src / "baseline-fixture").exists() else "e" * 64,
             unpack=self.copy_release, limit_mismatch=lambda *a: False,
             runtime_mismatch=lambda *a: None, idle=lambda: self.events.append(("idle",))))
+
+    def read_required_browser(self, label, *args):
+        self.assertEqual(args, ("bb", "plugin", "list", "--json"))
+        return json.dumps({"plugins": [self.browser] if self.browser else []}).encode()
 
     def copy_release(self, destination):
         for name in ("scripts", "config", "security", "controller"):
@@ -953,10 +996,35 @@ class UpstreamDeploymentTests(unittest.TestCase):
         for action in ("plan", "deploy"):
             with patch.object(self.box, "plugin", "running"):
                 self.assert_deploy_refused_without_writes(action, SystemExit, "without a BB Box registration or worker")
+        for browser in (None, dict(BROWSER, enabled=False, status="disabled")):
+            with self.subTest(browser=browser), patch.object(self, "browser", browser):
+                for action in ("status", "plan", "deploy"):
+                    self.assert_deploy_refused_without_writes(action, RuntimeError, "Browser Automation drift")
         self.deploy("deploy")
         record = host._release_metadata(self.releases, SECOND)
         self.assertEqual(record["bbBoxSource"], PIN)
         self.assertNotIn("worker", record)
+        self.assertEqual(self.box.actions, [])
+        self.events.clear()
+        self.deploy("status")
+        self.deploy("deploy")
+        self.assertEqual(self.events, [])
+
+    def test_box_upgrade_controller_only_verifies_browser_after_replacement(self):
+        self.box_upgrade_fixture(controller_only=True)
+        docker = self.docker
+
+        def lose_browser(*args, **kwargs):
+            result = docker(*args, **kwargs)
+            if "up" in args and args[-1] == "bb":
+                self.browser = None
+            return result
+
+        with patch.object(host, "docker", side_effect=lose_browser), \
+                self.assertRaisesRegex(RuntimeError, "Browser Automation drift: install required"):
+            self.deploy("deploy")
+        self.assertIn(("up", "bb"), self.events)
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
         self.assertEqual(self.box.actions, [])
 
     def test_box_upgrade_refuses_combined_unrelated_and_unsafe_pins_before_build(self):

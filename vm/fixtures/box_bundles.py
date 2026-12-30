@@ -20,10 +20,27 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-def bundles(worker, machine):
+def check_server(version):
+    method = "variables.state"
+    methods = json.loads(bb("plugin", "rpc", "list", "bb-box", "--method", method, "--json"))
+    if version == "0.6.1":
+        require(methods == [], "BB Box 0.6.1 unexpectedly advertises variables.state")
+        return
+    require(version == "0.7.1" and isinstance(methods, list) and len(methods) == 1
+            and methods[0].get("pluginId") == "bb-box" and methods[0].get("method") == method,
+            "Running BB Box 0.7.1 does not advertise variables.state")
+    state = json.loads(bb("plugin", "rpc", "call", "bb-box", method, "--json"))
+    require(isinstance(state, dict) and isinstance(state.get("systemNames"), list)
+            and isinstance(state.get("projects"), list),
+            "Running BB Box 0.7.1 did not execute variables.state")
+
+
+def bundles(worker, machine, version):
     inventory = json.loads(bb("plugin", "list", "--json"))["plugins"]
     box, = (row for row in inventory if row["id"] == "bb-box")
     optional, = (row for row in inventory if row["id"] == "vm-optional")
+    require(box["status"] == "running" and box["version"] == version, "Unexpected running BB Box version")
+    check_server(version)
     require(optional["status"] == "running" and optional["version"] == "1.0.0"
             and bb("vm-optional", "check").strip() == b"optional-plugin-marker",
             "Optional plugin stopped working")
@@ -36,10 +53,6 @@ def bundles(worker, machine):
     require(bundle["compatible"] and frontend == hashlib.sha256(
         docker("exec", "bb", "cat", "/opt/bb-box/dist/app.js")).hexdigest(),
         "Served BB Box frontend does not match the generated bundle")
-    plugin_key = hashlib.sha256(b"bb-box").hexdigest()
-    cache = Path("/srv/bb/data/.bb/plugins/runtime/server") / plugin_key
-    server = sorted({hashlib.sha256(file.read_bytes()).hexdigest() for file in cache.glob("*/server.cjs")})
-    require(server, "BB Box server bundle is missing")
     host = hashlib.sha256(docker("exec", "bb", "cat", "/opt/bb-box/dist/host.js")).hexdigest()
     docker("exec", "-i", "bb", "sh", "-ec", "cat >/tmp/vm-monitor-input.json",
            data=json.dumps(dict(machineId=machine, force=True)).encode())
@@ -56,7 +69,7 @@ def bundles(worker, machine):
             raise SystemExit("Worker did not download the current BB Box host artifact")
         time.sleep(2)
     print(json.dumps(dict(install=install, registration=registration, optional=optional_registration,
-                          version=box["version"], server=server, app=frontend, host=host)))
+                          app=frontend, host=host)))
 
 
 if __name__ == "__main__":

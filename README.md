@@ -40,7 +40,7 @@ flowchart TB
 
 The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The controller bundles [BB Box 0.7.1](controller/bb-box.json) and registers it at `path:/opt/bb-box` on a fresh managed installation. BB Box asks the host Docker daemon to create the worker as a sibling container with the reviewed AppArmor and seccomp policies. The worker appears in `docker ps` and in BB's machine list.
 
-Deployment manages Browser Automation and the bundled BB Box for managed workers. Use the BB UI to manage optional plugins. Existing Git-based BB Box installations need a [separate owner-reviewed conversion](docs/operations.md#existing-bb-box-source).
+Deployment manages Browser Automation on every controller and the bundled BB Box for managed workers. Use the BB UI to manage optional plugins. Existing Git-based BB Box installations need a [separate owner-reviewed conversion](docs/operations.md#existing-bb-box-source).
 
 Select the self-hosted server in your BB client so threads live on the controller. A thread hosted on your laptop stops when the laptop sleeps, even if the worker runs every command. Agents also need a reachable model, either a cloud provider or a [separate inference host](docs/agents.md#local-inference-with-pi), and work can pause for your approval. If your laptop serves the model, inference stops when it sleeps.
 

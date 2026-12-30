@@ -425,11 +425,11 @@ def full_upgrade(vm, revision, target, fresh):
     vm.ssh("cd /srv/bb && cp -r current/vm/fixtures/optional-plugin data/optional-plugin "
            "&& docker exec bb bb plugin install --yes path:/home/node/optional-plugin")
 
-    def bundles(state):
+    def bundles(state, version):
         return json.loads(scenarios.read(vm, shlex.join(["python3", "-I",
-            f"{ROOT}/current/vm/fixtures/box_bundles.py", state.container, state.machine])))
+            f"{ROOT}/current/vm/fixtures/box_bundles.py", state.container, state.machine, version])))
 
-    old_bundles = bundles(base)
+    old_bundles = bundles(base, "0.6.1")
     plan = vm.deploy(target, "plan", capture=True).stdout
     require(b"BB Box upgrade 0.6.1" in plan and b"0.7.1" in plan and b"rebuild" in plan,
             "Plan did not preview the bundled BB Box upgrade")
@@ -446,12 +446,11 @@ def full_upgrade(vm, revision, target, fresh):
             "BB Box retry changed the verified containers, thread data or engine state")
     vm.verify_box_source()
     current = worker_state(vm)
-    upgraded_bundles = bundles(current)
-    require(upgraded_bundles["version"] == "0.7.1" and old_bundles["version"] == "0.6.1"
-            and all(upgraded_bundles[key] == old_bundles[key] for key in ("install", "registration", "optional"))
-            and all(upgraded_bundles[key] != old_bundles[key] for key in ("app", "host"))
-            and set(upgraded_bundles["server"]) - set(old_bundles["server"]),
+    upgraded_bundles = bundles(current, "0.7.1")
+    require(all(upgraded_bundles[key] == old_bundles[key] for key in ("install", "registration", "optional"))
+            and all(upgraded_bundles[key] != old_bundles[key] for key in ("app", "host")),
             "Effective BB Box bundles or persistent registrations did not match the upgrade")
+    print("Verified 0.7.1 variables.state and the new frontend and host bundles", flush=True)
     require(current.container != base.container and current.image != base.image and
             (current.box, current.machine, current.home) == (base.box, base.machine, base.home),
             "BB Box upgrade did not rebuild the enrolled worker on its original home")
@@ -471,7 +470,10 @@ def full_upgrade(vm, revision, target, fresh):
     require(worker_state(vm) == current, "Controller restart changed worker identity")
     vm.verify_box_source()
     vm.ssh("docker exec bb test ! -e /opt/bb-box/dist/vm-ephemeral")
-    require(bundles(current)["version"] == "0.7.1", "Controller restart did not regenerate working bundles")
+    restarted_bundles = bundles(current, "0.7.1")
+    require(all(restarted_bundles[key] == upgraded_bundles[key] for key in ("install", "registration", "optional")),
+            "Controller restart changed a persistent plugin registration")
+    print("Verified live 0.7.1 server, frontend and host bundles after restart", flush=True)
     vm.deploy(target, "recover")
     scenarios.stable(vm, target)
     require(worker_state(vm) == current, "Recovery changed the upgraded worker")

@@ -144,7 +144,7 @@ class ComposeConfigTests(OfflineTest):
                 host.deploy(self.root, kind, rev, Path(tmp))
                 return out.getvalue()
 
-        with patch.dict(os.environ), patch.multiple(
+        with patch.dict(os.environ), patch.object(host.required_controller, "converge_browser", return_value=False), patch.multiple(
                 host, engine_identity=lambda: "volume", version=lambda _: rendered, environment=lambda _: {"bb-engine": "env"}, inventory=lambda *a, **kw: live,
                 worker_id=lambda **kw: (BOX_ID, BOX), bridge=lambda: "bridge",
                 docker=lambda *a, **kw: rendered, check_auth=lambda: None, idle=lambda: None,
