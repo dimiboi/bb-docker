@@ -17,7 +17,9 @@ provision_worker() (
             context=$(mktemp -d)
             trap 'rm -rf "$context"' EXIT
             cp "data/.bb/plugins/cache/git/github.com/ahkohd/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
-            docker build -q -t bb-test/worker:1 -f current/vm/fixtures/reduced.Dockerfile "$context"
+            controller=$(docker inspect --format '{{.Config.Image}}' bb)
+            docker build -q -t bb-test/worker:1 --build-arg "CONTROLLER_IMAGE=$controller" \
+                -f current/vm/fixtures/reduced.Dockerfile "$context"
         fi
         python3 -I current/vm/fixtures/box_config.py <current/docs/box.example.json |
             docker exec -i bb sh -ec 'cat >/tmp/box.json'

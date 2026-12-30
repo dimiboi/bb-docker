@@ -77,8 +77,8 @@ def check_plugin(pin=PIN):
                      "BB Box plugin source")
     _require(source.get("requested") == f"git:{REPO}@{pin}"
              and source.get("resolved") == f"{REPO}@{pin} ({pin[:12]})",
-             "Existing BB Box plugin differs from the pin. BB 0.52.0 cannot change "
-             "its Git commit in place while preserving plugin state.")
+             "Existing BB Box plugin differs from the pin. Changing its Git commit "
+             "requires separate maintenance to preserve plugin state.")
     enabled, state = plugins[0].get("enabled"), plugins[0].get("status")
     if enabled is False and state == "disabled":
         return "disabled"

@@ -28,7 +28,7 @@ Once the host is prepared, make changes in your local checkout. Test and commit 
 | `just plan` | Previews the services and managed worker changes for the clean, committed `HEAD`. Uses temporary staging without building images, restarting services or changing the current selection. |
 | `just deploy` | Sends the clean, committed `HEAD` and applies affected services. |
 | `just status` | Checks the current revision, running images, managed settings, worker identity, sandbox configuration and service health. |
-| `just recover` | Restores the currently verified release after a failed deployment. |
+| `just recover` | Restores current unless a controller version upgrade is pending. |
 
 Plan and deploy send a Git archive of the commit. Keep credentials, private configuration, TLS keys and runtime state out of commits. An idle check blocks service changes when threads are active or queued, including hidden threads. Deployment interruption can leave services partially updated while the current selection remains unchanged. For upgrades between compatible releases inspect `just status`, then use `just recover` to restore the current verified release. On a first install with no verified release, inspect the failure and retry the same commit once the cause is resolved. A successful setup can be resumed when the private `releases/setup.json` matches the commit and the completed setup container’s image. Preserve the setup container and data directory on failure. Keep new work paused throughout the maintenance window and check status afterward.
 
@@ -38,7 +38,7 @@ A fresh deployment manages the worker by default. Set `BB_MANAGE_WORKER=0` in th
 
 - [Controller configuration](../config/controller.json) sets the server-wide machine URL to `http://bb.local:38886`, the server-wide `idleProviderSessionTimeoutMinutes` to 10, enables the built-in Browser Automation plugin, seeds the Claude launcher and sets a limit of four concurrent turns globally and on the managed worker. Check every enrolled machine can reach that Docker-only address before adoption. Client access still uses BB Connect.
 - BB masks the launcher value. Deployment verifies the managed row and note. A changed value with an unchanged note is invisible to status. An unmarked existing row blocks adoption. Review it privately and explicitly set the intended non-secret value and note through BB before retrying.
-- The deployer checks BB 0.52.0 and requires Browser Automation to be running. The controller maintains a marked [instructions block](../config/worker-agents.md) in `/home/node/.bb/AGENTS.md`. Personal text outside the block stays intact.
+- The deployer checks the pinned BB version and requires Browser Automation to be running. The controller maintains a marked [instructions block](../config/worker-agents.md) in `/home/node/.bb/AGENTS.md`. Personal text outside the block stays intact.
 - [BB Box settings](../config/box.json) select the image, sandbox, 4608 MiB host reserve and two-core, 3 GiB worker preset. Deployment reconciles size drift by resizing the existing worker through its stable box ID without `--restart` or `--force`, and verifies the new size after creation or rebuild. A conflicting configuration revision stops the deploy. Run `just plan` again. The other BB settings use read, compare and write, so avoid concurrent edits.
 - The managed worker mirrors `concurrency.global`. BB Box enrollment supplies its machine ID, so renaming the machine does not change the target. On first install, deployment sets the host limit after enrollment. Deployment leaves other machines’ overrides unchanged. All machines still share the global limit of four turns. Check `bb concurrency-limit status --json` for `globalLimit: 4`, `override: 4` and `effectiveLimit: 4` on the managed machine. Its `automaticLimit` can still be 2. A matching deployment makes no concurrency writes.
 
@@ -68,7 +68,7 @@ On the host, run `docker exec bb bb plugin source bb-box --json`. Check both fie
 | `requested` | `git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413` |
 | `resolved` | `https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413 (6f4e3ff86e85)` |
 
-BB 0.52.0 cannot change an installed Git pin in place while preserving plugin state. Keep an incompatible plugin installed. Removal deletes its configuration, secrets and records. A managed deployment with the correct installed source reuses it. A changed worker image can trigger a rebuild through BB Box after verified adoption and fresh idle and identity checks.
+Keep an incompatible plugin installed. Removal deletes its configuration, secrets and records. A managed deployment with the correct installed source reuses it. A changed worker image can trigger a rebuild through BB Box after verified adoption and fresh idle and identity checks.
 
 Run `docker exec bb bb box install-id --json` and compare the live ID to the worker and home volume labels. Confirm the container matches the selected box and recorded BB machine. Inspect mounts and temporary filesystems. Mount the root of the writable `bbbox-<box-id>-home` volume directly at `/home/box` and keep all other mounts outside that path, its ancestors and descendants. If the volume uses tmpfs, keep the original worker mounted and preserve its files separately before stopping it. A separately created volume does not carry a home stored in the writable layer. For an unsupported home or evidence of an unfinished copy, preserve the original container, volume, retained images and private recovery files, independently back up the authoritative home and stop for manual review.
 
@@ -81,11 +81,25 @@ Run `docker exec bb bb box install-id --json` and compare the live ID to the wor
 
 ## Update and recover
 
-Publication atomically selects a verified manifest through `current`. For repairs at the same revision the manifest replacement commits the repair. An interrupted apply can leave a mix of containers. Inspect `just status` and use `just recover` with the current images and live host overrides before retrying. Keep release files, image tags, worker receipts and private pending records intact. If verification detects missing evidence or inaccessible data, leave the installation in place for owner review.
+### Reviewed controller upgrade
+
+The exact `bb-app` dependency in [controller/package.json](../controller/package.json) sets the target. Fresh installs use it directly. On a verified installation, the deployer compares major, minor and patch numerically. It reconciles the same version, accepts a higher stable version and refuses downgrades. Complete adoption, worker changes and engine activation separately.
+
+From the reviewed checkout in a quiet window, run `just plan`. Confirm the displayed source and target versions and expect `Apply: bb`. The settings preview only reads old BB. Run `just deploy`, then `just status`. A repeat should leave services unchanged. The controller reuses the existing data bind, worker, home, TLS and engine volume.
+
+Before the deployer records the version pair and prepared image in the private comparison and arms replacement, ordinary recovery remains available. Once armed, BB may have migrated persistent data. Plan and status report the pending upgrade and recovery refuses to run old BB, even offline. Use the target deployer throughout. The previous deployer rejects the upgrade marker as inconsistent evidence. After publication, recovery uses the new current even if cleanup is pending.
+
+Retry `just deploy` from the same reviewed commit. The deployer reuses the prepared image and original thread and file observations. It replaces a still-running verified source or checks the running candidate in place. If BB has stopped, identity or evidence is uncertain, or a continuity check keeps failing, preserve both images, private records and data for owner-led forward repair. Never clear the journal, move release pointers or launch older software to bypass a failed check.
+
+### Current release recovery
+
+A stopped controller must use the selected image or an exact same-version replacement recorded in the armed comparison. Retrying a same-version replacement reuses that image and stops if its tag has moved. A conflicting controller version tag blocks recovery even if both records have disappeared. A mutable tag or a build receipt alone cannot prove identity.
+
+Publication atomically selects a verified manifest through `current`. For repairs at the same revision the manifest replacement commits the repair. An interrupted apply can leave a mix of containers. Inspect `just status`. Unless a controller version upgrade is pending, use `just recover` with the current images and live host overrides before retrying. Keep release files, image tags, worker receipts and private pending records intact. If verification detects missing evidence or inaccessible data, leave the installation in place for owner review.
 
 For managed workers, recovery requires a verified release with a recorded upstream BB Box pin. Both live source fields must match that pin before worker or engine changes. When BB is stopped, deployment prepares only the verified controller and required loader before checking sign-in, queued work and the plugin source. The boot hook can retry an identified container after a missing AppArmor profile is loaded. An ordinarily stopped worker needs its verified installation ID, mounted home and recorded enrollment before recovery starts it through BB Box. Investigate uncertain identity, missing images or missing home state before retrying.
 
-Recovery cannot rewind persistent state. To return to compatible older software, review a revert and deploy it with the current deployer. Rebuilt images can differ. Installed BB version transitions, incompatible policies, destructive storage changes and topology migrations require separate owner maintenance.
+Recovery cannot rewind persistent state. To return to compatible older software, review a revert and deploy it with the current deployer. Rebuilt images can differ. Incompatible BB migrations, policy changes, destructive storage changes and topology migrations require separate owner maintenance.
 
 ### Interrupted engine activation
 
@@ -98,6 +112,8 @@ Keep `config/engine.env`, the bridge, firewall, TLS and original volume in place
 The deployer compares every listed thread's project, environment, attached environments, host, visibility and archive state. It samples the oldest available event in each category, one uploaded attachment and one file under the enrolled machine's thread storage when available. Checks use the service accounts and stream file hashes locally. This is a sample, so the owner still needs independent data protection. A new offline recovery reports which earlier checks were unavailable and verifies restored access.
 
 Keep the private `.pending.json`, `.attempt.json` and `.scratch.json` records with the installation. A failed verification keeps the original samples for retry and recovery. If cleanup stops after publication, the matching attempt ID in the current manifest lets deployment discard the completed comparison safely. Lost or inconsistent evidence requires operator review. Never clear it to force a retry.
+
+After publication, cleanup can remove the old `bb-controller-local:<version>` tag and the deployer's protection tag together. It records the version tag only when the verified source container used it and it still names the recorded image. A stopped setup container can keep both tags in use. Leave it intact.
 
 Plan and status report outstanding cleanup separately. Deploy and recover retry cleanup after verification, even when no service changes. Docker can retain images shared with other tags or referenced by running or stopped containers. Old release trees stay while bind mounts use them. A moved tag or uncertain ownership requires review. No cleanup touches the nested daemon, backups, host volumes or shared build cache.
 
@@ -190,7 +206,7 @@ Docker restart policies can start a container before its required AppArmor profi
 
 After a host update, check securityfs, AppArmor support, loader health, applied profiles, network membership and a real sandbox command. No host startup script is installed. A kernel or Docker update can change which sandbox operations are permitted.
 
-- **BB server.** Update the Dockerfile pin, `controller/package.json`, the shared Compose image tag and the version check in `scripts/controller.py` together. Regenerate the lockfile with `npm --prefix controller install --package-lock-only --ignore-scripts` and review dependency and integrity changes. Build `setup`, preserve the previous image and matching data backup, and schedule an idle period for controller replacement. This does not upgrade the existing worker.
+- **BB server.** Review upstream migrations and compatibility with the installed version. For a compatible upgrade, edit only the exact `bb-app` version in `controller/package.json`, run `npm --prefix controller install --package-lock-only --ignore-scripts` and review the lockfile diff. If dependencies changed, check the [fast VM fixture](vm.md) still works with its source package. Commit both package files and follow the [upgrade procedure](#reviewed-controller-upgrade).
 - **BB Box and agents.** Verify both source fields against the selected upstream pin. Prepare an incompatible installation separately and preserve the plugin state. Removing the plugin deletes its configuration, secrets and records. Managed deployment rebuilds the worker when the image ID or effective seccomp policy changes. Back up the home first. Check each provider and the client context after the rebuild.
 - **Policies.** Version the profile names across the loader, consumers and recovery script. Recheck BB Box settings. Docker applies container security options at creation. Use a disk-preserving migration for the worker. Regenerate engine policies after reviewing the inputs.
 - **Network.** Inspect every `bb_default` endpoint before removing the network. The worker is managed outside Compose. Coordinate its lifecycle with BB Box and preserve the engine volume. Restore the parent network first, confirm its subnet and firewall, then bring back the worker and engine. Never use `down -v` for an ordinary restart.

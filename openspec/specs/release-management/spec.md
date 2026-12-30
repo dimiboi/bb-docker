@@ -46,8 +46,8 @@ Adoption SHALL preserve the existing data bind, private configuration, service p
 
 #### Scenario: An update would change the installed BB version
 
-- **WHEN** the installed BB version differs from the candidate's declared version
-- **THEN** the ordinary update refuses before starting candidate services and directs the owner to separate maintenance
+- **WHEN** an existing installation without a verified release or a worker entering management needs a BB version change
+- **THEN** deployment refuses the combined operation before changing services or settings
 
 #### Scenario: The first adopted release is verified
 
@@ -56,7 +56,7 @@ Adoption SHALL preserve the existing data bind, private configuration, service p
 
 ### Requirement: Releases retain their verified image identities
 
-The deployer SHALL build from reviewed pinned inputs, record exact image identities and keep the verified current release recoverable until a successor passes verification and is published. Building or moving a mutable tag MUST NOT invalidate that recovery path.
+The deployer SHALL build from reviewed pinned inputs, record exact image identities and retain the verified current release and its images until a successor passes verification and is published. Building or moving a mutable tag MUST NOT invalidate those identities. Recovery remains subject to the controller upgrade restriction.
 
 #### Scenario: A deployment retry needs the recorded worker image
 
@@ -89,7 +89,7 @@ The deployer MUST verify controllers, policy loaders, required sign-in, applicab
 #### Scenario: Verification fails after partial replacement
 
 - **WHEN** a service changed and any required check fails
-- **THEN** the candidate remains unpublished, the operator can identify partial changes and the original release, images and required files remain available to recover
+- **THEN** the candidate remains unpublished, the operator can identify partial changes and the original release, images and required files remain available, subject to the controller upgrade restriction
 
 #### Scenario: Publication is interrupted
 
@@ -98,7 +98,13 @@ The deployer MUST verify controllers, policy loaders, required sign-in, applicab
 
 ### Requirement: Recovery reapplies the verified current release in place
 
-`just recover` SHALL reapply current using its recorded images, policy and managed settings with live host overrides. Recovery MUST preserve persistent state and enforce the selected BB Box source before worker or engine changes. It MUST NOT rewind data, select another release or cross installation boundaries.
+Except during an unfinished forward-only controller upgrade, `just recover` SHALL reapply current using its recorded images, policy and managed settings with live host overrides. Recovery MUST preserve persistent state and enforce the selected BB Box source before worker or engine changes. It MUST NOT rewind data, select another release or cross installation boundaries.
+
+#### Scenario: A newer controller may have accessed persistent data
+
+- **WHEN** a forward upgrade has entered the replacement phase but has not published, even if the controller is offline
+- **THEN** recovery refuses before retagging images or starting services and preserves the original evidence
+- **AND** after publication recovery targets the new current release even if cleanup is unfinished
 
 #### Scenario: The controller is reachable with source drift
 
@@ -108,8 +114,13 @@ The deployer MUST verify controllers, policy loaders, required sign-in, applicab
 #### Scenario: The controller is stopped
 
 - **WHEN** BB cannot answer the sign-in, idle and plugin checks
-- **THEN** only the verified controller and required loader may be prepared and restored before those checks pass
+- **THEN** recovery first requires the selected controller image or verified evidence of the exact same-version replacement before it may prepare and restore only the verified controller and required loader
 - **AND** a failed check reports preparatory changes and leaves ordinary stopped workers and engine services and tags untouched
+
+#### Scenario: A stopped newer controller survives loss of both attempt records
+
+- **WHEN** current selects an older version and the stopped controller indicates a different version or has an unverified image identity
+- **THEN** recovery refuses before retagging or starting any service even if no attempt records remain
 
 #### Scenario: The boot hook recognizes a missing AppArmor profile
 
@@ -175,3 +186,38 @@ After verified publication the deployer SHALL automatically remove obsolete owne
 - **WHEN** a later deploy or recover finds abandoned deployment scratch or unfinished cleanup
 - **THEN** it rechecks ownership and references, retries safe cleanup and reports any remaining failures
 - **AND** cleanup alone never triggers a build, restart, publication or reversal of a successful deployment
+
+### Requirement: Reviewed controller upgrades proceed in place
+
+The exact stable `bb-app` dependency in the reviewed commit’s `controller/package.json` SHALL determine the deployment target. On an otherwise matching installation with a verified current release, the deployer SHALL accept a higher numeric major.minor.patch version without a separate list of version pairs. It MUST check the running controller against its release and preserve persistent state. Once replacement could start a newer controller, the upgrade MUST proceed forward only.
+
+#### Scenario: The reviewed version increases
+
+- **WHEN** the running version and image match current and only the controller needs replacement
+- **THEN** plan reports both versions and the replacement without mutation
+- **AND** deployment checks identity and idleness again after build, replaces only BB on the same data bind and verifies the target image and version before publication
+- **AND** the same managed worker reconnects with its enrollment and home, existing thread and file checks pass and unrelated services remain running
+- **AND** after publication the old owned controller version and protection tags are retired when safe, preserving moved tags, shared images and references including stopped setup containers
+- **AND** a repeat leaves services unchanged
+
+#### Scenario: The transition is unsafe
+
+- **WHEN** the live version or image drifts, the pins are invalid, the candidate requests a downgrade, or the upgrade requires other service or worker changes
+- **THEN** plan and deploy refuse before building or changing services
+
+#### Scenario: An upgrade fails before replacement is authorized
+
+- **WHEN** preparation fails before the upgrade enters the forward-only phase
+- **THEN** current remains selected and ordinary current-release recovery remains available
+
+#### Scenario: The upgrade is interrupted before publication
+
+- **WHEN** the replacement phase began and the same reviewed deployment is retried with matching evidence and storage
+- **THEN** it uses the original observations and exact prepared image, replacing the still-running verified old controller or verifying the running candidate in place
+- **AND** plan and status distinguish this pending upgrade from completed publication with cleanup outstanding
+- **AND** any failed continuity check keeps the prior selection and protects both images
+
+#### Scenario: Forward retry cannot be verified
+
+- **WHEN** the candidate differs, required evidence is missing or inconsistent, the engine volume differs from the original observation even on an older manifest, or the controller is unavailable or has an unexpected identity
+- **THEN** deployment stops for owner review without substituting an image, resetting the comparison or changing services

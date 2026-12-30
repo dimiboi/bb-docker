@@ -85,14 +85,29 @@ class Journal:
                     "Missing attempt marker. Stop for operator review.")
         if self.completed:
             self.data = dict(cleanup=self.data.get("cleanup", {}))
-        if report and (self.data.get("cleanup") or self.completed):
+        if report and self.upgrading:
+            print("BB upgrade pending. Retry the same commit with the upgraded deployer.", flush=True)
+        elif report and (self.data.get("cleanup") or self.completed):
             print("Cleanup pending. Recheck retained tags, receipts and release binds.", flush=True)
-        if report and self.active and not self.completed:
+        if report and self.active and not self.completed and not self.upgrading:
             print("Incomplete apply. Check current and recover before retrying.", flush=True)
 
+    @property
+    def replacement(self):
+        return self.data.get("comparison", {}).get("replacement")
+
+    @property
+    def upgrading(self):
+        item = self.replacement
+        return bool(item and item["source"] != item["target"])
+
     def binding(self):
-        return dict(attempt=self.data["attempt"], start=self.start, storage=self.start["storage"],
-                    candidate=self.data["candidate"], comparison=digest(self.data["comparison"]))
+        marker = dict(attempt=self.data["attempt"], start=self.start, storage=self.start["storage"],
+                      candidate=self.data["candidate"], comparison=digest(self.data["comparison"]))
+        if self.upgrading:
+            # Older readers compare the whole marker but never interpret comparison.
+            marker["upgrade"] = self.replacement["target"]
+        return marker
 
     def save(self):
         write(self.path, self.data)
@@ -246,7 +261,7 @@ class Journal:
                 elif re.fullmatch(r"\.retiring-[a-f0-9]{32}", key):
                     self.remove_retired(key, value, mounts, files)
                 elif key != record.get("worker", {}).get("tag"):
-                    if not retire_tag(self.root, key, value, references, docker, receipt_only=bool(receipt_only)):
+                    if not retire_tag(self.root, key, value, references, docker, targets, receipt_only=bool(receipt_only)):
                         continue
                 targets.pop(key, None)
                 self.save()
@@ -263,9 +278,13 @@ def tagged(docker, tag):
     return dict(row.split() for row in rows.splitlines()).get(tag)
 
 
-def retire_tag(root, tag, expected, references, docker, *, receipt_only=False):
+CONTROLLER_TAG = r"bb-controller-local:[0-9]+\.[0-9]+\.[0-9]+"
+
+
+def retire_tag(root, tag, expected, references, docker, targets, *, receipt_only=False):
     match = re.fullmatch(r"bb-deploy/(worker|bb|bb-security|policy|engine):([a-f0-9]{64})", tag)
-    require(match and re.fullmatch("sha256:[a-f0-9]{64}", expected))
+    versioned = re.fullmatch(CONTROLLER_TAG, tag)
+    require((match or versioned) and re.fullmatch("sha256:[a-f0-9]{64}", expected))
     actual = tagged(docker, tag)
     if actual and actual != expected:
         print("Cleanup retained moved tag", tag)
@@ -277,11 +296,19 @@ def retire_tag(root, tag, expected, references, docker, *, receipt_only=False):
         require(not receipt_only)
         info = json.loads(docker("image", "inspect", tag))[0]
         require(info["Id"] == expected)
-        if any(alias != tag for alias in info["RepoTags"] or []):
+        owned = {tag}
+        protection = "bb-deploy/bb:" + expected.split(":")[1]
+        if versioned and targets.get(protection) == expected:
+            owned.add(protection)
+        elif tag == protection:
+            aliases = [key for key, value in targets.items() if value == expected and re.fullmatch(CONTROLLER_TAG, key)]
+            if len(aliases) == 1:
+                owned.add(aliases[0])
+        if set(info["RepoTags"] or []) - owned:
             print("Cleanup retained shared image", tag)
             return False
         docker("image", "rm", "--no-prune", tag)
-    if match[1] == "worker":
+    if match and match[1] == "worker":
         receipt = root / "releases" / ("worker-" + match[2] + ".id")
         require(not receipt.is_symlink())
         if receipt.exists():

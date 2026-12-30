@@ -25,7 +25,7 @@ NOTE = "Managed by bb-docker. Expected value: " + LAUNCHER
 
 class ControllerTests(unittest.TestCase):
     def setUp(self):
-        self.version = b"0.52.0\n"
+        self.version = json.loads((ROOT / "controller/package.json").read_text())["dependencies"]["bb-app"].encode() + b"\n"
         self.settings = {"machineServerUrl": None, "telemetryEnabled": False,
                          "idleProviderSessionTimeoutMinutes": 30}
         self.concurrency = {
@@ -147,8 +147,16 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(controller.converge(ROOT, apply=True))
         self.assertEqual(self.writes, [("bb", "settings", "general", "machineServerUrl", URL)])
 
+    def test_upgrade_preview_cannot_authorize_writes(self):
+        self.version = b"0.52.0\n"
+        self.assertTrue(controller.converge(ROOT, expected_version="0.52.0"))
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            controller.converge(ROOT, apply=True, expected_version="0.52.0")
+        with self.assertRaisesRegex(RuntimeError, "requires BB"):
+            controller.converge(ROOT, apply=True)
+        self.assertEqual(self.writes, [])
+
     def test_incompatible_package_blocks_all_writes(self):
-        self.assertIn("ARG BB_VERSION=" + self.version.decode(), (ROOT / "Dockerfile").read_text())
         self.version = b"0.51.0\n"
         with self.assertRaisesRegex(RuntimeError, "requires BB"):
             controller.converge(ROOT, apply=True)

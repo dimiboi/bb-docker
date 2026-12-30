@@ -398,7 +398,11 @@ class WorkerImageTests(unittest.TestCase):
         lock = json.loads((ROOT / "controller/package-lock.json").read_text())["packages"]
         manifest = json.loads((ROOT / "controller/package.json").read_text())
         self.assertEqual(lock[""]["dependencies"], manifest["dependencies"])
-        self.assertEqual(lock["node_modules/bb-app"]["version"], manifest["dependencies"]["bb-app"])
+        version = manifest["dependencies"]["bb-app"]
+        self.assertEqual(host.version(ROOT), version)
+        self.assertEqual(lock["node_modules/bb-app"]["version"], version)
+        self.assertEqual(lock["node_modules/bb-app"]["resolved"],
+                         f"https://registry.npmjs.org/bb-app/-/bb-app-{version}.tgz")
         for path, package in lock.items():
             if path and not package.get("inBundle"):
                 self.assertTrue(package["integrity"].startswith("sha512-"), path)

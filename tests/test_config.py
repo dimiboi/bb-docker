@@ -190,7 +190,8 @@ class ComposeConfigTests(OfflineTest):
             with self.subTest(data=source):
                 settings = {"DOCKER_SOCKET_GID": "1234"}
                 if source is not None:
-                    settings.update(BB_DATA_DIR=data, BB_BOX_ID=BOX, BB_APP_URL="https://bb.example.test")
+                    settings.update(BB_DATA_DIR=data, BB_BOX_ID=BOX, BB_APP_URL="https://bb.example.test",
+                                    BB_CONTROLLER_VERSION="1.2.3")
                 result = self.config("bb", settings, reference)
                 self.assert_ok(result)
                 model = json.loads(result.stdout)
@@ -199,6 +200,8 @@ class ComposeConfigTests(OfflineTest):
                 services = model["services"]
                 expected = self.mount(services["reference"], "/home/node")
                 for name in ("setup", "bb"):
+                    tag = "1.2.3" if source else "manual"
+                    self.assertEqual(services[name]["image"], f"bb-controller-local:{tag}")
                     mount = self.mount(services[name], "/home/node")
                     self.assertEqual(mount["type"], "bind")
                     self.assertEqual(mount["source"], str(source or self.release / "data"))
