@@ -13,20 +13,23 @@ from vm.fixtures import box_bundles
 
 
 class BoxServerProbeTests(unittest.TestCase):
-    @patch.object(box_bundles, "bb")
-    def test_probe_distinguishes_live_server_versions(self, bb):
-        bb.return_value = b"[]"
+    @patch.object(box_bundles.subprocess, "run")
+    def test_probe_distinguishes_live_server_versions(self, command):
+        old_error = b'unknown_method: plugin "bb-box" has no rpc method "variables.state"'
+        command.return_value = subprocess.CompletedProcess([], 1, b"", old_error)
         box_bundles.check_server("0.6.1")
-        with self.assertRaisesRegex(SystemExit, "does not advertise variables.state"):
+        with self.assertRaisesRegex(SystemExit, "did not execute variables.state"):
             box_bundles.check_server("0.7.1")
-        discovered = b'[{"pluginId":"bb-box","method":"variables.state"}]'
-        bb.return_value = discovered
-        with self.assertRaisesRegex(SystemExit, "unexpectedly advertises"):
+        command.return_value = subprocess.CompletedProcess([], 1, b"", b"connection refused")
+        with self.assertRaisesRegex(SystemExit, "did not reject variables.state as an unknown method"):
             box_bundles.check_server("0.6.1")
-        bb.side_effect = [discovered, b'{"systemNames":[],"projects":[]}']
+        command.return_value = subprocess.CompletedProcess([], 0, b'{"systemNames":[],"projects":[]}', b"")
         box_bundles.check_server("0.7.1")
-        bb.assert_called_with("plugin", "rpc", "call", "bb-box", "variables.state", "--json")
-        bb.side_effect = [discovered, b"{}"]
+        command.assert_called_with(["docker", "exec", "bb", "bb", "plugin", "rpc", "call", "bb-box",
+                                    "variables.state", "--json"], capture_output=True, timeout=60)
+        with self.assertRaisesRegex(SystemExit, "did not reject variables.state as an unknown method"):
+            box_bundles.check_server("0.6.1")
+        command.return_value = subprocess.CompletedProcess([], 0, b"{}", b"")
         with self.assertRaisesRegex(SystemExit, "did not execute variables.state"):
             box_bundles.check_server("0.7.1")
 

@@ -22,14 +22,18 @@ def require(condition, message):
 
 def check_server(version):
     method = "variables.state"
-    methods = json.loads(bb("plugin", "rpc", "list", "bb-box", "--method", method, "--json"))
+    # This RPC is callable but unpublished in BB's discovery API.
+    result = subprocess.run(["docker", "exec", "bb", "bb", "plugin", "rpc", "call", "bb-box", method, "--json"],
+                            capture_output=True, timeout=60)
     if version == "0.6.1":
-        require(methods == [], "BB Box 0.6.1 unexpectedly advertises variables.state")
+        diagnostic = result.stderr + result.stdout
+        require(result.returncode == 1 and all(part in diagnostic for part in (
+            b"unknown_method", b"has no rpc method", method.encode())),
+            "Running BB Box 0.6.1 did not reject variables.state as an unknown method")
         return
-    require(version == "0.7.1" and isinstance(methods, list) and len(methods) == 1
-            and methods[0].get("pluginId") == "bb-box" and methods[0].get("method") == method,
-            "Running BB Box 0.7.1 does not advertise variables.state")
-    state = json.loads(bb("plugin", "rpc", "call", "bb-box", method, "--json"))
+    require(version == "0.7.1" and result.returncode == 0,
+            "Running BB Box 0.7.1 did not execute variables.state")
+    state = json.loads(result.stdout)
     require(isinstance(state, dict) and isinstance(state.get("systemNames"), list)
             and isinstance(state.get("projects"), list),
             "Running BB Box 0.7.1 did not execute variables.state")
