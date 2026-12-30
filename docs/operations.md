@@ -87,13 +87,13 @@ The exact `bb-app` dependency in [controller/package.json](../controller/package
 
 From the reviewed checkout in a quiet window, run `just plan`. Confirm the displayed source and target versions and expect `Apply: bb`. The settings preview only reads old BB. Run `just deploy`, then `just status`. A repeat should leave services unchanged. The controller reuses the existing data bind, worker, home, TLS and engine volume.
 
-Before the deployer records the version pair and prepared image in the private comparison and arms replacement, ordinary recovery remains available. Once armed, BB may have migrated persistent data. Plan and status report the pending upgrade and recovery refuses to run old BB, even offline. Use the target deployer throughout. Older checkouts lack this guard. After publication, recovery uses the new current even if cleanup is pending.
+Before the deployer records the version pair and prepared image in the private comparison and arms replacement, ordinary recovery remains available. Once armed, BB may have migrated persistent data. Plan and status report the pending upgrade and recovery refuses to run old BB, even offline. Use the target deployer throughout. The previous deployer rejects the upgrade marker as inconsistent evidence. After publication, recovery uses the new current even if cleanup is pending.
 
 Retry `just deploy` from the same reviewed commit. The deployer reuses the prepared image and original thread and file observations. It replaces a still-running verified source or checks the running candidate in place. If BB has stopped, identity or evidence is uncertain, or a continuity check keeps failing, preserve both images, private records and data for owner-led forward repair. Never clear the journal, move release pointers or launch older software to bypass a failed check.
 
 ### Current release recovery
 
-A stopped controller must use the selected image or an exact same-version replacement recorded in the armed comparison. A conflicting controller version tag blocks recovery even if both records have disappeared. A mutable tag or a build receipt alone cannot prove identity.
+A stopped controller must use the selected image or an exact same-version replacement recorded in the armed comparison. Retrying a same-version replacement reuses that image and stops if its tag has moved. A conflicting controller version tag blocks recovery even if both records have disappeared. A mutable tag or a build receipt alone cannot prove identity.
 
 Publication atomically selects a verified manifest through `current`. For repairs at the same revision the manifest replacement commits the repair. An interrupted apply can leave a mix of containers. Inspect `just status`. Unless a controller version upgrade is pending, use `just recover` with the current images and live host overrides before retrying. Keep release files, image tags, worker receipts and private pending records intact. If verification detects missing evidence or inaccessible data, leave the installation in place for owner review.
 

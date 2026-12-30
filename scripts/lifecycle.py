@@ -85,8 +85,6 @@ class Journal:
                     "Missing attempt marker. Stop for operator review.")
         if self.completed:
             self.data = dict(cleanup=self.data.get("cleanup", {}))
-        self.replacement = self.data.get("comparison", {}).get("replacement")
-        self.upgrading = bool(self.replacement and self.replacement["source"] != self.replacement["target"])
         if report and self.upgrading:
             print("BB upgrade pending. Retry the same commit with the upgraded deployer.", flush=True)
         elif report and (self.data.get("cleanup") or self.completed):
@@ -94,9 +92,22 @@ class Journal:
         if report and self.active and not self.completed and not self.upgrading:
             print("Incomplete apply. Check current and recover before retrying.", flush=True)
 
+    @property
+    def replacement(self):
+        return self.data.get("comparison", {}).get("replacement")
+
+    @property
+    def upgrading(self):
+        item = self.replacement
+        return bool(item and item["source"] != item["target"])
+
     def binding(self):
-        return dict(attempt=self.data["attempt"], start=self.start, storage=self.start["storage"],
-                    candidate=self.data["candidate"], comparison=digest(self.data["comparison"]))
+        marker = dict(attempt=self.data["attempt"], start=self.start, storage=self.start["storage"],
+                      candidate=self.data["candidate"], comparison=digest(self.data["comparison"]))
+        if self.upgrading:
+            # Older readers compare the whole marker but never interpret comparison.
+            marker["upgrade"] = self.replacement["target"]
+        return marker
 
     def save(self):
         write(self.path, self.data)

@@ -1081,6 +1081,13 @@ def deploy(root, action, sha, tmp):
             if not on_source:
                 require(target.exists() and recovery_matches(src), "Pending BB release unavailable or changed")
                 changed = []
+    elif not selected and current and journal.active and not journal.completed and "bb" in changed:
+        # A second build could leave a stopped image outside the armed recovery evidence.
+        retry = journal.replacement
+        tag = model["bb"]["image"]
+        require(retry and retry["source"] == retry["target"] == candidate_version
+                and retry["tag"] == tag and lifecycle.tagged(docker, tag) == retry["image"],
+                "Pending BB replacement image evidence changed. Recover current before retrying.")
     if status:
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
@@ -1141,7 +1148,7 @@ def deploy(root, action, sha, tmp):
         expected.update(activation["images"])
 
     def prepare(s):
-        if retry or activation and s in ENGINE:
+        if (retry and s == "bb") or (activation and s in ENGINE):
             return
         tag = model[s]["image"]
         if s in expected:

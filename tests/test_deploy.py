@@ -577,6 +577,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.live = {service: {"Id": service, "Image": "sha256:" + str(i) * 64, "State": {"Running": True}}
                      for i, service in enumerate(("bb-security", "bb", "policy", "engine"), 1)}
         self.running_version = TARGET
+        self.controller_build = "sha256:" + "8" * 64
         self.client_tls = "original fingerprint"
         (self.root / "config").mkdir()
         self.bb_env = self.root / "config/bb.env"
@@ -694,7 +695,7 @@ class UpstreamDeploymentTests(unittest.TestCase):
             if "build" in args:
                 self.assertEqual(args[-1], "setup")
                 self.events.append(("build", "setup"))
-                self.tags[self.model["bb"]["image"]] = "sha256:" + "8" * 64
+                self.tags[self.model["bb"]["image"]] = self.controller_build
                 return ""
             self.assertIn("up", args)
             name = args[-1]
@@ -961,6 +962,19 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertEqual(self.events.count(("build", "setup")), 1)
         self.assertEqual(self.events.count(("up", "bb")), 1)
 
+    def test_upgrade_marker_blocks_previous_journal_reader(self):
+        # The previous deployer hashes comparison but ignores its contents.
+        def previous_binding(journal):
+            data = journal.data
+            return dict(attempt=data["attempt"], start=journal.start, storage=journal.start["storage"],
+                        candidate=data["candidate"], comparison=host.lifecycle.digest(data["comparison"]))
+
+        self.interrupt_upgrade()
+        self.live["bb"]["State"]["Running"] = False
+        with patch.object(host.lifecycle.Journal, "binding", previous_binding):
+            self.assert_deploy_refused_without_writes("recover", SystemExit, "evidence inconsistent")
+        self.assert_deploy_refused_without_writes("recover", SystemExit, "unsafe")
+
     def test_upgrade_offline_after_loss_of_both_records(self):
         self.interrupt_upgrade()
         self.live["bb"]["State"]["Running"] = False
@@ -982,6 +996,27 @@ class UpstreamDeploymentTests(unittest.TestCase):
         self.assertNotEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, FIRST)["images"]["bb"])
         self.deploy("recover")
         self.assertEqual(self.live["bb"]["Image"], host._release_metadata(self.releases, FIRST)["images"]["bb"])
+
+    def test_same_version_retry_preserves_offline_recovery(self):
+        self.use_baseline_worker_image()
+        self.enterContext(patch.object(host, "worker_inputs", return_value="d" * 64))
+        self.enterContext(patch.object(host, "inputs", return_value=dict(host.inputs(), bb="changed")))
+        original = self.live["bb"]["Image"]
+        with patch.object(host.lifecycle.Journal, "publish", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                self.deploy("deploy")
+            prepared = self.live["bb"]["Image"]
+            self.assertNotEqual(prepared, original)
+            self.controller_build = "sha256:" + "9" * 64
+            with self.assertRaises(InterruptedError):
+                self.deploy("deploy")
+        self.assertEqual(self.events.count(("build", "setup")), 1)
+        self.assertEqual(self.live["bb"]["Image"], prepared)
+        with patch.dict(self.tags, {self.model["bb"]["image"]: self.controller_build}):
+            self.assert_deploy_refused_without_writes("deploy", SystemExit, "image evidence")
+        self.live["bb"]["State"]["Running"] = False
+        self.deploy("recover")
+        self.assertEqual(self.live["bb"]["Image"], original)
 
     def test_upgrade_published_before_interrupted_finish(self):
         self.upgrade_fixture()
