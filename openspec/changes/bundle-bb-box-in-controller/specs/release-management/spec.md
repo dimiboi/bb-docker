@@ -17,11 +17,22 @@ A reviewed increase of the bundled BB Box stable version SHALL be a forward-only
 - **WHEN** current lacks a verifiable bundled source, the live installation has drifted, the pin is invalid, the same version changes source, the version decreases or the upgrade includes a BB version change or unrelated service changes
 - **THEN** plan and deploy explain the refusal before building or changing the installation
 
+#### Scenario: The controller has no managed worker
+
+- **WHEN** the reviewed bundled pin advances on a controller-only release without a BB Box registration or worker
+- **THEN** deployment verifies and records the new bundled pin without registering BB Box or creating a worker
+
+#### Scenario: First adoption would coincide with an upgrade
+
+- **WHEN** a bundled pin change encounters an unmanaged BB Box registration or worker, even with worker opt-in
+- **THEN** plan and deploy refuse the pin change before build or mutation
+
 #### Scenario: Both images change under the same BB version
 
 - **WHEN** deployment prepares the controller and managed worker images
 - **THEN** it protects current images through tag reuse, rechecks identity and idle state, and records original continuity evidence before allowing replacement
 - **AND** it verifies the new controller image, registered path and running BB Box before worker changes
+- **AND** the only permitted BB Box configuration edit is the revision-checked change of `linux-image` to the verified candidate worker tag
 - **AND** it uses BB Box to rebuild the existing worker under the usual ownership, idle and sandbox checks
 - **AND** publication and cleanup require verified reconnection, thread and file continuity and applicable engine access over mutual TLS
 - **AND** repeating the deployment leaves the installation unchanged
@@ -33,6 +44,13 @@ A reviewed increase of the bundled BB Box stable version SHALL be a forward-only
 - **AND** only the same reviewed candidate with the original evidence and exact prepared images may resume
 - **AND** retry verifies completed work and continues from the original or already rebuilt worker without repeating a successful rebuild or resetting data checks
 - **AND** missing or conflicting evidence, an unavailable controller or uncertain worker identity stops deployment for owner review with both sets of images retained
+
+#### Scenario: Configuration was saved before interruption
+
+- **GIVEN** the verified candidate controller, the original enrolled worker and the saved candidate worker tag
+- **WHEN** the same deployment resumes with matching evidence
+- **THEN** it proceeds to the guarded rebuild without rewriting configuration
+- **AND** an unexpected tag, resize or other managed drift blocks further changes
 
 ## MODIFIED Requirements
 
@@ -48,8 +66,13 @@ Except during an unfinished forward-only controller or bundled BB Box upgrade, `
 
 #### Scenario: The controller is reachable with source drift
 
-- **WHEN** the managed registration, running plugin version or controller image provenance differs from the selected release
+- **WHEN** the managed registration, running version or bundled source differs from current, or the running image is neither current nor a verified replacement with both pins unchanged
 - **THEN** recovery refuses before changing services, tags, worker, engine or plugin state
+
+#### Scenario: Ordinary controller replacement stopped before publication
+
+- **WHEN** the running or stopped controller matches the exact replacement image recorded in the interrupted attempt, both pins are unchanged and all applicable identity checks pass
+- **THEN** recovery may reapply the current release and its original images without publishing the replacement
 
 #### Scenario: The controller is stopped
 

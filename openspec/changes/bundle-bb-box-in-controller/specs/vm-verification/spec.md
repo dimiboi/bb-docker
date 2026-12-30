@@ -16,6 +16,12 @@ Each VM suite SHALL verify the registered image path, running plugin version, te
 - **WHEN** the fast guest prepares its reduced worker
 - **THEN** it uses the pinned startup scripts from the controller image and exercises path registration without depending on a Git plugin cache
 
+#### Scenario: Full guest checks fresh installation at the target pin
+
+- **WHEN** the full suite deploys the reviewed target on empty controller and worker storage
+- **THEN** it verifies fresh path registration, enrollment, the worker's own mounted home and provider availability
+- **AND** the separate upgrade fixture cannot reuse that registration, enrollment or seeded home
+
 #### Scenario: Full guest upgrades BB Box through the controller image
 
 - **GIVEN** a managed path registration, an optional user plugin and the existing thread, upload and worker file fixtures

@@ -30,9 +30,15 @@ For a fresh managed install use `bb plugin install --yes path:/opt/bb-box` once.
 
 ### Upgrade through the existing release lifecycle
 
-Record the path and pin with the verified image IDs. Compare the live installation to **current** before comparing current to the candidate. Status and recovery continue to use current. A higher stable BB Box version with unchanged BB may change the controller and corresponding managed worker together. Keep BB version upgrades separate. Reject unrelated service changes, downgrades, conflicting pins and incompatible registrations before mutation.
+Record the bundled path and pin with the verified image IDs on every release. A controller-only install with no BB Box registration or worker can update the image without registering the plugin. Refuse a bundled pin change with an unmanaged BB Box installation or worker. Keep first adoption verification-only and separate from upgrades.
 
-Extend the existing forward-only controller guard to cover a changed BB Box pin even when the BB version and tag stay the same. Protect images by ID before reusing tags. Recheck identity and idleness after preparation. Save the original continuity observations and prepared identities before the candidate can access persistent state. Verify the new controller and running plugin first. Then use the existing guarded BB Box rebuild for the same enrolled worker and volume. Publish only after normal runtime and data checks. Resume only the same candidate from verified stages. A staged controller with the original worker is an expected intermediate state. Never create a replacement enrollment to resolve uncertainty.
+Compare the live installation to **current** before comparing current to the candidate. Status and recovery continue to use current. A higher stable BB Box version with unchanged BB may change the controller and corresponding managed worker together. Keep BB version upgrades separate. Reject unrelated service changes, downgrades, conflicting pins and incompatible registrations before mutation.
+
+Extend the existing forward-only controller guard to cover a changed BB Box pin even when the BB version and tag stay the same. Protect images by ID before reusing tags. Recheck identity and idleness after preparation. Save the original continuity observations and prepared identities before the candidate can access persistent state.
+
+After verifying the target controller and running plugin, change only the managed Docker backend's `linux-image` to the prepared worker tag using BB Box's revision check. Preserve unrelated fields. A retry can find the original worker with either the original or already saved target tag. Skip a completed save and rebuild only if the original worker remains. Refuse unrelated managed drift or inconsistent identities. Use the existing guarded rebuild with the same enrollment and volume. Verify runtime and data continuity before publication.
+
+An ordinary controller replacement with both pins unchanged remains recoverable. Whether running or stopped, the replacement must match the exact image in the interrupted attempt. Recovery reapplies current. A matching version string alone cannot authorize an unknown image.
 
 ## Risks / Trade-offs
 
