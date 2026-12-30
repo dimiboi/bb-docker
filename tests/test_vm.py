@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 from vm import check_claude, codex, run, suites
 
@@ -321,6 +321,21 @@ class VMTests(unittest.TestCase):
         self.vm.verify_box_source()
         ssh.assert_called_once_with("python3 -I /srv/bb/current/vm/fixtures/box_source.py")
 
+    @patch("vm.run.worker_state")
+    def test_shared_cold_boot_rechecks_the_worker_and_bundled_source(self, worker_state):
+        vm = Mock()
+        vm.ssh.side_effect = [subprocess.CompletedProcess([], 0, boot) for boot in (b"old-boot", b"new-boot")]
+        before = {"bb": "original-controller", "bbbox": "original-worker"}
+        vm.ids.return_value = before
+        worker_state.return_value = "original-worker-state"
+        run.cold_boot(vm, before, worker_state.return_value)
+        worker_state.assert_called_once_with(vm)
+        vm.verify_box_source.assert_called_once_with()
+
+    def test_optional_fixture_declares_bb_branding(self):
+        manifest = json.loads((run.HERE / "fixtures/optional-plugin/package.json").read_text())
+        self.assertTrue(manifest["bb"]["branding"]["icon"])
+
     def test_fast_source_fixture_has_reviewed_package_and_matching_pins(self):
         root = Path.cwd()
         self.addCleanup(os.chdir, root)
@@ -383,9 +398,8 @@ class VMTests(unittest.TestCase):
         scenarios.missing_upload.assert_called_once_with(vm, upgraded)
         scenarios.cleanup.assert_called_once_with(vm, upgraded)
         vm.ssh.assert_called_with("docker stop bb")
-        boot.assert_called_once_with(vm, recovered)
-        self.assertEqual(worker.call_count, 5)
-        vm.verify_box_source.assert_called_once_with()
+        boot.assert_called_once_with(vm, recovered, worker.return_value)
+        self.assertEqual(worker.call_count, 4)
         self.assertEqual(vm.script.call_args_list,
                          [call("check", "seed"), call("check", "persist"), call("check")])
 

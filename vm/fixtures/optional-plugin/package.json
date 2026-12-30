@@ -5,7 +5,7 @@
   "bb": {
     "name": "VM optional plugin",
     "description": "Reports a synthetic marker in the disposable guest.",
-    "branding": {},
+    "branding": {"icon": "Beaker"},
     "server": "./server.js"
   }
 }

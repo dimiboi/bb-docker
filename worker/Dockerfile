@@ -22,3 +22,5 @@ RUN --mount=type=bind,source=worker,target=/mnt/worker \
  && install -D -m 0755 /mnt/worker/link-tools.sh /usr/local/libexec/bb-worker/link-tools.sh \
  && mv /usr/local/sbin/bb-box-start /usr/local/sbin/bb-box-start.upstream \
  && install -m 0755 /mnt/worker/start /usr/local/sbin/bb-box-start
+
+COPY bb-box.json /etc/bb-box/source.json

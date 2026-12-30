@@ -203,7 +203,7 @@ def current_release(vm, revision):
     vm.ssh(f"test $(readlink /srv/bb/current) = releases/{revision}")
 
 
-def cold_boot(vm, before):
+def cold_boot(vm, before, worker):
     boot = vm.ssh("cat /proc/sys/kernel/random/boot_id", capture=True).stdout
     vm.stop()
     vm.start()
@@ -214,6 +214,8 @@ def cold_boot(vm, before):
             break
         time.sleep(2)
     require(before == vm.ids(), "Containers did not recover after reboot")
+    require(worker_state(vm) == worker, "Cold boot changed the worker identity, image or home")
+    vm.verify_box_source()
 
 
 def check_browser(bb, machine, thread):
@@ -316,9 +318,7 @@ def lifecycle(vm, upgraded):
         require(before["bb"] != running["bb"] and before == dict(base, bb=before["bb"]),
                 "Recovery should replace only the controller")
         require(worker_state(vm) == worker, "Recovery changed the reduced worker")
-        cold_boot(vm, before)
-        require(worker_state(vm) == worker, "Cold boot changed the reduced worker")
-        vm.verify_box_source()
+        cold_boot(vm, before, worker)
         vm.deploy(upgraded, "status")
         vm.script("check", "persist")
         vm.script("check")
@@ -541,9 +541,7 @@ def full_upgrade(vm, revision, target, fresh):
         require(restored == running, "Recovery changed the verified worker")
         vm.script("check", "persist")
         vm.worker_check(upgraded)
-        cold_boot(vm, vm.ids())
-        require(worker_state(vm) == restored, "Cold boot changed worker identity or image")
-        vm.verify_box_source()
+        cold_boot(vm, vm.ids(), restored)
         vm.deploy(upgraded, "status")
         vm.script("check", "persist")
         vm.script("check")

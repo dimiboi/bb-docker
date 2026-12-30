@@ -223,14 +223,16 @@ class ComposeConfigTests(OfflineTest):
 
     def test_box_source_mounts_and_dist_contract(self):
         tmpfs = {box_pin.DIST: box_pin.TMPFS}
-        host.check_box_mounts("bb", ["/home/node", "/etc/bb-box/recover.sh"], tmpfs)
+        host.check_box_mounts("bb", ["/home/node", "/etc/bb-box/recover.sh"], tmpfs | {"/tmp": "rw"})
         for destination in ("/", "/opt", "/opt/bb-box", "/opt/bb-box/node_modules",
                             box_pin.DIST, "/etc/bb-box", box_pin.IMAGE_PIN):
             with self.subTest(destination=destination), self.assertRaisesRegex(SystemExit, "masks bundled"):
                 host.check_box_mounts("bb", [destination], tmpfs)
-        for unsafe in ({}, {box_pin.DIST: "ro"}, dict(tmpfs, **{"/opt": "rw"})):
+        for unsafe in ({}, {box_pin.DIST: "ro"}):
             with self.subTest(unsafe=unsafe), self.assertRaisesRegex(SystemExit, "dist tmpfs"):
                 host.check_box_mounts("bb", ["/home/node"], unsafe)
+        with self.assertRaisesRegex(SystemExit, "masks bundled"):
+            host.check_box_mounts("bb", ["/home/node"], tmpfs | {"/opt": "rw"})
 
     def test_engine_config_preserves_state_and_does_not_publish_ports(self):
         server = self.root / "private tls"

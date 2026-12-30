@@ -279,7 +279,7 @@ class WorkerImageTests(unittest.TestCase):
         files = {path.relative_to(self.context).as_posix()
                  for path in self.context.rglob("*") if path.is_file()}
         self.assertEqual(files, {
-            "Dockerfile", "docker/Dockerfile", "docker/customize.sh", "docker/start",
+            "Dockerfile", "bb-box.json", "docker/Dockerfile", "docker/customize.sh", "docker/start",
             "docker/fork-hold", "proxmox-lxc/host/common.sh",
             "proxmox-lxc/template/baseline-packages.txt",
             "proxmox-lxc/template/pins.json",
@@ -290,6 +290,7 @@ class WorkerImageTests(unittest.TestCase):
             "worker/apt-https.sh", "worker/link-tools.sh", "worker/fnm-node.sh", "worker/openspec-skills.sh",
             "worker/package-lock.json", "worker/package.json", "worker/start",
         })
+        self.assertEqual(box_pin.read(self.context / "bb-box.json"), dict(PIN, sha256=checksum))
         pins = json.loads((self.context / "proxmox-lxc/template/pins.json").read_text())
         x64, arm64, codex = pins["tools"]
         self.assertEqual(codex, dict(name="codex", version="other"))

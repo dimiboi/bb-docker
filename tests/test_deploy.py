@@ -864,6 +864,40 @@ class UpstreamDeploymentTests(unittest.TestCase):
     def test_box_upgrade_retries_after_rebuild(self):
         self.exercise_box_upgrade_interruption("after rebuild")
 
+    def test_box_upgrade_rechecks_prepared_worker_tag_before_replacement(self):
+        self.box_upgrade_fixture()
+        docker = self.docker
+
+        def retag(*args, **kwargs):
+            result = docker(*args, **kwargs)
+            if "build" in args and args[-1] == "setup":
+                self.tags[self.box.tag] = OLD_IMAGE
+            return result
+
+        with patch.object(host, "docker", side_effect=retag), \
+                self.assertRaisesRegex(SystemExit, "worker image tags changed before apply"):
+            self.deploy("deploy")
+        self.assertNotIn(("up", "bb"), self.events)
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
+    def test_box_upgrade_checks_the_candidate_pin_before_worker_mutation(self):
+        self.box_upgrade_fixture()
+        docker = self.docker
+
+        def conflicting_image(*args, **kwargs):
+            result = docker(*args, **kwargs)
+            if "up" in args and args[-1] == "bb":
+                self.running_pin = dict(PIN, sha256="8" * 64)
+            return result
+
+        with patch.object(host, "docker", side_effect=conflicting_image), \
+                self.assertRaisesRegex(SystemExit, "image BB Box source differs"):
+            self.deploy("deploy")
+        self.assertIn(("up", "bb"), self.events)
+        self.assertEqual(self.box.actions, [])
+        self.assertEqual(host.pointer(self.root, "current"), FIRST)
+
     def exercise_box_upgrade_interruption(self, phase):
         fixture = self
         image = fixture.box_upgrade_fixture()

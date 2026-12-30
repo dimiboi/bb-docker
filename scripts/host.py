@@ -424,20 +424,31 @@ def recovery_matches(src):
 
 def check_box_mounts(service, destinations, tmpfs):
     protected = (PurePosixPath(box_pin.DIRECTORY), PurePosixPath(box_pin.IMAGE_PIN))
-    for destination in destinations:
+    output = box_pin.DIST if service == "bb" else None
+    for destination in set(destinations) | (tmpfs.keys() - {output}):
         path = PurePosixPath(destination)
         require(not any(path == p or path in p.parents or p in path.parents for p in protected),
                 "A controller mount masks bundled BB Box inputs")
-    wanted = {box_pin.DIST: box_pin.TMPFS} if service == "bb" else {}
-    require(tmpfs == wanted, "Controller requires the reviewed BB Box dist tmpfs")
+    require(not output or tmpfs.get(output) == box_pin.TMPFS, "Controller requires the reviewed BB Box dist tmpfs")
+
+
+def check_live_box_mounts(service, item):
+    require(item["Config"].get("User") == "node", "Existing controller must run as node")
+    check_box_mounts(service, (m["Destination"] for m in item["Mounts"]
+                               if service != "bb" or m["Destination"] != box_pin.DIST
+                               or m["Type"] != "tmpfs" or not m["RW"]), item["HostConfig"].get("Tmpfs") or {})
 
 
 def check_box_image(pin):
     require(json.loads(docker("exec", "bb", "cat", box_pin.IMAGE_PIN)) == pin,
             "Controller image BB Box source differs from the reviewed pin")
-    docker("exec", "-u", "node", "bb", "sh", "-ec",
-           'test ! -w /opt/bb-box && test ! -w /opt/bb-box/node_modules && '
-           'test -w /opt/bb-box/dist && test "$(stat -f -c %T /opt/bb-box/dist)" = tmpfs')
+    try:
+        docker("exec", "-u", "node", "bb", "sh", "-ec",
+               'test ! -w /opt/bb-box && test -d /opt/bb-box/node_modules && '
+               'test ! -w /opt/bb-box/node_modules && test -w /opt/bb-box/dist && '
+               'test "$(stat -f -c %T /opt/bb-box/dist)" = tmpfs')
+    except RuntimeError:
+        raise RuntimeError("Controller BB Box inputs or effective dist permissions differ from the release") from None
 
 
 def check_worker_pin(image, pin):
@@ -456,7 +467,7 @@ def check_state(live, root, src, model, adopting):
                         and mounts["/home/rootless/.local/share/docker"]["source"] == "data",
                         "Unexpected engine mounts in release")
             else:
-                tmpfs = dict(v.split(":", 1) for v in model[service].get("tmpfs", []))
+                tmpfs = {v.partition(":")[0]: v.partition(":")[2] for v in model[service].get("tmpfs", [])}
                 check_box_mounts(service, mounts, tmpfs)
                 require(mounts["/home/node"]["source"] == str(root / "data")
                         and mounts["/home/node"]["type"] == "bind"
@@ -466,10 +477,7 @@ def check_state(live, root, src, model, adopting):
     for service, item in live.items():
         mounts = {m["Destination"]: m for m in item["Mounts"]}
         if service in ("setup", "bb"):
-            require(item["Config"].get("User") == "node", "Existing controller must run as node")
-            check_box_mounts(service, (p for p, m in mounts.items()
-                                       if p != box_pin.DIST or m["Type"] != "tmpfs" or not m["RW"]),
-                             item["HostConfig"].get("Tmpfs") or {})
+            check_live_box_mounts(service, item)
             require(mounts["/home/node"]["Source"] == str(root / "data")
                     and mounts["/home/node"]["Type"] == "bind" and mounts["/home/node"]["RW"]
                     and not any(p.startswith("/home/node/") for p in mounts),
@@ -1332,6 +1340,9 @@ def deploy(root, action, sha, tmp):
             if managed:
                 check_controller()
             if worker_transition:
+                require(lifecycle.tagged(docker, prior["tag"]) == prior["image"]
+                        and lifecycle.tagged(docker, state["tag"]) == state["image"],
+                        "BB Box upgrade worker image tags changed before apply")
                 require(upgrade_worker() == dict(worker_transition, target=state["image"]),
                         "Original BB Box upgrade worker changed before apply")
 

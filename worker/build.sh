@@ -13,6 +13,7 @@ context=$scratch/context
 mkdir -p "$context/worker"
 pin=$(python3 -I scripts/box_pin.py controller/bb-box.json "$scratch/bb-box.tar.gz")
 read -r box_revision box_version box_sha256 <<<"$pin"
+cp controller/bb-box.json "$context/bb-box.json"
 
 # Keep upstream's context layout and add only the release inputs named here.
 setup=bb-box-$box_revision/setup

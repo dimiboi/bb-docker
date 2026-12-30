@@ -23,6 +23,6 @@
 ## 4. Exercise the existing VM suites
 
 - [ ] 4.1 Update `vm/worker.sh` to source reduced-worker scripts from the image and replace Git cache assertions in the shared fixture. Cover both suites' path, version, image and tmpfs checks through cold boot in `tests/test_vm.py` and update `docs/vm.md`.
-- [ ] 4.2 Before engine provisioning in the full guest, check fresh managed 0.7.1 registration, enrollment, mounted home and provider availability. Isolate the subsequent fixture by removing the disposable installation including its worker and owned tags. Reuse build cache without inheriting unverified tags or state.
+- [x] 4.2 Before engine provisioning in the full guest, check fresh managed 0.7.1 registration, enrollment, mounted home and provider availability. Isolate the subsequent fixture by removing the disposable installation including its worker and owned tags. Reuse build cache without inheriting unverified tags or state.
 - [ ] 4.3 Exercise a path-based 0.6.1 fixture to 0.7.1 upgrade on BB 0.52.1 in that guest. Check server, frontend and host behavior, absence of a BB Box update offer, optional plugin persistence, enrollment, home, existing thread and upload fixtures, sandbox and engine mTLS. Verify restart and no-op repeat. Keep ordinary partial-apply recovery separate from forward-only upgrade retry.
 - [ ] 4.4 Confirm `just test`, `git diff --check` and strict OpenSpec validation pass. Verify both existing VM suites pass on the candidate using the normal local or CI run.

@@ -14,9 +14,7 @@ def verify():
     pin = host._release_pin(src, record)
     item = host.inspect("bb")
     host.require(item["Image"] == record["images"]["bb"], "VM controller image differs from current")
-    host.check_box_mounts("bb", (m["Destination"] for m in item["Mounts"]
-                                if m["Type"] != "tmpfs" or not m["RW"] or m["Destination"] != "/opt/bb-box/dist"),
-                          item["HostConfig"].get("Tmpfs") or {})
+    host.check_live_box_mounts("bb", item)
     host.check_box_image(pin)
     host.require(box.check_plugin(pin) == "running", "VM bundled BB Box did not start")
     worker = record.get("worker")
