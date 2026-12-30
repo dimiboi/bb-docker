@@ -37,6 +37,8 @@ services:
       default:
         aliases: [bb.local]
     group_add: ["${DOCKER_SOCKET_GID:?Set DOCKER_SOCKET_GID to the numeric group of /var/run/docker.sock}"]
+    tmpfs:
+      - /opt/bb-box/dist:rw,nosuid,nodev,uid=1000,gid=1000,mode=0755
     volumes:
       - *data
       - type: bind

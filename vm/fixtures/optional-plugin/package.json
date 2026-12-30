@@ -1,0 +1,11 @@
+{
+  "name": "bb-plugin-vm-optional",
+  "version": "1.0.0",
+  "type": "module",
+  "bb": {
+    "name": "VM optional plugin",
+    "description": "Reports a synthetic marker in the disposable guest.",
+    "branding": {"icon": "Beaker"},
+    "server": "./server.js"
+  }
+}

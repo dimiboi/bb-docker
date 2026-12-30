@@ -86,7 +86,8 @@ class Journal:
         if self.completed:
             self.data = dict(cleanup=self.data.get("cleanup", {}))
         if report and self.upgrading:
-            print("BB upgrade pending. Retry the same commit with the upgraded deployer.", flush=True)
+            kind = "BB Box" if self.replacement.get("sourceBox") != self.replacement.get("targetBox") else "BB"
+            print(f"{kind} upgrade pending. Retry the same commit with the upgraded deployer.", flush=True)
         elif report and (self.data.get("cleanup") or self.completed):
             print("Cleanup pending. Recheck retained tags, receipts and release binds.", flush=True)
         if report and self.active and not self.completed and not self.upgrading:
@@ -99,14 +100,17 @@ class Journal:
     @property
     def upgrading(self):
         item = self.replacement
-        return bool(item and item["source"] != item["target"])
+        return bool(item and (item["source"] != item["target"]
+                              or item.get("sourceBox") != item.get("targetBox")))
 
     def binding(self):
         marker = dict(attempt=self.data["attempt"], start=self.start, storage=self.start["storage"],
                       candidate=self.data["candidate"], comparison=digest(self.data["comparison"]))
         if self.upgrading:
             # Older readers compare the whole marker but never interpret comparison.
-            marker["upgrade"] = self.replacement["target"]
+            replacement = self.replacement
+            marker["upgrade"] = (replacement["targetBox"] if replacement.get("sourceBox") !=
+                                 replacement.get("targetBox") else replacement["target"])
         return marker
 
     def save(self):

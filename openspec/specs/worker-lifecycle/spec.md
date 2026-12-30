@@ -79,11 +79,11 @@ Deployment-owned tools, launchers and sandbox policies SHALL remain available fr
 
 ### Requirement: Managed BB Box and worker builds share upstream provenance
 
-A managed release SHALL pin the plugin and worker setup sources to the same reviewed full commit from `https://github.com/ahkohd/bb-box.git`. It MUST verify both the requested Git source and resolved revision through BB. Managed worker builds MUST verify the source archive's pinned SHA-256 before extraction and identify the upstream repository and revision in the image.
+A managed release SHALL pin the controller's BB Box plugin and worker setup to one version, full commit from `https://github.com/ahkohd/bb-box.git` and archive SHA-256. Both builds MUST verify the archive before extraction and identify the source in the images. Managed checks MUST verify the exact registered path `path:/opt/bb-box`, running version and controller image provenance against the release being inspected.
 
 #### Scenario: Existing upstream installation matches
 
-- **GIVEN** an existing worker uses a running plugin with the exact requested and resolved upstream pin
+- **GIVEN** an existing worker uses a running plugin with the verified path, live version and image provenance
 - **WHEN** the operator previews and deploys a release using that pin
 - **THEN** deployment reuses the installed plugin without removing, reinstalling or repinning it
 - **AND** on first opt-in, a different worker image requires a reported difference and refusal before live changes
@@ -91,7 +91,7 @@ A managed release SHALL pin the plugin and worker setup sources to the same revi
 
 #### Scenario: Source identity is incomplete or inconsistent
 
-- **WHEN** an installed plugin has an ambiguous identity, a different requested source or a different resolved revision
+- **WHEN** an installed plugin has an ambiguous identity, an unexpected source, a mismatched running version or unverified image provenance
 - **THEN** managed preview and deployment reject the mismatch before changing the plugin or worker
 - **AND** matching a version string or commit alone cannot authorize a different source
 
@@ -101,6 +101,18 @@ A managed release SHALL pin the plugin and worker setup sources to the same revi
 - **THEN** the build stops before extracting sources or building an image
 - **AND** the running worker and current release remain unchanged
 
+#### Scenario: Controller plugin archive differs from the reviewed digest
+
+- **WHEN** the downloaded plugin archive fails checksum verification
+- **THEN** the controller build stops before extraction or dependency installation
+- **AND** the running installation and current release remain unchanged
+
+#### Scenario: Registration metadata lags a successful upgrade
+
+- **WHEN** the stored version is older but the path, running version, image identity and source match the selected release
+- **THEN** deployment accepts the effective version and leaves the registration intact
+- **AND** an old or unavailable running version after startup cannot pass on the strength of registration metadata alone
+
 ### Requirement: Worker management preserves the enrolled installation
 
 Deployment SHALL manage a fresh worker by default and leave an existing installation unmanaged until explicit opt-in. After the first successful managed release, deployment MUST refuse to abandon the worker.
@@ -108,12 +120,12 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 #### Scenario: Fresh installation uses the default
 
 - **WHEN** a fresh deployment proceeds without an opt-out
-- **THEN** deployment installs and verifies the pinned upstream BB Box plugin and creates an unprivileged worker with its own home volume
+- **THEN** deployment registers the bundled path once, configures BB Box and verifies the running plugin before creating an unprivileged worker with its own home volume
 
 #### Scenario: Controller-only installation
 
 - **WHEN** the operator opts out before first deployment
-- **THEN** deployment sets up the controller without managing a worker
+- **THEN** deployment sets up the controller without registering BB Box or managing a worker
 
 #### Scenario: Adoption requires a known worker
 
@@ -134,8 +146,8 @@ Deployment SHALL manage a fresh worker by default and leave an existing installa
 
 #### Scenario: Incompatible installed plugin
 
-- **WHEN** an existing installation uses an incompatible BB Box pin
-- **THEN** managed deployment refuses to switch the source or revision and preserves the installed plugin and its records
+- **WHEN** an existing installation has a Git registration, a different path or missing evidence of the managed registration
+- **THEN** managed deployment refuses to install, remove or switch the plugin and preserves the installed plugin and its records
 - **AND** an unmanaged installation stays unmanaged and a previously managed worker cannot be abandoned to bypass the check
 
 #### Scenario: A later release attempts to abandon an enrolled worker

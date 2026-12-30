@@ -5,18 +5,18 @@ cd /srv/bb
 umask 077
 bb() { docker exec bb bb "$@"; }
 provision_worker() (
-    pin=6f4e3ff86e853e7d385956ea6c1a3bce7885d413
     if ! bb box backend list >/dev/null 2>&1; then
-        bb plugin install --yes "git:https://github.com/ahkohd/bb-box.git@$pin"
+        bb plugin install --yes path:/opt/bb-box
     fi
-    bb plugin source bb-box --json | python3 -I current/vm/fixtures/box_source.py
     bb settings general machineServerUrl http://bb.local:38886
     if [ -z "$(docker ps -aq --filter label=bbbox.box)" ]; then
         if ! docker image inspect bb-test/worker:1 >/dev/null 2>&1; then
             # Only send the two startup scripts to the builder, never the controller home.
             context=$(mktemp -d)
             trap 'rm -rf "$context"' EXIT
-            cp "data/.bb/plugins/cache/git/github.com/ahkohd/bb-box/$pin/setup/docker/"{start,fork-hold} "$context"
+            for script in start fork-hold; do
+                docker cp "bb:/opt/bb-box/setup/docker/$script" "$context/$script"
+            done
             controller=$(docker inspect --format '{{.Config.Image}}' bb)
             docker build -q -t bb-test/worker:1 --build-arg "CONTROLLER_IMAGE=$controller" \
                 -f current/vm/fixtures/reduced.Dockerfile "$context"

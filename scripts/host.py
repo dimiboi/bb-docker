@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from scripts import box as managed_box, continuity, lifecycle
+from scripts import box as managed_box, box_pin, continuity, controller as required_controller, lifecycle
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -422,6 +422,41 @@ def recovery_matches(src):
     return actual.split()[0] == expected
 
 
+def check_box_mounts(service, destinations, tmpfs):
+    protected = (PurePosixPath(box_pin.DIRECTORY), PurePosixPath(box_pin.IMAGE_PIN))
+    output = box_pin.DIST if service == "bb" else None
+    for destination in set(destinations) | (tmpfs.keys() - {output}):
+        path = PurePosixPath(destination)
+        require(not any(path == p or path in p.parents or p in path.parents for p in protected),
+                "A controller mount masks bundled BB Box inputs")
+    require(not output or tmpfs.get(output) == box_pin.TMPFS, "Controller requires the reviewed BB Box dist tmpfs")
+
+
+def check_live_box_mounts(service, item):
+    require(item["Config"].get("User") == "node", "Existing controller must run as node")
+    check_box_mounts(service, (m["Destination"] for m in item["Mounts"]
+                               if service != "bb" or m["Destination"] != box_pin.DIST
+                               or m["Type"] != "tmpfs" or not m["RW"]), item["HostConfig"].get("Tmpfs") or {})
+
+
+def check_box_image(pin):
+    require(json.loads(docker("exec", "bb", "cat", box_pin.IMAGE_PIN)) == pin,
+            "Controller image BB Box source differs from the reviewed pin")
+    try:
+        docker("exec", "-u", "node", "bb", "sh", "-ec",
+               'test ! -w /opt/bb-box && test -d /opt/bb-box/node_modules && '
+               'test ! -w /opt/bb-box/node_modules && test -w /opt/bb-box/dist && '
+               'test "$(stat -f -c %T /opt/bb-box/dist)" = tmpfs')
+    except RuntimeError:
+        raise RuntimeError("Controller BB Box inputs or effective dist permissions differ from the release") from None
+
+
+def check_worker_pin(image, pin):
+    labels = json.loads(docker("image", "inspect", "--format", "{{json .Config.Labels}}", image))
+    require(isinstance(labels, dict) and box_pin.worker_labels(pin).items() <= labels.items(),
+            "Worker image BB Box provenance differs from the reviewed pin")
+
+
 def check_state(live, root, src, model, adopting):
     for service in ("setup", "bb", "engine"):
         if service in model:
@@ -432,6 +467,8 @@ def check_state(live, root, src, model, adopting):
                         and mounts["/home/rootless/.local/share/docker"]["source"] == "data",
                         "Unexpected engine mounts in release")
             else:
+                tmpfs = {v.partition(":")[0]: v.partition(":")[2] for v in model[service].get("tmpfs", [])}
+                check_box_mounts(service, mounts, tmpfs)
                 require(mounts["/home/node"]["source"] == str(root / "data")
                         and mounts["/home/node"]["type"] == "bind"
                         and not mounts["/home/node"].get("read_only")
@@ -440,6 +477,7 @@ def check_state(live, root, src, model, adopting):
     for service, item in live.items():
         mounts = {m["Destination"]: m for m in item["Mounts"]}
         if service in ("setup", "bb"):
+            check_live_box_mounts(service, item)
             require(mounts["/home/node"]["Source"] == str(root / "data")
                     and mounts["/home/node"]["Type"] == "bind" and mounts["/home/node"]["RW"]
                     and not any(p.startswith("/home/node/") for p in mounts),
@@ -483,10 +521,12 @@ def check_state(live, root, src, model, adopting):
             require(not mismatch, f"Match existing {service} {mismatch} in config before adoption")
 
 
-def inputs(src, model, *, rendered_at=None):
+def inputs(src, model, *, rendered_at=None, pin_override=None):
     # Ignore the release directory itself and files outside the build/bind inputs.
     tree = files(src)
-    prefixes = {"bb": ("Dockerfile", ".dockerignore", "controller/package", "entrypoint.sh", "security/recover.sh",
+    if pin_override is not None:
+        tree[box_pin.PIN_FILE] = hashlib.sha256(pin_override.read_bytes()).hexdigest()
+    prefixes = {"bb": ("Dockerfile", ".dockerignore", "controller/", "scripts/box_pin.py", "entrypoint.sh", "security/recover.sh",
                        "security/check-worker-home.cjs", "security/seccomp.json", "security/browser-clone.json"),
                 "bb-security": ("security/loader/",),
                 "policy": ("engine/loader/", "security/loader/"), "engine": ("engine/engine/",)}
@@ -533,11 +573,13 @@ def browser_profile(src):
     return policy
 
 
-def worker_inputs(src):
+def worker_inputs(src, *, pin_override=None):
     paths = ("worker/", "engine/docker", "security/bb-cli/", "security/codex-policy/",
-             "security/claude-policy/")
-    return digest({p: h for p, h in files(src).items()
-                   if p.startswith(paths) and p != "worker/check.sh"})
+             "security/claude-policy/", box_pin.PIN_FILE, "scripts/box_pin.py")
+    tree = {p: h for p, h in files(src).items() if p.startswith(paths) and p != "worker/check.sh"}
+    if pin_override is not None:
+        tree[box_pin.PIN_FILE] = hashlib.sha256(pin_override.read_bytes()).hexdigest()
+    return digest(tree)
 
 
 def image_id(tag):
@@ -674,12 +716,12 @@ def _release_metadata(releases, revision):
     return record
 
 
-def _managed_release_pin(record):
+def _release_pin(src, record):
     pin = record.get("bbBoxSource")
-    require(isinstance(pin, dict) and pin.get("origin") == managed_box.REPO
-            and isinstance(pin.get("commit"), str) and re.fullmatch(SHA, pin["commit"]),
-            "Managed release requires a recorded upstream BB Box pin")
-    return pin["commit"]
+    require(box_pin.valid(pin) and record.get("bbBoxPath") == box_pin.SOURCE,
+            "Current release lacks verified bundled BB Box provenance. Establish a path-based release separately.")
+    require(pin == box_pin.read(src / box_pin.PIN_FILE), "Recorded BB Box pin differs from its release source")
+    return pin
 
 
 def version(src):
@@ -746,8 +788,8 @@ def deploy(root, action, sha, tmp):
     retry = journal.replacement if journal.upgrading else None
     if retry:
         require(action in ("plan", "deploy"),
-                "BB upgrade pending. Recovery of older BB is unsafe. Retry the same deployment.")
-        require(sha == journal.data["candidate"], "Pending BB upgrade requires the same commit")
+                "BB or BB Box upgrade pending. Recovery is unsafe. Retry the same deployment.")
+        require(sha == journal.data["candidate"], "Pending controller upgrade requires the same commit")
     env = environment(root)
     engine = "bb-engine" in env
     managed_engine = "engine" in old.get("images", {})
@@ -844,14 +886,29 @@ def deploy(root, action, sha, tmp):
     candidate_version = version(src)
     os.environ["BB_CONTROLLER_VERSION"] = candidate_version
     source_version = version(releases / current) if current else candidate_version
-    upgrade = source_version != candidate_version
+    pin = box_pin.read(src / box_pin.PIN_FILE)
+    previous_pin = _release_pin(releases / current, old) if current else pin
+    box_upgrade = previous_pin != pin
+    bb_upgrade = source_version != candidate_version
+    upgrade = bb_upgrade or box_upgrade
+    kind = "BB Box" if box_upgrade else "BB"
+    require(not (bb_upgrade and box_upgrade), "Separate BB and bundled BB Box upgrades")
+    if box_upgrade:
+        require(tuple(map(int, previous_pin["version"].split("."))) < tuple(map(int, pin["version"].split(".")))
+                and previous_pin["commit"] != pin["commit"] and previous_pin["sha256"] != pin["sha256"],
+                "BB Box upgrade requires a higher stable version and a new reviewed source. Downgrades and repins are refused.")
+        require(all((src / path).read_bytes() == (releases / current / path).read_bytes()
+                    for path in ("config/box.json", "config/controller.json", "config/worker-agents.md")),
+                "Separate managed settings changes from the BB Box upgrade")
+        print(f"BB Box upgrade {previous_pin['version']} ({previous_pin['commit']}) -> "
+              f"{pin['version']} ({pin['commit']})", flush=True)
     on_source = upgrade
+    pins = dict(source=source_version, target=candidate_version, sourceBox=previous_pin, targetBox=pin)
     if retry:
-        require(upgrade and retry["source"] == source_version and retry["target"] == candidate_version,
-                "Pending BB upgrade version evidence differs")
+        require(upgrade and pins.items() <= retry.items(), "Pending upgrade pin evidence differs")
         on_source = live["bb"]["Image"] == old["images"]["bb"]
     if upgrade:
-        require(tuple(map(int, source_version.split("."))) < tuple(map(int, candidate_version.split("."))),
+        require(not bb_upgrade or tuple(map(int, source_version.split("."))) < tuple(map(int, candidate_version.split("."))),
                 "BB version downgrade refused. Review the pinned controller package.")
         require(not activating and (not journal.active or journal.completed or retry) and box == old["box"],
                 "Upgrade requires a settled release with unchanged worker and engine")
@@ -859,16 +916,19 @@ def deploy(root, action, sha, tmp):
             require(live["bb"]["Image"] == retry["image"], "Unexpected running BB upgrade image")
         else:
             require(live["bb"]["Image"] == old["images"]["bb"], "Running BB image differs from current")
-        print(f"BB upgrade {source_version} -> {candidate_version}", flush=True)
-    if restoring and offline:
+        require(not retry or not on_source or live["bb"]["Id"] == retry["controller"],
+                "Original controller changed during pending upgrade")
+        if bb_upgrade:
+            print(f"BB upgrade {source_version} -> {candidate_version}", flush=True)
+    elif current:
         item = live["bb"]
-        tag = item["Config"].get("Image", "")
+        tag = item.get("Config", {}).get("Image", "")
         replacement = journal.replacement
-        same_version = (replacement and replacement["source"] == replacement["target"] == source_version
-                        and replacement["image"] == item["Image"])
-        require((item["Image"] == old["images"]["bb"] or same_version)
-                and (not tag.startswith("bb-controller-local:") or tag == "bb-controller-local:" + source_version),
-                "Stopped BB image or version unverified. Stop for owner review.")
+        same_pins = replacement and pins.items() <= replacement.items() and replacement["image"] == item["Image"]
+        require((item["Image"] == old["images"]["bb"] or same_pins)
+                and (not restoring or not offline or not tag.startswith("bb-controller-local:")
+                     or tag == "bb-controller-local:" + source_version),
+                "BB image or pins unverified. Stop for owner review.")
     if not fresh and not offline:
         running_version = source_version if on_source else candidate_version
         require(docker("exec", "bb", "bb", "--version") == running_version,
@@ -887,7 +947,7 @@ def deploy(root, action, sha, tmp):
         print("Worker unmanaged. Explicitly enable BB_MANAGE_WORKER=1 to adopt.")
     require(not prior or managed, "Refusing to abandon a managed worker")
     adopting = managed and not bootstrap and not prior and not selected
-    require(not (upgrade and adopting), "Separate first worker management from BB upgrade")
+    require(not (upgrade and adopting), f"Separate first worker management from {kind} upgrade")
     require(not adopting or worker, "First adoption requires an existing connected worker")
     # Current has no managed enrollment during first adoption. Its recovery
     # must still verify the original machine before retiring the comparison.
@@ -897,47 +957,88 @@ def deploy(root, action, sha, tmp):
                                       adoption_machine, apply=False)
     controller_changed = False
     box_actions = []
+    worker_transition = None
+
+    def check_unmanaged_upgrade():
+        if box_upgrade and not prior:
+            require(not worker and not managed_box.plugin_row(),
+                    "BB Box upgrade requires a controller-only release without a BB Box registration or worker")
+
+    def upgrade_worker():
+        actual = managed_box._inspect_worker(worker, box)
+        managed_box._require_home(actual)
+        volume = digest(managed_box._inspect_home_volume(actual.home))
+        identity = dict(box=box, install=actual.install, home=actual.home, volume=volume,
+                        name=actual.name, machine=state["machine"])
+        if not retry:
+            require(actual.image == prior["image"], "Managed worker image differs from current")
+            return dict(identity, container=worker, source=prior["image"], sourceTag=prior["tag"],
+                        target=state["image"], targetTag=state["tag"])
+        evidence = retry.get("worker", {})
+        require(identity.items() <= evidence.items() and evidence["source"] == prior["image"]
+                and evidence["sourceTag"] == prior["tag"] and evidence["target"] == state["image"]
+                and evidence["targetTag"] == state["tag"], "Pending BB Box upgrade worker evidence changed")
+        original_worker = worker == evidence["container"] and actual.image == prior["image"]
+        rebuilt = (not on_source and worker != evidence["container"] and actual.image == state["image"]
+                   and actual.rebuilt_from == evidence["container"])
+        require(original_worker or rebuilt, "Unexpected worker during pending BB Box upgrade")
+        return evidence
 
     def check_controller():
         nonlocal controller_changed, box_actions
-        plugin = managed_box.check_plugin(pin)
-        require(not worker or plugin == "running", "Existing worker requires running pinned BB Box")
+        if not managed:
+            controller_changed = required_controller.converge_browser(status=status or box_upgrade)
+            return
+        observed_pin = previous_pin if on_source else pin
+        target_state = prior if box_upgrade and on_source else state
+        transition = {"upgrade_from": prior["tag"]} if box_upgrade and not on_source else {}
+        if worker_transition and worker != worker_transition["container"]:
+            managed_box.check_plugin(observed_pin)
+            managed_box._wait_connected(box, worker_transition["name"], state["machine"])
         box_actions = []
         _, _, state["machine"] = managed_box.converge(
-            src, state["tag"], state["image"], worker, box, state["machine"],
-            apply=False, reserve=reserve, status=status, pin=pin, recovering=recovering,
-            expected_seccomp=expected_policy, actions_out=box_actions)
-        require(not upgrade or not box_actions, "Separate BB Box changes from BB upgrade")
-        preview = {"expected_version": source_version} if on_source else {}
+            src, target_state["tag"], target_state["image"], worker, box, state["machine"],
+            apply=False, reserve=reserve, status=status, pin=observed_pin, recovering=recovering,
+            fresh=bootstrap, expected_seccomp=expected_policy, actions_out=box_actions, **transition)
+        require(not upgrade or transition or not box_actions, f"Separate BB Box changes from {kind} upgrade")
+        preview = {"expected_version": source_version} if bb_upgrade and on_source else {}
         controller_changed = controller.converge(src, machine_id=state["machine"], status=status, **preview)
+        require(not box_upgrade or not controller_changed, "Separate controller settings drift from BB Box upgrade")
         if adopting:
             require(not controller_changed and (not box_actions or
                     not state["image"] and box_actions == ["Compare the BB Box worker image after the build"]),
                     "First adoption requires an exact match. Resolve worker and settings drift separately.")
 
+    def apply_browser():
+        if required_controller.converge_browser(status=box_upgrade):
+            idle()
+            required_controller.converge_browser(apply=True)
+
     if managed:
         if prior and prior.get("install"):
             require(inspect(worker)["Config"]["Labels"]["bbbox.install"] == prior["install"],
                     "Installed worker ownership changed")
-        if prior and not selected:
-            require(_managed_release_pin(old) == managed_box.PIN, "Cannot change the installed BB Box pin")
         if prior:
             require(worker and prior["machine"] and image_id(prior["tag"]) == prior["image"],
                     "Required worker identity or image tag drifted")
+            check_worker_pin(prior["image"], previous_pin)
         if worker and offline and not fresh:
             _worker_home(inspect(worker), box)
         if not prior and worker:
             receipt = root / "migrations" / box / "receipt.json"
             require(not (receipt.exists() or receipt.is_symlink()),
                     "Unfinished worker home copy. Preserve the worker, volume and private files for manual review.")
-        pin = _managed_release_pin(saved) if selected else managed_box.PIN
         codex = codex_target(src)
         deployed = codex_target(releases / current) if prior and action not in ("status", "recover") else None
         expected_policy = browser_profile(src)
         controller = release_module(src, "controller")
         recovering = bool(restoring and prior and worker)
         key = worker_inputs(src)
-        require(not upgrade or key == prior["inputs"], "Separate worker build from BB upgrade")
+        require(not bb_upgrade or key == prior["inputs"], "Separate worker build from BB upgrade")
+        if box_upgrade:
+            require(prior and key != prior["inputs"] and
+                    worker_inputs(releases / current, pin_override=src / box_pin.PIN_FILE) == key,
+                    "BB Box upgrade permits only the corresponding pinned worker build")
         desired = saved.get("worker") if selected else prior
         require(not selected or desired and desired["inputs"] == key,
                 "Target release has no compatible managed worker")
@@ -958,15 +1059,15 @@ def deploy(root, action, sha, tmp):
             state["image"] = None
         if state["image"]:
             require(image_id(state["tag"]) == state["image"], "Worker image tag drifted")
+            check_worker_pin(state["image"], pin)
         else:
             print("Build worker image", state["tag"])
+        if box_upgrade:
+            worker_transition = upgrade_worker()
+            print("BB Box upgrade will rebuild the existing enrolled worker" if worker == worker_transition["container"]
+                  else "BB Box upgrade worker rebuild already verified", flush=True)
         if fresh:
             print("Bootstrap managed BB settings, plugins and dev-box with persistent home")
-        elif not offline:
-            check_controller()
-        if not offline or fresh:
-            check_codex(codex, worker, box, final=status or adopting, prior=deployed,
-                        replacement_image=state["image"])
     engine_src = None
     if activation and selected:
         # A pending opt-in may target different engine build inputs from current.
@@ -1028,6 +1129,12 @@ def deploy(root, action, sha, tmp):
     verify_mounts(live, not old)
     if not fresh and not offline:
         check_auth()
+        check_box_image(previous_pin if on_source else pin)
+        check_unmanaged_upgrade()
+        check_controller()
+    if managed and (not offline or fresh):
+        check_codex(codex, worker, box, final=status or adopting, prior=deployed,
+                    replacement_image=state["image"])
     wanted = inputs(src, model)
     if activating:
         if activation:
@@ -1066,6 +1173,11 @@ def deploy(root, action, sha, tmp):
         require(changed == ["bb"] and not drift["bb"] and not limit_mismatch(live["bb"], model["bb"])
                 and model["bb"]["image"] == "bb-controller-local:" + candidate_version,
                 "BB upgrade requires only controller replacement without service drift")
+        if box_upgrade:
+            require(inputs(releases / current, model, rendered_at=src)["bb"] == old["inputs"]["bb"]
+                    and inputs(releases / current, model, rendered_at=src,
+                               pin_override=src / box_pin.PIN_FILE)["bb"] == wanted["bb"],
+                    "BB Box upgrade permits only the corresponding pinned controller build")
         if retry:
             tag = model["bb"]["image"]
             image = retry["image"]
@@ -1078,6 +1190,10 @@ def deploy(root, action, sha, tmp):
                         "Pending BB upgrade image evidence changed. Stop for owner review.")
             require(retry["tag"] == tag and image != current_image and retry["inputs"] == wanted["bb"]
                     and retry["archive"] == digest(files(src)), "Pending BB upgrade inputs changed")
+            if worker_transition:
+                receipt = dict(tag=state["tag"], image=state["image"])
+                require(state["image"] and journal.data.get("built", {}).get("worker") == receipt,
+                        "Pending BB Box upgrade worker image evidence changed")
             if not on_source:
                 require(target.exists() and recovery_matches(src), "Pending BB release unavailable or changed")
                 changed = []
@@ -1085,14 +1201,14 @@ def deploy(root, action, sha, tmp):
         # A second build could leave a stopped image outside the armed recovery evidence.
         retry = journal.replacement
         tag = model["bb"]["image"]
-        require(retry and retry["source"] == retry["target"] == candidate_version
+        require(retry and pins.items() <= retry.items()
                 and retry["tag"] == tag and lifecycle.tagged(docker, tag) == retry["image"],
                 "Pending BB replacement image evidence changed. Recover current before retrying.")
     if status:
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
         if managed:
-            print("BB Box", pin[:12], "worker", state["image"])
+            print("BB Box", pin["version"], pin["commit"], "worker", state["image"])
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
                                            for tool in ("codex", "claude", "pi")))
         print("Health checks passed")
@@ -1102,13 +1218,13 @@ def deploy(root, action, sha, tmp):
         # BB can answer the idle check. Never do worker or engine work first.
         changed.sort(key=("bb-security", "bb", "policy", "engine").index)
     print("Apply:", " ".join(changed) or "no service changes", flush=True)
-    if (changed or managed and action != "plan") and not fresh and not offline:
+    if (changed or (managed or controller_changed) and action != "plan") and not fresh and not offline:
         idle()
     if action == "plan":
         return
 
     build_pending = bool(managed and not state["image"])
-    box_or_controller_change = bool(managed and (controller_changed or box_actions))
+    box_or_controller_change = bool(controller_changed or box_actions)
     publication = bool(not target.exists() or current != sha or adopting or old.get("box") != box)
     needs_mutation = bool(changed or fresh or resume or publication or build_pending
                           or box_or_controller_change or journal.active and not journal.completed)
@@ -1138,6 +1254,11 @@ def deploy(root, action, sha, tmp):
                 env=dict(os.environ, TMPDIR=str(tmp)))
         state["image"] = image_id(state["tag"])
         journal.bound("worker", state["tag"], state["image"])
+    if managed:
+        check_worker_pin(state["image"], pin)
+        if box_upgrade and not retry and not build_pending:
+            journal.intent("worker", state["tag"])
+            journal.bound("worker", state["tag"], state["image"])
     if managed and (build_pending or retry_build):
         releases.mkdir(exist_ok=True)
         lifecycle.write(releases / ("worker-" + key + ".id"), state["image"].encode())
@@ -1206,6 +1327,8 @@ def deploy(root, action, sha, tmp):
                 "Unexpected running BB image or container")
         require(docker("exec", "bb", "bb", "--version") == pin_version,
                 f"Expected running BB {pin_version}. Check the controller image.")
+        verify_mounts({"bb": item})
+        check_box_image(previous_pin if on_source else pin)
 
     def guard():
         require(lifecycle.storage(root) == journal.start["storage"], "Controller storage changed")
@@ -1214,21 +1337,27 @@ def deploy(root, action, sha, tmp):
             engine_volume(True, live, tmp)
         if upgrade:
             check_running_bb()
+            check_unmanaged_upgrade()
         if not fresh and not offline:
             idle()
             check_auth()
             require(worker_id(allow_stopped=allow_stopped) == (worker, box),
                     "Worker changed before apply")
             require(bridge() == network, "Network changed before apply")
-            if managed:
-                check_controller()
+            check_controller()
+            if worker_transition:
+                require(lifecycle.tagged(docker, prior["tag"]) == prior["image"]
+                        and lifecycle.tagged(docker, state["tag"]) == state["image"],
+                        "BB Box upgrade worker image tags changed before apply")
+                require(upgrade_worker() == dict(worker_transition, target=state["image"]),
+                        "Original BB Box upgrade worker changed before apply")
 
     if needs_mutation:
         guard()
 
     if current and sha != current:
         journal.own(current, old["archive"])
-    if upgrade and not retry:
+    if bb_upgrade and not retry:
         old_tag = "bb-controller-local:" + source_version
         if live["bb"]["Config"].get("Image") == old_tag and lifecycle.tagged(docker, old_tag) == old["images"]["bb"]:
             journal.own(old_tag, old["images"]["bb"])
@@ -1256,12 +1385,13 @@ def deploy(root, action, sha, tmp):
     if not journal.active:
         before = observations()
         if current and "bb" in changed:
-            before["replacement"] = dict(source=source_version, target=candidate_version,
-                                         image=expected["bb"], tag=model["bb"]["image"])
+            before["replacement"] = dict(pins, image=expected["bb"], tag=model["bb"]["image"])
             if upgrade:
                 require(expected["bb"] != old["images"]["bb"], "Upgrade did not produce a new BB image")
                 before["replacement"].update(archive=digest(files(src)), inputs=wanted["bb"],
-                                             engineVolume=storage_id)
+                                             engineVolume=storage_id, controller=live["bb"]["Id"])
+                if worker_transition:
+                    before["replacement"]["worker"] = dict(worker_transition, target=state["image"])
         journal.arm(before)
     comparison = journal.data["comparison"]
     if comparison.get("install"):
@@ -1355,22 +1485,27 @@ def deploy(root, action, sha, tmp):
                                                 state["machine"] if managed else adoption_machine)
             if s == "bb" and offline and not fresh:
                 verify(None, False)
+                check_box_image(pin)
                 idle()
                 if managed:
                     check_controller()
                     check_codex(codex, worker, box, prior=deployed,
                                 replacement_image=state["image"])
+                else:
+                    apply_browser()
                 offline = False
 
     if managed:
         verify(None, False)
+        check_box_image(pin)
         idle()
         require(worker_id(allow_stopped=allow_stopped) == (worker, box), "Worker changed before apply")
         initial_machine = state["machine"]
         guard()
         if upgrade:
             check_running_bb()
-        controller.converge(src, machine_id=initial_machine, apply=not adopting, status=adopting)
+        check_only = adopting or box_upgrade
+        controller.converge(src, machine_id=initial_machine, apply=not check_only, status=check_only)
         idle()
         require(seccomp(docker("exec", "bb", "cat", "/etc/bb-box/browser-seccomp.json"))
                 == expected_policy, "Controller worker policy differs from release")
@@ -1378,10 +1513,11 @@ def deploy(root, action, sha, tmp):
                     replacement_image=state["image"])
         guard()
         created = not worker
+        transition = {"upgrade_from": prior["tag"], "before_rebuild": guard} if box_upgrade else {}
         worker, box, state["machine"] = managed_box.converge(
             src, state["tag"], state["image"], worker, box, state["machine"],
-            apply=not (adopting or upgrade), status=adopting or upgrade, reserve=reserve, expected_seccomp=expected_policy,
-            pin=pin, recovering=recovering)
+            apply=not (adopting or bb_upgrade), status=adopting or bb_upgrade, reserve=reserve,
+            expected_seccomp=expected_policy, pin=pin, recovering=recovering, fresh=bootstrap, **transition)
         if created:
             # Bind cold-boot recovery to the assigned ID on the very first release.
             idle()
@@ -1398,6 +1534,8 @@ def deploy(root, action, sha, tmp):
         controller.converge(src, machine_id=state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
     verify(worker, engine and (not selected or managed_engine))
+    if not managed:
+        apply_browser()
     require(recovery_matches(src), "Recovery script differs after apply")
     after = inventory(engine, allow_stopped=ENGINE if selected and activating else ())
     verify_mounts(after)
@@ -1414,13 +1552,14 @@ def deploy(root, action, sha, tmp):
         managed_box._existing_machine(managed_box._inspect_worker(worker, box), box,
                                       comparison["machine"], apply=False)
     require(images == expected, "Verified service image mismatch")
+    check_box_image(pin)
+    check_unmanaged_upgrade()
     record = dict(archive=digest(files(src)), inputs=wanted, images=images, network=final_network,
-                  box=box, firewall=firewall)
+                  box=box, firewall=firewall, bbBoxSource=pin, bbBoxPath=box_pin.SOURCE)
     if managed:
         require(managed_box.check_plugin(pin) == "running", "Could not verify running BB Box before publication")
         state["install"] = inspect(worker)["Config"]["Labels"]["bbbox.install"]
         record["worker"] = state
-        record["bbBoxSource"] = {"origin": managed_box.REPO, "commit": pin}
     require(lifecycle.storage(root) == journal.start["storage"], "Controller storage changed")
     if engine:
         require(engine_identity() == storage_id, "Engine storage changed during apply")

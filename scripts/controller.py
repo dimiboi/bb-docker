@@ -14,6 +14,7 @@ IDLE_KEY = "idleProviderSessionTimeoutMinutes"
 IDLE_VALUES = {0, 5, 10, 30, 60}
 GLOBAL_KEY = "concurrency"
 PLUGIN = "browser-automation"
+PLUGIN_SOURCE = "builtin:" + PLUGIN
 ENV_KEY = "BB_CLAUDE_CODE_EXECUTABLE"
 BEGIN = "<!-- BEGIN bb-docker managed worker instructions -->"
 END = "<!-- END bb-docker managed worker instructions -->"
@@ -185,16 +186,52 @@ def _row(result, field, key, name):
 
 
 def _plugin_action(source):
-    row = _row(_read("BB plugin list", "plugin", "list"), "plugins", "id", PLUGIN)
-    if row is None:
-        return "install"
-    if row.get("source") != source:
-        raise RuntimeError("Browser Automation has an unmanaged source")
-    if type(row.get("enabled")) is not bool:
-        raise RuntimeError("Unexpected Browser Automation enabled state")
-    if row["enabled"] and row.get("status") != "running":
-        raise RuntimeError("Browser Automation is enabled but not running. Check BB plugin status.")
-    return None if row["enabled"] else "enable"
+    for attempt in range(31):
+        row = _row(_read("BB plugin list", "plugin", "list"), "plugins", "id", PLUGIN)
+        if row is None:
+            return "install"
+        if row.get("source") != source:
+            raise RuntimeError("Browser Automation has an unmanaged source")
+        if type(row.get("enabled")) is not bool:
+            raise RuntimeError("Unexpected Browser Automation enabled state")
+        if not row["enabled"]:
+            return "enable"
+        if row.get("status") == "running":
+            return None
+        if row.get("status") != "starting" or attempt == 30:
+            break
+        time.sleep(2)
+    raise RuntimeError("Browser Automation is enabled but not running. Check BB plugin status.")
+
+
+def _browser_change(source):
+    action = _plugin_action(source)
+    if action == "install":
+        return ("plugin", action, source, "--yes")
+    if action == "enable":
+        return ("plugin", action, PLUGIN)
+    return None
+
+
+def _apply_browser(source, args):
+    _exec("Apply Browser Automation", "bb", *args, timeout=180, capture=False)
+    if args[1] == "install" and _plugin_action(source) == "enable":
+        _exec("Enable Browser Automation", "bb", "plugin", "enable", PLUGIN, capture=False)
+
+
+def converge_browser(*, apply=False, status=False):
+    """Reconcile the built-in required even without worker management."""
+    change = _browser_change(PLUGIN_SOURCE)
+    if not change:
+        return False
+    if status:
+        raise RuntimeError(f"Browser Automation drift: {change[1]} required")
+    if apply:
+        _apply_browser(PLUGIN_SOURCE, change)
+        converge_browser(status=True)
+    else:
+        print(f"Controller changes needed: {change[1]} {PLUGIN}")
+    return True
 
 
 def _env_missing(note):
@@ -236,7 +273,7 @@ def _desired(src):
         url = general[URL_KEY]
         idle = general[IDLE_KEY]
         plugins = config["plugins"]
-        if plugins != {PLUGIN: "builtin:" + PLUGIN}:
+        if plugins != {PLUGIN: PLUGIN_SOURCE}:
             raise ValueError
         environment = config["machineEnvironment"]
         if not isinstance(environment, dict) or set(environment) != {ENV_KEY}:
@@ -309,7 +346,7 @@ def _changes(config, body, machine_id):
         raise RuntimeError("Unexpected BB idleProviderSessionTimeoutMinutes type")
 
     source = config["plugins"][PLUGIN]
-    plugin = _plugin_action(source)
+    plugin = _browser_change(source)
     value = config["machineEnvironment"][ENV_KEY]
     note = "Managed by bb-docker. Expected value: " + value
 
@@ -319,8 +356,7 @@ def _changes(config, body, machine_id):
     if live_idle != idle:
         changes[IDLE_KEY] = ("settings", "general", IDLE_KEY, str(idle))
     if plugin:
-        changes[PLUGIN] = ("plugin", plugin, source, "--yes") if plugin == "install" else (
-            "plugin", "enable", PLUGIN)
+        changes[PLUGIN] = plugin
     if _env_missing(note):
         changes[ENV_KEY] = ("machine", "env", "set", ENV_KEY, "--note", note)
     if _inspect_agents(body):
@@ -366,6 +402,8 @@ def converge(src, *, apply=False, status=False, machine_id=None, expected_versio
     for name, args in changes.items():
         if name == "AGENTS.md":
             _inspect_agents(body, apply=True)
+        elif name == PLUGIN:
+            _apply_browser(config["plugins"][PLUGIN], args)
         else:
             data = None
             if name == ENV_KEY:
@@ -373,13 +411,7 @@ def converge(src, *, apply=False, status=False, machine_id=None, expected_versio
                 if not _env_missing(args[-1]):
                     continue
                 data = config["machineEnvironment"][ENV_KEY].encode()
-            _exec("Apply controller " + name, "bb", *args, data=data,
-                  timeout=180 if name == PLUGIN else 60, capture=False)
-            if name == PLUGIN and args[1] == "install":
-                action = _plugin_action(config["plugins"][PLUGIN])
-                if action == "enable":
-                    _exec("Enable Browser Automation", "bb", "plugin", "enable", PLUGIN,
-                          capture=False)
+            _exec("Apply controller " + name, "bb", *args, data=data, capture=False)
     remaining = _changes(config, body, machine_id)
     if remaining:
         raise RuntimeError(f"Controller verification failed: {', '.join(remaining)}")

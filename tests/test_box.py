@@ -10,10 +10,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import box
+from scripts import box, box_pin
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PIN = box_pin.read(ROOT / box_pin.PIN_FILE)
 OLD = "1" * 64
 NEW = "2" * 64
 BOX_ID = "bx-fixture"
@@ -33,7 +34,9 @@ class Fixture:
     def __init__(self, desired):
         self.plugin = "running"
         self.pin = box.SOURCE
-        self.resolved = f"{box.REPO}@{box.PIN} ({box.PIN[:12]})"
+        self.resolved = box.SOURCE
+        self.version = PIN["version"]
+        self.stored_version = self.version
         self.duplicate_plugin = False
         self.config = dict(deepcopy(desired), revision=8)
         self.config["backends"][0]["fields"]["linux-image"] = TAG
@@ -147,11 +150,12 @@ class Fixture:
         self.reads.append(cli)
         if cli == ("plugin", "list"):
             rows = [] if self.plugin == "missing" else [
-                {"id": "bb-box", "enabled": self.plugin != "disabled", "status": self.plugin},
+                {"id": "bb-box", "enabled": self.plugin != "disabled", "status": self.plugin,
+                 "source": self.pin, "version": self.version},
             ]
             return {"plugins": rows * (2 if self.duplicate_plugin else 1)}
         if cli == ("plugin", "source", "bb-box"):
-            return {"requested": self.pin, "resolved": self.resolved}
+            return {"requested": self.pin, "resolved": self.resolved, "version": self.stored_version}
         if cli == ("plugin", "install", "--yes", box.SOURCE):
             self.actions.append("install")
             self.plugin = "needs-configuration"
@@ -249,12 +253,13 @@ class BoxTest(unittest.TestCase):
         self.assertIs(desired["backends"][0]["fields"]["home-volume"], True)
 
     def converge(self, *, apply=False, image_id=IMAGE, status=False, reserve=None,
-                 recovering=False, saved=MACHINE, expected_seccomp=None):
+                 recovering=False, saved=MACHINE, expected_seccomp=None, fresh=None):
         worker = self.fixture.container
         return box.converge(self.src, TAG, image_id, worker, BOX_ID if worker else "",
                             saved if worker else "", apply=apply, status=status,
                             reserve=reserve, recovering=recovering,
-                            expected_seccomp=expected_seccomp)
+                            expected_seccomp=expected_seccomp, pin=PIN,
+                            fresh=not worker if fresh is None else fresh)
 
     def assert_blocked(self, pattern, **kwargs):
         with self.assertRaisesRegex(RuntimeError, pattern) as error:
@@ -279,7 +284,7 @@ class BoxTest(unittest.TestCase):
         fake.plugin = "missing"
         fake.container = fake.machine = None
         self.assertEqual(self.converge(image_id=None), (None, "", ""))
-        self.assertIn("Would install pinned BB Box plugin", self.output.getvalue())
+        self.assertIn("Would register bundled BB Box plugin", self.output.getvalue())
         self.assertIn("Would create the dev-box BB machine", self.output.getvalue())
         self.assert_blocked("BB Box drift", status=True)
         self.assertEqual(fake.actions, [])
@@ -287,7 +292,7 @@ class BoxTest(unittest.TestCase):
 
     def test_existing_worker_refuses_unconfigured_plugin(self):
         self.fixture.plugin = "needs-configuration"
-        self.assert_blocked("requires a configured BB Box plugin", apply=True)
+        self.assert_blocked("not running", apply=True)
         self.assertEqual(self.fixture.actions, [])
 
     def test_creation_resumes_after_configuration_when_reload_was_interrupted(self):
@@ -396,11 +401,13 @@ class BoxTest(unittest.TestCase):
         fake = self.fixture
         for field, value, diagnostic in (
             ("duplicate_plugin", True, "identity is ambiguous"),
-            ("pin", f"git:https://github.com/unmanaged/box.git@{box.PIN}", "differs from the pin"),
-            ("pin", f"git:{box.REPO}@v0.6.1", "differs from the pin"),
-            ("pin", f"git:{box.REPO}@" + "a" * 40, "differs from the pin"),
-            ("resolved", f"{box.REPO}@{'a' * 40} ({'a' * 12})", "differs from the pin"),
-            ("resolved", None, "differs from the pin"),
+            ("pin", f"git:{box_pin.ORIGIN}@{PIN['commit']}", "differs from the bundled path"),
+            ("pin", "path:/tmp/bb-box", "differs from the bundled path"),
+            ("resolved", "path:/tmp/bb-box", "differs from the bundled path"),
+            ("resolved", None, "differs from the bundled path"),
+            ("version", "0.6.1", "Running BB Box version differs"),
+            ("plugin", "missing", "registration is missing"),
+            ("plugin", "disabled", "not running"),
         ):
             with self.subTest(field=field, value=value), patch.object(fake, field, value):
                 self.assert_blocked(diagnostic)
@@ -408,12 +415,19 @@ class BoxTest(unittest.TestCase):
                 self.assertEqual(fake.actions, [])
                 self.assertEqual(fake.container, OLD)
 
-    def test_disabled_pinned_plugin_can_be_enabled(self):
+    def test_nonfresh_empty_worker_may_not_register(self):
         fake = self.fixture
-        fake.plugin = "disabled"
+        fake.container = fake.machine = None
+        fake.plugin = "missing"
+        self.assert_blocked("registration is missing", apply=True, fresh=False)
+        self.assertEqual(fake.actions, [])
+
+    def test_stale_registration_version_does_not_override_live_version(self):
+        fake = self.fixture
+        fake.stored_version = "0.6.1"
         fake.image = IMAGE
-        self.assertEqual(self.converge(apply=True), (OLD, BOX_ID, MACHINE))
-        self.assertEqual(fake.actions, ["enable"])
+        self.assertEqual(self.converge(status=True), (OLD, BOX_ID, MACHINE))
+        self.assertEqual(fake.actions, [])
 
     def test_conflicting_box_record_refuses_creation_before_config(self):
         fake = self.fixture

@@ -9,10 +9,9 @@ import subprocess
 import time
 from typing import NamedTuple, Optional
 
+from scripts import box_pin
 
-PIN = "6f4e3ff86e853e7d385956ea6c1a3bce7885d413"
-REPO = "https://github.com/ahkohd/bb-box.git"
-SOURCE = f"git:{REPO}@{PIN}"
+SOURCE = box_pin.SOURCE
 PLUGIN = "bb-box"
 WORKER_NAME = "dev-box"
 HOME = "/home/box"
@@ -63,40 +62,37 @@ def _bb(action, *args, timeout=30):
                           timeout=timeout), action)
 
 
-def check_plugin(pin=PIN):
-    """Read the pinned plugin's state. Refuse an unsafe repin before writes."""
-    _require(isinstance(pin, str) and re.fullmatch(r"[0-9a-f]{40}", pin),
-             "Expected a full upstream BB Box commit")
+def plugin_row():
     listed = _object(_bb("Read installed BB plugins", "plugin", "list"), "Plugin list")
     plugins = [row for row in _rows(listed.get("plugins"), "Plugin list")
                if row.get("id") == PLUGIN]
-    if not plugins:
-        return "missing"
-    _require(len(plugins) == 1, "BB Box plugin identity is ambiguous")
+    _require(len(plugins) <= 1, "BB Box plugin identity is ambiguous")
+    return plugins[0] if plugins else None
+
+
+def check_plugin(pin, *, fresh=False):
+    """Check the registration and the effective version reported by the live server."""
+    _require(box_pin.valid(pin), "Expected the reviewed BB Box source pin")
+    for attempt in range(31):
+        row = plugin_row()
+        if row is None and fresh:
+            return "missing"
+        _require(row is not None, "Managed BB Box path registration is missing. Review existing plugin state.")
+        if row.get("status") != "starting" or row.get("enabled") is not True:
+            break
+        if attempt < 30:
+            time.sleep(2)
     source = _object(_bb("Read BB Box plugin source", "plugin", "source", PLUGIN),
                      "BB Box plugin source")
-    _require(source.get("requested") == f"git:{REPO}@{pin}"
-             and source.get("resolved") == f"{REPO}@{pin} ({pin[:12]})",
-             "Existing BB Box plugin differs from the pin. Changing its Git commit "
-             "requires separate maintenance to preserve plugin state.")
-    enabled, state = plugins[0].get("enabled"), plugins[0].get("status")
-    if enabled is False and state == "disabled":
-        return "disabled"
-    _require(enabled is True and state in ("running", "needs-configuration"),
-             "Pinned BB Box plugin is not running. Check BB plugin status.")
+    _require(row.get("source") == source.get("requested") == source.get("resolved") == SOURCE,
+             "Existing BB Box registration differs from the bundled path. Git installations "
+             "require a separate owner-reviewed conversion to preserve plugin state.")
+    state = row.get("status")
+    _require(row.get("enabled") is True and (state == "running" or fresh and state == "needs-configuration"),
+             "Bundled BB Box plugin is not running. Check BB plugin status.")
+    _require(row.get("version") == pin["version"],
+             f"Running BB Box version differs from the expected {pin['version']}")
     return state
-
-
-def _ensure_plugin(state, *, pin, fresh):
-    if state == "missing":
-        _bb("Install pinned BB Box plugin", "plugin", "install", "--yes", f"git:{REPO}@{pin}",
-            timeout=1800)
-        state = check_plugin(pin)
-    if state == "disabled":
-        _bb("Enable BB Box plugin", "plugin", "enable", PLUGIN)
-        state = check_plugin(pin)
-    _require(state == "running" or (fresh and state == "needs-configuration"),
-             "Could not verify the pinned BB Box plugin")
 
 
 def _config_file(src, tag, reserve):
@@ -461,7 +457,7 @@ def _rebuild(original, box_id, image_id):
 
 def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=None,
              status=False, recovering=False, expected_seccomp=None,
-             actions_out=None, pin=PIN):
+             actions_out=None, pin=None, fresh=False, upgrade_from=None, before_rebuild=None):
     """Return Docker, BB Box and BB machine IDs. Plan returns the observed IDs."""
     _require(not (apply and status), "BB Box status is check-only")
     _require(isinstance(tag, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*", tag),
@@ -483,18 +479,14 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     effective_reserve = desired["backends"][0]["fields"].get("reserve-memory-mib")
     print(f"BB Box reserve {effective_reserve} MiB" + (" (host override)" if reserve is not None else ""))
     apparmor = desired["backends"][0]["fields"].get("sandbox-apparmor-profile")
-    plugin = check_plugin(pin)
+    pin = pin if pin is not None else box_pin.read(Path(src) / box_pin.PIN_FILE)
+    plugin = check_plugin(pin, fresh=fresh and not worker)
     original = None
     if worker:
         original = _inspect_worker(worker, box_id, apparmor)
         _require_home(original)
         _require(original.running or recovering, "Managed BB Box worker is stopped")
-        _require(plugin not in ("missing", "needs-configuration"),
-                 "Existing worker requires a configured BB Box plugin")
-        if plugin == "running":
-            _verify_volume(original, box_id)
-        else:
-            _inspect_home_volume(original.home)
+        _verify_volume(original, box_id)
     else:
         _check_creation()
 
@@ -514,11 +506,15 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     rebuild = bool(original and (seccomp_drift or
                                  (image_id is not None and image_id != original.image)))
     start = bool(original and not original.running)
+    if upgrade_from:
+        _require(original and not (size_changed or seccomp_drift or start),
+                 "BB Box upgrade requires unchanged worker size, policy and runtime")
+        if config_changed:
+            _require(rebuild and live == _config_draft(live, _config_file(src, upgrade_from, reserve)),
+                     "BB Box upgrade found an unexpected tag or managed configuration drift")
     actions = []
     if plugin == "missing":
-        actions.append("Install pinned BB Box plugin")
-    if plugin == "disabled":
-        actions.append("Enable pinned BB Box plugin")
+        actions.append("Register bundled BB Box plugin")
     if config_changed:
         actions.append("Reconcile managed BB Box configuration")
     if plugin == "needs-configuration":
@@ -545,14 +541,12 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         return worker, box_id, machine_id
 
     _check_image(tag, image_id)
-    if plugin in ("missing", "disabled"):
+    if plugin == "missing":
         print(actions[0])
-        _ensure_plugin(plugin, pin=pin, fresh=original is None)
+        _bb("Register bundled BB Box plugin", "plugin", "install", "--yes", SOURCE, timeout=180)
+        plugin = check_plugin(pin, fresh=True)
         live = _read_config()
         draft = _config_draft(live, desired)
-        if original:
-            _verify_volume(original, box_id)
-            machine_id = _existing_machine(original, box_id, machine_id, apply=True)
     if not original:
         _require(not any(row.get("name") == WORKER_NAME for row in _box_machines()),
                  "A BB Box record already uses the managed worker name")
@@ -561,7 +555,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
         live = _apply_config(draft)
 
     if not original:
-        plugin = check_plugin(pin)
+        plugin = check_plugin(pin, fresh=fresh)
         if plugin == "needs-configuration":
             # BB keeps the setup status until activation even after config apply.
             _check_creation()
@@ -597,6 +591,10 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     else:
         name = original.name
         if rebuild:
+            if before_rebuild:
+                before_rebuild()
+                _check_image(tag, image_id)
+                _require(_read_config() == live, "BB Box configuration changed before rebuild")
             _require(_inspect_worker(worker, box_id, apparmor) == original,
                      "BB Box container changed before rebuild")
             _verify_volume(original, box_id)
@@ -609,6 +607,7 @@ def converge(src, tag, image_id, worker, box_id, machine_id, *, apply, reserve=N
     current = _inspect_worker(ids[0], box_id, apparmor)
     _require(current.image == image_id and current.home and current.name == name
              and (not original or current.install == original.install)
+             and (not original or current.home == original.home)
              and (not original or (current.id != original.id) == rebuild)
              and (not rebuild or current.rebuilt_from == original.id),
              "Managed BB Box container or its replacement did not match the expected identity")

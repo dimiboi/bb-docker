@@ -6,3 +6,6 @@
 !security/check-worker-home.cjs
 !controller/package.json
 !controller/package-lock.json
+!controller/bb-box.json
+!controller/bundle.sh
+!scripts/box_pin.py

@@ -3,12 +3,36 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from vm import check_claude, codex, run, suites
+from vm import cache, check_claude, codex, run, suites
+from vm.fixtures import box_bundles
+
+
+class BoxServerProbeTests(unittest.TestCase):
+    @patch.object(box_bundles.subprocess, "run")
+    def test_probe_distinguishes_live_server_versions(self, command):
+        old_error = b'unknown_method: plugin "bb-box" has no rpc method "variables.state"'
+        command.return_value = subprocess.CompletedProcess([], 1, b"", old_error)
+        box_bundles.check_server("0.6.1")
+        with self.assertRaisesRegex(SystemExit, "did not execute variables.state"):
+            box_bundles.check_server("0.7.1")
+        command.return_value = subprocess.CompletedProcess([], 1, b"", b"connection refused")
+        with self.assertRaisesRegex(SystemExit, "did not reject variables.state as an unknown method"):
+            box_bundles.check_server("0.6.1")
+        command.return_value = subprocess.CompletedProcess([], 0, b'{"systemNames":[],"projects":[]}', b"")
+        box_bundles.check_server("0.7.1")
+        command.assert_called_with(["docker", "exec", "bb", "bb", "plugin", "rpc", "call", "bb-box",
+                                    "variables.state", "--json"], capture_output=True, timeout=60)
+        with self.assertRaisesRegex(SystemExit, "did not reject variables.state as an unknown method"):
+            box_bundles.check_server("0.6.1")
+        command.return_value = subprocess.CompletedProcess([], 0, b"{}", b"")
+        with self.assertRaisesRegex(SystemExit, "did not execute variables.state"):
+            box_bundles.check_server("0.7.1")
 
 
 class ClaudeTurnTests(unittest.TestCase):
@@ -171,6 +195,187 @@ class VMTests(unittest.TestCase):
         Path("worker/check.sh").unlink()
         self.assertEqual(suites.suites("push", base), both)
 
+    @patch("vm.run.cache.try_clone", return_value=True)
+    def test_ci_and_an_explicit_cold_run_bypass_cache_reuse(self, clone):
+        guest = Mock()
+        for ci, cold in (("true", False), ("false", True)):
+            with self.subTest(ci=ci, cold=cold), patch.dict(os.environ, GITHUB_ACTIONS=ci):
+                with run.disposable_guest(guest, "a" * 40, cold=cold) as cloned:
+                    self.assertFalse(cloned)
+        clone.assert_not_called()
+        with patch.dict(os.environ, GITHUB_ACTIONS="false"):
+            with run.disposable_guest(guest, "a" * 40) as cloned:
+                self.assertTrue(cloned)
+        clone.assert_called_once_with(run.VM, guest, "a" * 40)
+        self.assertEqual(guest.start.call_count, 3)
+        workflow = (run.HERE.parent / ".github/workflows/e2e.yaml").read_text()
+        self.assertIn('python3 -m vm.run "${{ matrix.suite }}" --cold', workflow)
+
+    def test_cache_preparation_uses_committed_inputs_after_worktree_edits(self):
+        repo = run.HOME / "repo"
+        scripts = repo / "vm"
+        scripts.mkdir(parents=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(repo)
+        inputs = {"debian.yaml": self.config.read_bytes(), "provision.sh": b"echo committed provision",
+                  "cache-build.sh": b"echo committed build check"}
+        for filename, data in inputs.items():
+            (scripts / filename).write_bytes(data)
+        subprocess.run(["git", "init", "-q"], check=True)
+        run.git("add", "vm")
+        run.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Prepare cache")
+        revision = run.git("rev-parse", "HEAD").decode().strip()
+        base = run.VM(cache.BASE)
+
+        def lima(vm, *args, capture=False):
+            if args[0] == "start":
+                for filename in inputs:
+                    (scripts / filename).write_text("mutated during boot")
+                template = Path(args[-1]).read_bytes()
+                self.assertEqual(template, inputs["debian.yaml"])
+                vm.directory.mkdir()
+                (vm.directory / "lima.yaml").write_bytes(template)
+                (vm.directory / "disk").write_bytes(b"cache disk")
+            elif args[0] == "list":
+                return json.dumps(dict(name=cache.BASE, status="Stopped"))
+            else:
+                self.assertEqual(args, ("stop", cache.BASE))
+
+        with patch.object(run, "HERE", scripts), patch.object(run.VM, "lima", lima), \
+                patch.object(run.VM, "ssh") as ssh, patch.object(cache.shutil, "disk_usage", return_value=Mock(
+                    free=32 * cache.GIB)):
+            cache.create(base, revision)
+        self.assertIn(call("sudo bash -s -- full", inputs["provision.sh"]), ssh.call_args_list)
+        self.assertIn(call("bash -s -- check", inputs["cache-build.sh"]), ssh.call_args_list)
+        self.assertEqual(cache.read_receipt(run.HOME / cache.RECEIPT)["inputs"], cache.fingerprint(revision))
+
+    def test_cache_clone_uses_a_stopped_sealed_base_and_a_distinct_disk(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        (base.directory / "disk").write_bytes(b"cache-only base")
+        original = cache.seal(base)
+        receipt = run.HOME / cache.RECEIPT
+        receipt.write_text(json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=original)))
+
+        def lima(vm, *args, capture=False):
+            if capture:
+                self.assertEqual((vm.name, args), (cache.BASE, ("list", "--json", cache.BASE)))
+                return json.dumps(dict(name=cache.BASE, status="Stopped"))
+            self.assertEqual(args, ("clone", "-y", "--start=false", "--ssh-port=0", cache.BASE, vm.name))
+            shutil.copytree(base.directory, vm.directory)
+
+        guest = run.VM("bb-e2e-12345678")
+        with patch.object(run.VM, "lima", autospec=True, side_effect=lima) as commands, \
+                patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""):
+            self.assertTrue(cache.try_clone(run.VM, guest, "a" * 40))
+            self.assertEqual(cache.seal(base), original)
+            self.assertFalse(cache.disk_file(base).samefile(cache.disk_file(guest)))
+            with self.assertRaisesRegex(SystemExit, "existing or non-disposable"):
+                cache.try_clone(run.VM, guest, "a" * 40)
+            with self.assertRaisesRegex(SystemExit, "existing or non-disposable"):
+                cache.try_clone(run.VM, self.vm, "a" * 40)
+            other = run.VM("bb-e2e-full-23456789")
+            with patch.object(cache, "fingerprint", return_value="stale"):
+                self.assertFalse(cache.try_clone(run.VM, other, "b" * 40))
+            self.assertEqual(commands.call_count, 2)
+            (base.directory / "disk").write_bytes(b"changed base")
+            self.assertFalse(cache.try_clone(run.VM, other, "a" * 40))
+            self.assertEqual(commands.call_count, 3)
+            self.assertFalse(other.directory.exists())
+
+    def test_cache_rejects_a_running_base_and_a_clone_with_the_same_disk(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        disk = base.directory / "disk"
+        disk.write_bytes(b"cache-only base")
+        (run.HOME / cache.RECEIPT).write_text(
+            json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=cache.seal(base))))
+        guest = run.VM("bb-e2e-12345678")
+        state = "Running"
+
+        def lima(vm, *args, capture=False):
+            if capture:
+                return json.dumps(dict(name=cache.BASE, status=state))
+            self.assertEqual(args[0], "clone")
+            vm.directory.mkdir()
+            shutil.copyfile(self.config, vm.directory / "lima.yaml")
+            os.link(disk, vm.directory / "disk")
+
+        with patch.object(run.VM, "lima", autospec=True, side_effect=lima) as commands, \
+                patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""):
+            self.assertFalse(cache.try_clone(run.VM, guest, "a" * 40))
+            with self.assertRaisesRegex(SystemExit, "unrecognized or running"):
+                cache.delete(base)
+            self.assertEqual(commands.call_count, 2)
+            self.assertFalse(guest.directory.exists())
+            state = "Stopped"
+            with self.assertRaisesRegex(RuntimeError, "independent Lima clone"):
+                cache.try_clone(run.VM, guest, "a" * 40)
+
+    def test_cache_clone_failure_falls_back_only_after_verified_cleanup(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        base_disk = base.directory / "disk"
+        base_disk.write_bytes(b"cache-only base")
+        original = cache.seal(base)
+        (run.HOME / cache.RECEIPT).write_text(json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=original)))
+
+        for index, kind in enumerate(("absent", "independent", "shared disk", "unmarked", "cleanup failed")):
+            token = f"{index:08x}"
+            guest = run.VM("bb-e2e-" + token)
+            actions = []
+
+            def lima(vm, *args, capture=False):
+                if capture:
+                    return json.dumps(dict(name=cache.BASE, status="Stopped"))
+                actions.append(args[0])
+                self.assertEqual(vm.name, guest.name)
+                if args[0] == "clone":
+                    if kind != "absent":
+                        vm.directory.mkdir()
+                        marker = run.MARKER if kind != "unmarked" else "plain: true"
+                        (vm.directory / "lima.yaml").write_text(marker)
+                        disk = vm.directory / "disk"
+                        if kind == "shared disk":
+                            os.link(base_disk, disk)
+                        else:
+                            disk.write_bytes(b"clone disk")
+                    raise subprocess.CalledProcessError(1, ["limactl", *args])
+                if args[0] == "delete":
+                    if kind != "cleanup failed":
+                        shutil.rmtree(vm.directory)
+                elif args[0] == "start":
+                    self.assertFalse(cache.exists(vm.directory))
+                    self.assertEqual(args[-1], str(run.HERE / "debian.yaml"))
+                    vm.directory.mkdir()
+                    (vm.directory / "lima.yaml").write_text(run.MARKER)
+
+            with self.subTest(kind=kind), patch.object(run.VM, "lima", lima), \
+                    patch.object(run.VM, "script") as script, patch.object(run, "lifecycle") as suite, \
+                    patch.object(run.secrets, "token_hex", return_value=token), \
+                    patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""), \
+                    patch.object(cache.shutil, "disk_usage", return_value=Mock(free=32 * cache.GIB)), \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"):
+                if kind in ("absent", "independent"):
+                    run.e2e("a" * 40)
+                    self.assertEqual(actions, (["clone", "delete"] if kind == "independent" else ["clone"])
+                                     + ["start", "delete"])
+                    script.assert_called_once_with("provision", "fast")
+                    suite.assert_called_once()
+                    self.assertFalse(guest.directory.exists())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unverified Lima clone|did not remove"):
+                        run.e2e("a" * 40)
+                    self.assertEqual(actions, ["clone", "delete"] if kind == "cleanup failed" else ["clone"])
+                    self.assertTrue(guest.directory.exists())
+                    script.assert_not_called()
+                    suite.assert_not_called()
+                self.assertEqual(cache.seal(base), original)
+
     def test_native_browser_uses_worker_and_closes_on_failed_snapshot(self):
         calls = []
 
@@ -317,22 +522,24 @@ class VMTests(unittest.TestCase):
                     codex.check_isolation(container, profile)
 
     @patch.object(run.VM, "ssh")
-    def test_verify_box_source_refuses_responsive_plugin_from_another_source(self, ssh):
-        pin, origin = run.PIN, run.ORIGIN
-        source = {"requested": f"git:{origin}@{pin}", "resolved": f"{origin}@{pin} ({pin[:12]})"}
-        ssh.return_value.stdout = json.dumps(source).encode()
+    def test_box_source_check_uses_the_verified_release_in_the_guest(self, ssh):
         self.vm.verify_box_source()
-        ssh.assert_called_once_with("docker exec bb bb plugin source bb-box --json", capture=True)
-        for changes in (
-            {"requested": f"git:https://github.com/unmanaged/box.git@{pin}"},
-            {"requested": f"git:{origin}@v0.6.1"},
-            {"resolved": f"{origin}@{'a' * 40} ({'a' * 12})"},
-            {"resolved": None},
-        ):
-            with self.subTest(changes=changes):
-                ssh.return_value.stdout = json.dumps({**source, **changes}).encode()
-                with self.assertRaisesRegex(SystemExit, "reviewed upstream pin"):
-                    self.vm.verify_box_source()
+        ssh.assert_called_once_with("python3 -I /srv/bb/current/vm/fixtures/box_source.py")
+
+    @patch("vm.run.worker_state")
+    def test_shared_cold_boot_rechecks_the_worker_and_bundled_source(self, worker_state):
+        vm = Mock()
+        vm.ssh.side_effect = [subprocess.CompletedProcess([], 0, boot) for boot in (b"old-boot", b"new-boot")]
+        before = {"bb": "original-controller", "bbbox": "original-worker"}
+        vm.ids.return_value = before
+        worker_state.return_value = "original-worker-state"
+        run.cold_boot(vm, before, worker_state.return_value)
+        worker_state.assert_called_once_with(vm)
+        vm.verify_box_source.assert_called_once_with()
+
+    def test_optional_fixture_declares_bb_branding(self):
+        manifest = json.loads((run.HERE / "fixtures/optional-plugin/package.json").read_text())
+        self.assertTrue(manifest["bb"]["branding"]["icon"])
 
     def test_fast_source_fixture_has_reviewed_package_and_matching_pins(self):
         root = Path.cwd()
@@ -396,9 +603,8 @@ class VMTests(unittest.TestCase):
         scenarios.missing_upload.assert_called_once_with(vm, upgraded)
         scenarios.cleanup.assert_called_once_with(vm, upgraded)
         vm.ssh.assert_called_with("docker stop bb")
-        boot.assert_called_once_with(vm, recovered)
-        self.assertEqual(worker.call_count, 5)
-        vm.verify_box_source.assert_called_once_with()
+        boot.assert_called_once_with(vm, recovered, worker.return_value)
+        self.assertEqual(worker.call_count, 4)
         self.assertEqual(vm.script.call_args_list,
                          [call("check", "seed"), call("check", "persist"), call("check")])
 

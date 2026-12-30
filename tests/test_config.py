@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts import host
+from scripts import box_pin, host
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,6 +104,8 @@ class ComposeConfigTests(OfflineTest):
         (src / "engine").mkdir(parents=True)
         (self.root / "data").mkdir()
         (src / "engine/seccomp.json").write_text('{"syscalls":[]}')
+        (src / "controller").mkdir()
+        shutil.copyfile(ROOT / box_pin.PIN_FILE, src / box_pin.PIN_FILE)
         (self.root / "current").symlink_to("releases/" + rev)
         options = ["apparmor=bb-rootless-v1", "systempaths=unconfined"]
         model = {
@@ -130,7 +132,8 @@ class ComposeConfigTests(OfflineTest):
             Sysctls=model["engine"]["sysctls"],
             Devices=[dict(PathOnHost="/dev/net/tun", PathInContainer="/dev/net/tun", CgroupPermissions="rw")])
         record = dict(network="bridge", box=BOX, firewall="baseline", archive=host.digest(host.files(src)),
-                      inputs=host.inputs(src, model), images={key: key for key in live})
+                      inputs=host.inputs(src, model), images={key: key for key in live},
+                      bbBoxSource=box_pin.read(src / box_pin.PIN_FILE), bbBoxPath=box_pin.SOURCE)
         manifest = src.with_suffix(".json")
         manifest.write_text(json.dumps(record))
         manifest.chmod(0o600)
@@ -141,11 +144,11 @@ class ComposeConfigTests(OfflineTest):
                 host.deploy(self.root, kind, rev, Path(tmp))
                 return out.getvalue()
 
-        with patch.dict(os.environ), patch.multiple(
+        with patch.dict(os.environ), patch.object(host.required_controller, "converge_browser", return_value=False), patch.multiple(
                 host, engine_identity=lambda: "volume", version=lambda _: rendered, environment=lambda _: {"bb-engine": "env"}, inventory=lambda *a, **kw: live,
                 worker_id=lambda **kw: (BOX_ID, BOX), bridge=lambda: "bridge",
                 docker=lambda *a, **kw: rendered, check_auth=lambda: None, idle=lambda: None,
-                check_state=lambda *a: None, recovery_matches=lambda _: True,
+                check_state=lambda *a: None, check_box_image=lambda *a: None, recovery_matches=lambda _: True,
                 check_engine_policies=lambda *a: None, firewall_policy=lambda *a: "baseline",
                 unpack=lambda dest: shutil.copytree(src, dest, dirs_exist_ok=True),
                 command=lambda *a, **kw: None, verify=lambda *a: None):
@@ -207,6 +210,8 @@ class ComposeConfigTests(OfflineTest):
                     self.assertEqual(mount["source"], str(source or self.release / "data"))
                     self.assertEqual(mount["bind"], expected["bind"])
                 bb = services["bb"]
+                self.assertEqual(bb["tmpfs"], [box_pin.DIST + ":" + box_pin.TMPFS])
+                self.assertNotIn("tmpfs", services["setup"])
                 self.assertIn("1234", list(map(str, bb["group_add"])))
                 self.assertEqual([(p.get("host_ip"), p["target"], str(p["published"]))
                                   for p in bb["ports"]], [("127.0.0.1", 38886, "38886")])
@@ -215,6 +220,19 @@ class ComposeConfigTests(OfflineTest):
                 if source is not None:
                     for key in ("BB_BOX_ID", "BB_APP_URL"):
                         self.assertEqual(bb["environment"][key], settings[key])
+
+    def test_box_source_mounts_and_dist_contract(self):
+        tmpfs = {box_pin.DIST: box_pin.TMPFS}
+        host.check_box_mounts("bb", ["/home/node", "/etc/bb-box/recover.sh"], tmpfs | {"/tmp": "rw"})
+        for destination in ("/", "/opt", "/opt/bb-box", "/opt/bb-box/node_modules",
+                            box_pin.DIST, "/etc/bb-box", box_pin.IMAGE_PIN):
+            with self.subTest(destination=destination), self.assertRaisesRegex(SystemExit, "masks bundled"):
+                host.check_box_mounts("bb", [destination], tmpfs)
+        for unsafe in ({}, {box_pin.DIST: "ro"}):
+            with self.subTest(unsafe=unsafe), self.assertRaisesRegex(SystemExit, "dist tmpfs"):
+                host.check_box_mounts("bb", ["/home/node"], unsafe)
+        with self.assertRaisesRegex(SystemExit, "masks bundled"):
+            host.check_box_mounts("bb", ["/home/node"], tmpfs | {"/opt": "rw"})
 
     def test_engine_config_preserves_state_and_does_not_publish_ports(self):
         server = self.root / "private tls"

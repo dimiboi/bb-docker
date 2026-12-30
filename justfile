@@ -7,7 +7,7 @@ test:
 
 # Check shell scripts with ShellCheck.
 lint:
-    shellcheck -S warning docs/engine-test/run.sh tests/fixtures/*.sh vm/*.sh vm/fixtures/*.sh worker/*.sh worker/start entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
+    shellcheck -S warning controller/bundle.sh docs/engine-test/run.sh tests/fixtures/*.sh vm/*.sh vm/fixtures/*.sh worker/*.sh worker/start entrypoint.sh security/recover.sh security/loader/entrypoint.sh engine/certs.sh engine/engine/runc engine/engine/start engine/loader/entrypoint.sh
 
 # Preview the committed revision on the configured host.
 plan:
@@ -28,6 +28,14 @@ recover:
 # Run the production worker image upgrade and recovery suite in a disposable guest.
 e2e-full:
     python3 -m vm.run e2e-full
+
+# Warm a stopped local Lima base for disposable suites.
+vm-cache-prepare:
+    python3 -m vm.run cache-prepare
+
+# Remove the stopped local Lima build cache.
+vm-cache-clean:
+    python3 -m vm.run cache-clean
 
 # Start or resume the private Debian test guest.
 vm-up:
