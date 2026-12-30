@@ -40,6 +40,12 @@ After verifying the target controller and running plugin, change only the manage
 
 An ordinary controller replacement with both pins unchanged remains recoverable. Whether running or stopped, the replacement must match the exact image in the interrupted attempt. Recovery reapplies current. A matching version string alone cannot authorize an unknown image.
 
+### Reuse build layers in disposable local guests
+
+Preparing Debian alone leaves the controller, worker and engine builds to repeat. Use the trusted commit's Lima template, provisioning scripts and build inputs to warm BuildKit before deployment. Check that the base contains no deployment state, credentials, enrollment or unrelated workloads, then stop it and record its input fingerprint and disk and configuration identity. Never promote a used guest or reuse the persistent inspection VM.
+
+Clone a matching stopped base into an independent writable guest and run the same suite and cleanup as a fresh boot. Use fresh guests for CI, explicit cold runs and missing or stale caches. After clone failure, fall back only if the destination is absent or the runner safely removed a verified independent partial clone. Leave ambiguous destinations for inspection.
+
 ## Risks / Trade-offs
 
 - Generated bundles disappear on restart → test fresh generation, effective frontend, server and host code, and cold boot with the real mounts.

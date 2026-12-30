@@ -26,3 +26,14 @@
 - [x] 4.2 Before engine provisioning in the full guest, check fresh managed 0.7.1 registration, enrollment, mounted home and provider availability. Isolate the subsequent fixture by removing the disposable installation including its worker and owned tags. Reuse build cache without inheriting unverified tags or state.
 - [x] 4.3 Exercise a path-based 0.6.1 fixture to 0.7.1 upgrade on BB 0.52.1 in that guest. Check server, frontend and host behavior, absence of a BB Box update offer, optional plugin persistence, enrollment, home, existing thread and upload fixtures, sandbox and engine mTLS. Verify restart and no-op repeat. Keep ordinary partial-apply recovery separate from forward-only upgrade retry.
 - [x] 4.4 Confirm `just test`, `git diff --check` and strict OpenSpec validation pass. Verify both existing VM suites pass on the candidate using the normal local or CI run.
+
+## 5. Reuse local Lima build layers
+
+- [x] 5.1 Prepare a stopped base from committed provisioning and build inputs. Check for empty deployment state and demonstrate BuildKit hits for controller, worker and engine in independent writable clones.
+- [x] 5.2 Reuse the existing suite runner. Test clone isolation, safe cleanup, failure fallback and explicit cold dispatch for both PR suites. Document preparation, refresh and removal in `docs/vm.md` and link from `AGENTS.md`.
+
+## Verification evidence
+
+The cache tasks were recorded after implementation. Both cold suites passed on `7d6d928`. On `2e94dc6`, two local clones reused build layers, the stopped base remained unchanged and controller deployment and repeat passed. On `a9c06e9`, a focused Lima run verified committed provisioning during checkout edits and both safe clone-failure fallbacks. That run used a Docker readiness check in place of warming images again.
+
+The independent review closed all findings at `cd30c10`. That revision passed 32 focused VM tests, the offline suite (269 tests with five platform skips), lint, strict OpenSpec validation and diff checks. The earlier cold runs cover the unchanged deployment lifecycle. Both PR suites still run from fresh guests.
