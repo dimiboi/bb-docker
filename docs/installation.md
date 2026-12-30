@@ -11,7 +11,7 @@ Commands below run in Bash on the Linux host from the project root unless marked
 
 ## Managed SSH path
 
-On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment installs the [pinned BB Box plugin](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413), [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health.
+On a clean host, use `just plan` to preview the [deployment](operations.md#deploy-reviewed-commits). Run `just deploy` to build the controller and worker. Deployment registers the [bundled BB Box plugin](../controller/bb-box.json) once at `path:/opt/bb-box`, [configures the controller](../config/controller.json) and creates `dev-box` with its [own home volume](../config/box.json). Review the memory reserve before starting. Use `just status` to check enrollment and health. Use the BB UI to install, update or remove optional plugins.
 
 Complete step 1 below, deploy over SSH, then pair your client in step 4. Skip the manual installation commands in steps 2, 3, 5 and 6. Use the [worker lookup](#identify-the-worker) before following the agent guide.
 
@@ -45,6 +45,7 @@ Read [the security model](security.md) before granting the controller its socket
 | `.env` | Set `DOCKER_SOCKET_GID` to the numeric group ID of the host Docker socket. See [the BB settings example](../config/bb.env.example) for resource and app URL overrides. Leave `BB_BOX_ID` unset until the worker exists. |
 | [docker-compose.yaml](../docker-compose.yaml) | Check that the fixed container names and loopback port 38886 are unused. |
 | `data/` | Create this directory for the image's `node` user, UID 1000. Use mode 0700. Check filesystem ACLs and any user namespace remapping. |
+| `/opt/bb-box` in the controller image | Contains the root-owned BB Box source and locked dependencies. Compose mounts a node-writable tmpfs at `/opt/bb-box/dist` for generated frontend and host bundles. BB regenerates them on startup and keeps its registry, runtime cache and settings in the existing `data/` bind at `/home/node`. |
 | [box.example.json](box.example.json) | Review the one-box limit, 4608 MiB memory reserve and two-core, 3 GiB preset. The network must be the one created below. |
 
 The [Dockerfile](../Dockerfile) installs the controller with `npm ci` from the [reviewed lockfile](../controller/package-lock.json). The SSH deployer derives the image tag from the package pin. Standalone Compose defaults to `bb-controller-local:manual` and builds from the same package files. Compose builds use the default Docker network. To check a host’s builder without cached layers, run `docker compose -p bb build --no-cache setup bb-security` after preparing the environment below. For the engine, run `docker compose -p bb-engine build --no-cache engine` from the prepared engine directory. If resolution fails, check DNS and firewall access from the build network before retrying.
@@ -98,12 +99,12 @@ Follow the account sign-in link privately. Wait for Connect to report ready befo
 
 ## 5. Install and configure BB Box
 
-Use the [reviewed upstream BB Box v0.6.1 commit](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413). It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. On an existing installation, check both source fields before installing or changing anything. See [the source check](operations.md#existing-bb-box-source).
+Use the BB Box bundled in the controller image. It supports named AppArmor profiles, file-based seccomp policies and durable home volumes. Use this registration command only with an empty BB Box registration. Existing Git installations require a separate conversion. See [the source check](operations.md#existing-bb-box-source).
 
 Use the install command on a fresh controller. If an installed plugin has an incompatible source, preserve the installation and arrange separate baseline preparation before managing the worker. Removing the plugin deletes its configuration, secrets and records.
 
 ```sh
-docker exec -it bb bb plugin install git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413
+docker exec -it bb bb plugin install --yes path:/opt/bb-box
 docker exec bb bb box backend list
 docker exec -i bb sh -ec 'umask 077; cat > /tmp/box.example.json' < docs/box.example.json
 docker exec bb bb box config check /tmp/box.example.json
@@ -120,7 +121,7 @@ The example points at `/etc/bb-box/browser-seccomp.json` inside the controller a
 
 ### Build the Linux image
 
-If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/ahkohd/bb-box/blob/6f4e3ff86e853e7d385956ea6c1a3bce7885d413/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
+If a compatible image is already available, skip the build. Otherwise use the image identifier shown by `bb box images list`. The reference version uses `docker/bbbox/linux:1`. Building the worker downloads tools and can take considerably longer than building the controller. Review [the build script](https://github.com/ahkohd/bb-box/blob/13c8c97161fb68593b27b8a06bd02baf22eddbe4/setup/docker/build.sh) first. Under disk pressure it can prune older host build cache.
 
 ```sh
 docker exec bb bb box images build docker/bbbox/linux:1 --pinned

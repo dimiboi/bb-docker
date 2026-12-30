@@ -317,22 +317,9 @@ class VMTests(unittest.TestCase):
                     codex.check_isolation(container, profile)
 
     @patch.object(run.VM, "ssh")
-    def test_verify_box_source_refuses_responsive_plugin_from_another_source(self, ssh):
-        pin, origin = run.PIN, run.ORIGIN
-        source = {"requested": f"git:{origin}@{pin}", "resolved": f"{origin}@{pin} ({pin[:12]})"}
-        ssh.return_value.stdout = json.dumps(source).encode()
+    def test_box_source_check_uses_the_verified_release_in_the_guest(self, ssh):
         self.vm.verify_box_source()
-        ssh.assert_called_once_with("docker exec bb bb plugin source bb-box --json", capture=True)
-        for changes in (
-            {"requested": f"git:https://github.com/unmanaged/box.git@{pin}"},
-            {"requested": f"git:{origin}@v0.6.1"},
-            {"resolved": f"{origin}@{'a' * 40} ({'a' * 12})"},
-            {"resolved": None},
-        ):
-            with self.subTest(changes=changes):
-                ssh.return_value.stdout = json.dumps({**source, **changes}).encode()
-                with self.assertRaisesRegex(SystemExit, "reviewed upstream pin"):
-                    self.vm.verify_box_source()
+        ssh.assert_called_once_with("python3 -I /srv/bb/current/vm/fixtures/box_source.py")
 
     def test_fast_source_fixture_has_reviewed_package_and_matching_pins(self):
         root = Path.cwd()

@@ -65,10 +65,12 @@ On the host, run `docker exec bb bb plugin source bb-box --json`. Check both fie
 
 | Field | Expected value |
 | --- | --- |
-| `requested` | `git:https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413` |
-| `resolved` | `https://github.com/ahkohd/bb-box.git@6f4e3ff86e853e7d385956ea6c1a3bce7885d413 (6f4e3ff86e85)` |
+| `requested` | `path:/opt/bb-box` |
+| `resolved` | `path:/opt/bb-box` |
 
-Keep an incompatible plugin installed. Removal deletes its configuration, secrets and records. A managed deployment with the correct installed source reuses it. A changed worker image can trigger a rebuild through BB Box after verified adoption and fresh idle and identity checks.
+`bb plugin list --json` reports the effective running version. Compare it with the reviewed pin and controller image from `current`. The version retained in registration metadata can lag after an image upgrade. Deployment reuses a compatible registration and uses BB Box for subsequent worker rebuilds. Optional plugins remain under the owner's control in BB.
+
+Keep existing Git registrations and their state intact during routine deployment. BB 0.52.1 rejected direct Git-to-path registration in the disposable trial. Removal and re-registration rotated the plugin's HTTP token and recreated its schedule. Any conversion needs a separate owner-reviewed procedure for state protection, verification and recovery. Establish a verified path-based release before the first bundled upgrade.
 
 Run `docker exec bb bb box install-id --json` and compare the live ID to the worker and home volume labels. Confirm the container matches the selected box and recorded BB machine. Inspect mounts and temporary filesystems. Mount the root of the writable `bbbox-<box-id>-home` volume directly at `/home/box` and keep all other mounts outside that path, its ancestors and descendants. If the volume uses tmpfs, keep the original worker mounted and preserve its files separately before stopping it. A separately created volume does not carry a home stored in the writable layer. For an unsupported home or evidence of an unfinished copy, preserve the original container, volume, retained images and private recovery files, independently back up the authoritative home and stop for manual review.
 
@@ -91,13 +93,21 @@ Before the deployer records the version pair and prepared image in the private c
 
 Retry `just deploy` from the same reviewed commit. The deployer reuses the prepared image and original thread and file observations. It replaces a still-running verified source or checks the running candidate in place. If BB has stopped, identity or evidence is uncertain, or a continuity check keeps failing, preserve both images, private records and data for owner-led forward repair. Never clear the journal, move release pointers or launch older software to bypass a failed check.
 
+### Reviewed bundled BB Box upgrade
+
+Advance the stable version, full commit and archive checksum together in [the source record](../controller/bb-box.json). Keep BB and unrelated service inputs fixed. Run `just plan` and check the old and new BB Box versions and commits. A managed release previews the controller replacement and worker rebuild. A controller-only release requires an empty BB Box registration and no worker. Complete adoption separately.
+
+The deployer protects the exact current images before reusing tags. After verifying the candidate controller and running BB Box, it saves only `linux-image` with BB Box's configuration revision check, then guards the rebuild of the original enrolled worker. Publication follows reconnection, continuity and applicable engine mTLS checks. Run `just status` to verify the new current. A repeat deploy should have no changes.
+
+The same forward-only recovery limit applies once the replacement is armed, even though BB and its tag keep the same version. Retry `just deploy` from the exact reviewed candidate. If the configuration save or rebuild already succeeded, the retry verifies and reuses it. An unexpected tag, managed settings drift, a stopped controller or uncertain worker identity requires owner review with both images and the original comparison retained.
+
 ### Current release recovery
 
-A stopped controller must use the selected image or an exact same-version replacement recorded in the armed comparison. Retrying a same-version replacement reuses that image and stops if its tag has moved. A conflicting controller version tag blocks recovery even if both records have disappeared. A mutable tag or a build receipt alone cannot prove identity.
+A running or stopped controller must use the selected image or the exact replacement recorded in the armed comparison with both pins unchanged. Retrying an ordinary replacement reuses that image and stops if its tag has moved. An unverified image blocks recovery even if both records have disappeared. A mutable tag or a build receipt alone cannot prove identity.
 
 Publication atomically selects a verified manifest through `current`. For repairs at the same revision the manifest replacement commits the repair. An interrupted apply can leave a mix of containers. Inspect `just status`. Unless a controller version upgrade is pending, use `just recover` with the current images and live host overrides before retrying. Keep release files, image tags, worker receipts and private pending records intact. If verification detects missing evidence or inaccessible data, leave the installation in place for owner review.
 
-For managed workers, recovery requires a verified release with a recorded upstream BB Box pin. Both live source fields must match that pin before worker or engine changes. When BB is stopped, deployment prepares only the verified controller and required loader before checking sign-in, queued work and the plugin source. The boot hook can retry an identified container after a missing AppArmor profile is loaded. An ordinarily stopped worker needs its verified installation ID, mounted home and recorded enrollment before recovery starts it through BB Box. Investigate uncertain identity, missing images or missing home state before retrying.
+For managed workers, recovery checks the bundled source pin, exact image, registered path and running version before worker or engine changes. When BB is stopped, deployment prepares only the verified controller and required loader before checking sign-in, queued work and the plugin. The boot hook can retry an identified container after a missing AppArmor profile is loaded. An ordinarily stopped worker needs its verified installation ID, mounted home and recorded enrollment before recovery starts it through BB Box. Investigate uncertain identity, missing images or missing home state before retrying.
 
 Recovery cannot rewind persistent state. To return to compatible older software, review a revert and deploy it with the current deployer. Rebuilt images can differ. Incompatible BB migrations, policy changes, destructive storage changes and topology migrations require separate owner maintenance.
 
@@ -198,7 +208,7 @@ For managed workers, [the build script](../worker/build.sh) verifies the pinned 
 | Development TLS identity | `engine/issuer/`, `engine/server/` and the worker's `~/.docker` | Protect the CA offline. The issuer key must never be mounted into the engine. |
 | Deployment settings | Host `config/` for SSH deployments, or `.env` and optional `engine/.env` for manual Compose | Keep private copies of the settings and any local Compose or policy edits. |
 
-**Managed workers cannot use BB Box snapshots.** For independent protection follow the pinned [home volume backup and restore procedure](https://github.com/ahkohd/bb-box/blob/6f4e3ff86e853e7d385956ea6c1a3bce7885d413/docs/guide/home-volume.md#back-up-and-restore-a-home-volume). Run BB commands through `docker exec bb bb` and Docker commands on the host. Confirm the mounted volume and its labels, stop the box, archive it read-only and test extraction into an empty scratch volume. Compare contents, modes and numeric owners before relying on the backup. Keep the archive private. For restore, preserve any newer data first, restore into the empty, correctly labelled volume while the box is stopped, then start it and verify enrollment, files and engine access.
+**Managed workers cannot use BB Box snapshots.** For independent protection follow the pinned [home volume backup and restore procedure](https://github.com/ahkohd/bb-box/blob/13c8c97161fb68593b27b8a06bd02baf22eddbe4/docs/guide/home-volume.md#back-up-and-restore-a-home-volume). Run BB commands through `docker exec bb bb` and Docker commands on the host. Confirm the mounted volume and its labels, stop the box, archive it read-only and test extraction into an empty scratch volume. Compare contents, modes and numeric owners before relying on the backup. Keep the archive private. For restore, preserve any newer data first, restore into the empty, correctly labelled volume while the box is stopped, then start it and verify enrollment, files and engine access.
 
 ## Start order and upgrades
 

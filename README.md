@@ -38,7 +38,9 @@ flowchart TB
     Worker --> Model["Cloud or self-hosted model"]
 ```
 
-The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The [BB Box](https://github.com/ahkohd/bb-box) plugin in the controller asks the host Docker daemon to create the worker as a sibling container. The worker appears in `docker ps` and in BB's machine list, outside Compose. Installation pins [upstream BB Box v0.6.1](https://github.com/ahkohd/bb-box/commit/6f4e3ff86e853e7d385956ea6c1a3bce7885d413) that passes the named AppArmor profile and seccomp file to Docker.
+The [main Compose project](docker-compose.yaml) runs initial setup, starts the controller and loads the worker's security profile. The controller bundles [BB Box 0.7.1](controller/bb-box.json) and registers it at `path:/opt/bb-box` on a fresh managed installation. BB Box asks the host Docker daemon to create the worker as a sibling container with the reviewed AppArmor and seccomp policies. The worker appears in `docker ps` and in BB's machine list.
+
+Deployment manages Browser Automation and the bundled BB Box for managed workers. Use the BB UI to manage optional plugins. Existing Git-based BB Box installations need a [separate owner-reviewed conversion](docs/operations.md#existing-bb-box-source).
 
 Select the self-hosted server in your BB client so threads live on the controller. A thread hosted on your laptop stops when the laptop sleeps, even if the worker runs every command. Agents also need a reachable model, either a cloud provider or a [separate inference host](docs/agents.md#local-inference-with-pi), and work can pause for your approval. If your laptop serves the model, inference stops when it sleeps.
 
@@ -67,7 +69,7 @@ Existing installations keep their worker unmanaged until you opt in. Review the 
 | `just plan` | Previews what the committed `HEAD` would change on the host. |
 | `just deploy` | Deploys the committed `HEAD` over SSH. |
 | `just status` | Shows the current release and service health. |
-| `just recover` | Reapply current unless a [forward controller upgrade](docs/operations.md#reviewed-controller-upgrade) is pending. |
+| `just recover` | Reapply current unless a [forward BB or BB Box upgrade](docs/operations.md#reviewed-controller-upgrade) is pending. |
 | `just e2e` | Fast VM lifecycle and deployment checks. |
 | `just e2e-full` | Full worker image upgrade, recovery and sandbox suite in a disposable VM. |
 

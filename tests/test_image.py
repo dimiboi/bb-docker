@@ -13,13 +13,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts import box, host
-from vm.fixtures import box_source
+from scripts import box_pin, host
 from worker import codex_guard
 
 ROOT = Path(__file__).resolve().parents[1]
-REVISION = "6f4e3ff86e853e7d385956ea6c1a3bce7885d413"
-ARCHIVE_HASH = "413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be"
+PIN = box_pin.read(ROOT / box_pin.PIN_FILE)
+REVISION = PIN["commit"]
 
 
 class BootstrapTests(unittest.TestCase):
@@ -109,6 +108,10 @@ class WorkerImageTests(unittest.TestCase):
         self.root = Path(scratch.name)
         self.release = self.root / "release"
         self.release.mkdir()
+        (self.release / "controller").mkdir()
+        shutil.copyfile(ROOT / box_pin.PIN_FILE, self.release / box_pin.PIN_FILE)
+        (self.release / "scripts").mkdir()
+        shutil.copyfile(ROOT / "scripts/box_pin.py", self.release / "scripts/box_pin.py")
         shutil.copytree(ROOT / "worker", self.release / "worker")
         shutil.copytree(ROOT / "security", self.release / "security")
         (self.release / "engine").mkdir()
@@ -180,6 +183,10 @@ class WorkerImageTests(unittest.TestCase):
             "proxmox-lxc/template/pins.json": json.dumps({"tools": tools}).encode(),
         }
         with tarfile.open(self.archive, "w:gz") as archive:
+            manifest = json.dumps({"name": "bb-plugin-bb-box", "version": PIN["version"]}).encode()
+            package = tarfile.TarInfo(f"bb-box-{REVISION}/package.json")
+            package.size = len(manifest)
+            archive.addfile(package, io.BytesIO(manifest))
             for name, contents in files.items():
                 entry = tarfile.TarInfo(f"bb-box-{REVISION}/setup/{name}")
                 entry.size = len(contents)
@@ -188,9 +195,7 @@ class WorkerImageTests(unittest.TestCase):
     def trust_archive(self):
         # Trust the small fixture and exercise the real archive checksum check.
         checksum = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-        source = (ROOT / "worker/build.sh").read_text()
-        self.assertIn(ARCHIVE_HASH, source)
-        (self.release / "worker/build.sh").write_text(source.replace(ARCHIVE_HASH, checksum))
+        (self.release / box_pin.PIN_FILE).write_text(json.dumps(dict(PIN, sha256=checksum)))
         return checksum
 
     def stub(self, name, script):
@@ -214,24 +219,50 @@ class WorkerImageTests(unittest.TestCase):
         self.assertFalse(extracted.exists())
         self.assertFalse(self.calls.exists())
 
-    def test_reviewed_plugin_image_and_vm_sources_agree(self):
-        origin = "https://github.com/ahkohd/bb-box.git"
-        self.assertEqual((box.REPO, box.PIN, box.SOURCE),
-                         (origin, REVISION, f"git:{origin}@{REVISION}"))
-        self.assertEqual((box_source.ORIGIN, box_source.PIN), (origin, REVISION))
-        build = (ROOT / "worker/build.sh").read_text()
-        self.assertIn(f"box_revision={REVISION}\n", build)
-        self.assertIn(f"box_sha256={ARCHIVE_HASH}\n", build)
-        self.assertIn("https://codeload.github.com/ahkohd/bb-box/tar.gz/$box_revision", build)
-        dockerfile = (ROOT / "worker/Dockerfile").read_text()
-        self.assertIn(f'org.opencontainers.image.base.name="{origin.removesuffix(".git")}"', dockerfile)
-        self.assertIn('io.getbb.worker.bb-box-revision="${BB_BOX_REVISION}"', dockerfile)
-        fixture = (ROOT / "vm/worker.sh").read_text()
-        self.assertIn(f"pin={REVISION}\n", fixture)
-        self.assertIn(f'git:{origin}@$pin', fixture)
-        copy, = [line.strip() for line in fixture.splitlines() if line.strip().startswith('cp ')]
-        self.assertEqual(copy, 'cp "data/.bb/plugins/cache/git/github.com/ahkohd/bb-box/'
-                               '$pin/setup/docker/"{start,fork-hold} "$context"')
+    def test_build_rejects_a_mismatched_plugin_manifest_before_extraction(self):
+        checksum = self.trust_archive()
+        (self.release / box_pin.PIN_FILE).write_text(json.dumps(dict(PIN, sha256=checksum, version="2.3.4")))
+        extracted = self.root / "extracted"
+        self.env["EXTRACTED"] = str(extracted)
+        self.stub("tar", 'touch "$EXTRACTED"')
+        result = self.build("local/worker:r1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("source manifest did not match", result.stderr)
+        self.assertFalse(extracted.exists())
+        self.assertFalse(self.calls.exists())
+
+    def test_controller_build_verifies_the_same_archive_before_extracting(self):
+        build = (ROOT / "controller/bundle.sh").read_text()
+        verify = build.index("/tmp/box_pin.py /etc/bb-box/source.json")
+        self.assertLess(verify, build.index("tar -xzf"))
+        self.assertLess(build.index("tar -xzf"), build.index("npm ci --ignore-scripts --omit=dev --omit=optional"))
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        self.assertIn(f"COPY {box_pin.PIN_FILE} {box_pin.IMAGE_PIN}", dockerfile)
+        self.assertIn("USER node", dockerfile)
+        self.assertIn("chmod -R go-w /opt/bb-box", build)
+
+    def test_pin_changes_only_controller_and_worker_fingerprints(self):
+        for name in ("Dockerfile", "docker-compose.yaml", ".dockerignore"):
+            shutil.copyfile(ROOT / name, self.release / name)
+        model = {s: {} for s in ("bb", "bb-security", "engine", "policy")} | {"setup": {"build": {}}}
+        first = host.inputs(self.release, model)
+        worker = host.worker_inputs(self.release)
+        (self.release / box_pin.PIN_FILE).write_text(json.dumps(dict(PIN, version="2.3.4")))
+        changed = host.inputs(self.release, model)
+        self.assertEqual({s for s in changed if changed[s] != first[s]}, {"bb"})
+        self.assertNotEqual(worker, host.worker_inputs(self.release))
+
+    def test_worker_and_controller_provenance_must_match_the_pin(self):
+        labels = box_pin.worker_labels(PIN)
+        with patch.object(host, "docker", return_value=json.dumps(labels)):
+            host.check_worker_pin("image", PIN)
+        for key in labels:
+            with patch.object(host, "docker", return_value=json.dumps(labels | {key: "wrong"})), \
+                    self.assertRaisesRegex(SystemExit, "provenance differs"):
+                host.check_worker_pin("image", PIN)
+        with patch.object(host, "docker", return_value=json.dumps(dict(PIN, version="0.6.1"))), \
+                self.assertRaisesRegex(SystemExit, "image BB Box source differs"):
+            host.check_box_image(PIN)
 
     def test_build_uses_allowlisted_context_and_one_final_tag(self):
         checksum = self.trust_archive()
@@ -241,6 +272,7 @@ class WorkerImageTests(unittest.TestCase):
         self.assertEqual(args[:-1], [
             "build", "--target", "worker", "--tag", "local/worker:r1",
             "--build-arg", f"BB_BOX_REVISION={REVISION}",
+            "--build-arg", f"BB_BOX_VERSION={PIN['version']}",
             "--build-arg", f"IMAGE_SOURCES_SHA256={checksum}",
         ])
         self.assertFalse(Path(args[-1]).exists(), "temporary build context survived")

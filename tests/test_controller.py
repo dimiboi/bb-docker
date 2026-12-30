@@ -169,6 +169,23 @@ class ControllerTests(unittest.TestCase):
             controller.converge(ROOT, status=True)
         self.assertEqual(self.writes, [])
 
+    def test_optional_plugins_can_change_without_reconciliation(self):
+        self.converge(apply=True)
+        self.writes.clear()
+        required = [p for p in self.plugins if p["id"] == "browser-automation"]
+        for optional in ([], [{"id": "bb-sidebar", "source": "personal", "version": "1.0.0",
+                                "enabled": True, "status": "running"}],
+                         [{"id": "bb-sidebar", "source": "personal", "version": "2.0.0",
+                           "enabled": False, "status": "disabled"}]):
+            self.plugins = optional + required
+            self.assertFalse(self.converge())
+            self.assertFalse(self.converge(status=True))
+            self.assertFalse(self.converge(apply=True))
+            self.assertEqual(self.writes, [])
+        self.plugins = []
+        with self.assertRaisesRegex(RuntimeError, "drift.*browser-automation"):
+            self.converge(status=True)
+
     def test_foreign_plugin_source_blocks_all_writes(self):
         self.plugins.append({"id": "browser-automation", "source": "private source", "enabled": True})
         with self.assertRaisesRegex(RuntimeError, "unmanaged source") as error:

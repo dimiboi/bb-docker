@@ -15,8 +15,8 @@ import tempfile
 import time
 
 from scripts.deploy import git, payload
+from scripts import box_pin
 from vm import scenarios
-from vm.fixtures.box_source import ORIGIN, PIN, check_source
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home() / ".bb-docker-lima"
@@ -25,6 +25,8 @@ MARKER = "bb-docker-test-v1"
 GUARD = f'test "$(cat /etc/bb-docker-test)" = {MARKER} && test "$(id -un)" = bbtest || exit 81; '
 MACHINE_URL = "http://bb.local:38886"
 SOURCE_BB = "0.52.0"
+SOURCE_BOX = dict(origin=box_pin.ORIGIN, version="0.6.1", commit="6f4e3ff86e853e7d385956ea6c1a3bce7885d413",
+                  sha256="413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be")
 
 
 def require(condition, error):
@@ -115,8 +117,7 @@ class VM:
         raise SystemExit("Expected one connected dev-box machine")
 
     def verify_box_source(self):
-        result = self.ssh("docker exec bb bb plugin source bb-box --json", capture=True)
-        check_source(result.stdout)
+        self.ssh(f"python3 -I {ROOT}/current/vm/fixtures/box_source.py")
 
     def worker_check(self, revision):
         worker = self.worker()
@@ -350,23 +351,31 @@ def full_lifecycle(vm, revision):
     require(not vm.ids(), "Fresh plan started containers")
     vm.ssh("test ! -e /srv/bb/current")
     vm.deploy(revision)
-    base = worker_state(vm)
+    fresh = worker_state(vm)
     vm.verify_box_source()
-    labels = vm.ssh(f"docker image inspect --format '{{{{json .Config.Labels}}}}' {base.image}", capture=True)
-    provenance = json.loads(labels.stdout)
-    require(provenance.get("org.opencontainers.image.base.name") == ORIGIN.removesuffix(".git")
-            and provenance.get("io.getbb.worker.bb-box-revision") == PIN,
-            "The worker image does not identify the pinned upstream BB Box source")
+    vm.ssh(f"docker exec -u box {fresh.container} sh -ec " + shlex.quote(
+        'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$PATH"; '
+        'for tool in codex claude pi; do "$tool" --version </dev/null; done'))
     require(vm.machine_url() == MACHINE_URL, "Fresh deploy did not set the machine server URL")
     limit = json.loads(git("show", revision + ":config/controller.json"))["concurrency"]["global"]
     limits = json.loads(vm.ssh("docker exec bb bb concurrency-limit status --json", capture=True).stdout)
     require(limits["globalLimit"] == limit and any(
-        row["id"] == base.machine and row["override"] == row["effectiveLimit"] == limit
+        row["id"] == fresh.machine and row["override"] == row["effectiveLimit"] == limit
         for row in limits["hosts"]), "Fresh deploy did not set the managed worker turn limit")
-    before = vm.ids()
+    scenarios.stable(vm, revision)
+    vm.ssh(shlex.join(["cd", ROOT]) + " && " + shlex.join([
+        "python3", "-I", "current/vm/fixtures/reset_installation.py", revision, fresh.container, fresh.home]))
+    with fixture_checkout(revision) as fixture:
+        source = fixture(box_pin.PIN_FILE, json.dumps(SOURCE_BOX, indent=2), replace=True)
+        full_upgrade(vm, source, revision, fresh)
+
+
+def full_upgrade(vm, revision, target, fresh):
     vm.deploy(revision)
-    require(vm.ids() == before, "Repeat deploy after initial enrollment changed containers")
     vm.verify_box_source()
+    base = worker_state(vm)
+    require(all(getattr(base, key) != getattr(fresh, key) for key in ("box", "home", "machine")),
+            "Upgrade fixture reused fresh-install state")
     vm.script("worker", "full")
     scenarios.activation(vm, revision)
     require(worker_state(vm) == base, "Engine provisioning replaced the worker")
@@ -412,6 +421,61 @@ def full_lifecycle(vm, revision):
     vm.deploy(revision)
     require(vm.ids() == before and worker_state(vm) == base, "Repeat deploy replaced containers")
     vm.deploy(revision, "status")
+
+    vm.ssh("cd /srv/bb && cp -r current/vm/fixtures/optional-plugin data/optional-plugin "
+           "&& docker exec bb bb plugin install --yes path:/home/node/optional-plugin")
+
+    def bundles(state):
+        return json.loads(scenarios.read(vm, shlex.join(["python3", "-I",
+            f"{ROOT}/current/vm/fixtures/box_bundles.py", state.container, state.machine])))
+
+    old_bundles = bundles(base)
+    plan = vm.deploy(target, "plan", capture=True).stdout
+    require(b"BB Box upgrade 0.6.1" in plan and b"0.7.1" in plan and b"rebuild" in plan,
+            "Plan did not preview the bundled BB Box upgrade")
+    require(vm.ids() == before and worker_state(vm) == base, "BB Box upgrade plan changed services")
+    refuse_queued_upgrade(vm, revision, target, browser=True)
+    old = scenarios.record(vm)
+    old_worker = scenarios.missing_upload(vm, target)
+    pending = vm.ids()
+    failure = vm.deploy(revision, "recover", capture=True, check=False)
+    require(failure.returncode == 1 and b"upgrade pending" in failure.stderr and vm.ids() == pending,
+            "Current recovery crossed the pending BB Box upgrade")
+    scenarios.cleanup(vm, target)
+    require(vm.ids() == pending and scenarios.thread_samples(vm) == samples and scenarios.engine(vm) == original_engine,
+            "BB Box retry changed the verified containers, thread data or engine state")
+    vm.verify_box_source()
+    current = worker_state(vm)
+    upgraded_bundles = bundles(current)
+    require(upgraded_bundles["version"] == "0.7.1" and old_bundles["version"] == "0.6.1"
+            and all(upgraded_bundles[key] == old_bundles[key] for key in ("install", "registration", "optional"))
+            and all(upgraded_bundles[key] != old_bundles[key] for key in ("app", "host"))
+            and set(upgraded_bundles["server"]) - set(old_bundles["server"]),
+            "Effective BB Box bundles or persistent registrations did not match the upgrade")
+    require(current.container != base.container and current.image != base.image and
+            (current.box, current.machine, current.home) == (base.box, base.machine, base.home),
+            "BB Box upgrade did not rebuild the enrolled worker on its original home")
+    saved = scenarios.record(vm)
+    require(saved["images"] == dict(old["images"], bb=saved["images"]["bb"])
+            and saved["images"]["bb"] != old["images"]["bb"], "BB Box upgrade changed unrelated service images")
+    vm.ssh(f"test ! -e /srv/bb/releases/worker-{old_worker['inputs']}.id "
+           f"&& ! docker image inspect {old_worker['tag']} >/dev/null 2>&1")
+    updates = json.loads(scenarios.read(vm, "docker exec bb bb plugin outdated --json"))
+    entry, = (row for row in updates if row["id"] == "bb-box")
+    require(entry["outcome"] == "pinned" and not entry.get("candidate") and not entry.get("rangeUpgrade"),
+            "BB offered an independent update for the bundled BB Box")
+    vm.script("check", "persist")
+    vm.script("check")
+    vm.worker_check(target)
+    vm.ssh("docker exec bb touch /opt/bb-box/dist/vm-ephemeral && docker restart bb")
+    require(worker_state(vm) == current, "Controller restart changed worker identity")
+    vm.verify_box_source()
+    vm.ssh("docker exec bb test ! -e /opt/bb-box/dist/vm-ephemeral")
+    require(bundles(current)["version"] == "0.7.1", "Controller restart did not regenerate working bundles")
+    vm.deploy(target, "recover")
+    scenarios.stable(vm, target)
+    require(worker_state(vm) == current, "Recovery changed the upgraded worker")
+    revision, base, before = target, current, vm.ids()
 
     def drift(active):
         require(vm.connected_machine() == active.machine, "Expected the original machine before drift")
@@ -479,6 +543,7 @@ def full_lifecycle(vm, revision):
         vm.worker_check(upgraded)
         cold_boot(vm, vm.ids())
         require(worker_state(vm) == restored, "Cold boot changed worker identity or image")
+        vm.verify_box_source()
         vm.deploy(upgraded, "status")
         vm.script("check", "persist")
         vm.script("check")

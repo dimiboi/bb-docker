@@ -2,23 +2,23 @@
 
 ## 1. Build both images from one pin
 
-- [ ] 1.1 Add the reviewed 0.7.1 source record from the design, keep BB at 0.52.1 and include the record in the build contexts and release fingerprints. Test that changing this input affects the controller and worker without invalidating unrelated images.
-- [ ] 1.2 Use the record in the controller build and `worker/build.sh`. Verify the archive before extraction, check the manifest and expose matching provenance in both images. Add build tests for corrupt input, mismatched version and conflicting provenance.
-- [ ] 1.3 Install the locked plugin and dependencies at `/opt/bb-box`, add the node-writable dist tmpfs to Compose and check the effective mounts. Test source protection, missing or shadowing mounts and the unchanged home bind. Update `docs/third-party.md` and the storage description in `docs/installation.md`.
-- [ ] 1.4 Check the 0.7.1 seed against `worker/prepare_build.py`, retain the Claude override and update the pinned setup reference in `docs/agents.md`. Verify both architecture checks still pass.
+- [x] 1.1 Add the reviewed 0.7.1 source record from the design, keep BB at 0.52.1 and include the record in the build contexts and release fingerprints. Test that changing this input affects the controller and worker without invalidating unrelated images.
+- [x] 1.2 Use the record in the controller build and `worker/build.sh`. Verify the archive before extraction, check the manifest and expose matching provenance in both images. Add build tests for corrupt input, mismatched version and conflicting provenance.
+- [x] 1.3 Install the locked plugin and dependencies at `/opt/bb-box`, add the node-writable dist tmpfs to Compose and check the effective mounts. Test source protection, missing or shadowing mounts and the unchanged home bind. Update `docs/third-party.md` and the storage description in `docs/installation.md`.
+- [x] 1.4 Check the 0.7.1 seed against `worker/prepare_build.py`, retain the Claude override and update the pinned setup reference in `docs/agents.md`. Verify both architecture checks still pass.
 
 ## 2. Register and verify BB Box
 
-- [ ] 2.1 Replace the Git install path in `scripts/box.py` with fresh-only path registration and bounded startup checks. Test initial configuration, controller-only opt-out, verification-only adoption, missing and incompatible registrations and reuse without a second install.
-- [ ] 2.2 Record the pin and path with the release. Validate the live path, running version and image against the selected release. Cover stale stored versions, disabled plugins and mismatched live versions in plan, status, deployment and recovery tests.
-- [ ] 2.3 Verify optional plugin changes cause no drift or writes while Browser Automation remains required. Update the README and installation examples to describe UI ownership, fresh path registration and the separate conversion needed for Git installs.
+- [x] 2.1 Replace the Git install path in `scripts/box.py` with fresh-only path registration and bounded startup checks. Test initial configuration, controller-only opt-out, verification-only adoption, missing and incompatible registrations and reuse without a second install.
+- [x] 2.2 Record the pin and path with the release. Validate the live path, running version and image against the selected release. Cover stale stored versions, disabled plugins and mismatched live versions in plan, status, deployment and recovery tests.
+- [x] 2.3 Verify optional plugin changes cause no drift or writes while Browser Automation remains required. Update the README and installation examples to describe UI ownership, fresh path registration and the separate conversion needed for Git installs.
 
 ## 3. Coordinate a BB Box upgrade
 
-- [ ] 3.1 Preview an isolated BB Box increase with BB unchanged. Test current versus candidate selection, controller-only pin recording without registration and refusal before build for unmanaged installations, combined upgrades, invalid pins, downgrades, same-version source changes and incompatible releases.
-- [ ] 3.2 Extend the existing upgrade guard across controller replacement, revision-checked `linux-image` update and guarded worker rebuild. Test same-tag image protection, renewed idle and identity checks, target verification before worker mutation and publication only after reconnection and continuity checks.
-- [ ] 3.3 Interrupt before replacement, before and after configuration save and after rebuild. Verify exact-candidate retry reuses original observations, skips completed writes and rebuilds, preserves unrelated fields and refuses unexpected tags or unrelated managed drift.
-- [ ] 3.4 Test recovery from an interrupted ordinary replacement with the exact recorded image running or stopped and both pins unchanged. Verify refusal for unknown images and forward upgrades. Check cleanup and current recovery after publication. Document limits and retry steps in `docs/operations.md`.
+- [x] 3.1 Preview an isolated BB Box increase with BB unchanged. Test current versus candidate selection, controller-only pin recording without registration and refusal before build for unmanaged installations, combined upgrades, invalid pins, downgrades, same-version source changes and incompatible releases.
+- [x] 3.2 Extend the existing upgrade guard across controller replacement, revision-checked `linux-image` update and guarded worker rebuild. Test same-tag image protection, renewed idle and identity checks, target verification before worker mutation and publication only after reconnection and continuity checks.
+- [x] 3.3 Interrupt before replacement, before and after configuration save and after rebuild. Verify exact-candidate retry reuses original observations, skips completed writes and rebuilds, preserves unrelated fields and refuses unexpected tags or unrelated managed drift.
+- [x] 3.4 Test recovery from an interrupted ordinary replacement with the exact recorded image running or stopped and both pins unchanged. Verify refusal for unknown images and forward upgrades. Check cleanup and current recovery after publication. Document limits and retry steps in `docs/operations.md`.
 
 ## 4. Exercise the existing VM suites
 

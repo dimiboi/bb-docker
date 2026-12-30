@@ -7,6 +7,10 @@ RUN cd /opt/bb && npm ci --omit=dev --no-audit --no-fund \
     && mkdir -p /home/node/projects /home/node/.local/bin \
     && chown -R node:node /home/node
 COPY --chmod=755 entrypoint.sh /usr/local/bin/start-bb
+COPY controller/bb-box.json /etc/bb-box/source.json
+RUN --mount=type=bind,source=controller/bundle.sh,target=/tmp/bundle.sh \
+    --mount=type=bind,source=scripts/box_pin.py,target=/tmp/box_pin.py \
+    mkdir -p /opt/bb-box && sh /tmp/bundle.sh
 COPY security/check-worker-home.cjs /etc/bb-box/
 # Only managed browser workers need these exact namespace combinations.
 # Keep the original policy for existing boxes and the development engine.

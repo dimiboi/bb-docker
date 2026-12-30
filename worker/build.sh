@@ -7,20 +7,12 @@ if [[ $# != 1 || -z ${1:-} || $1 == -* ]]; then
     exit 2
 fi
 tag=$1
-box_revision=6f4e3ff86e853e7d385956ea6c1a3bce7885d413
-box_sha256=413ca01ab11441531a4aa094c67eee18e61515ab90017407ffe9e6888a9733be
-
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 context=$scratch/context
 mkdir -p "$context/worker"
-curl --fail --silent --show-error --location --retry 3 \
-    "https://codeload.github.com/ahkohd/bb-box/tar.gz/$box_revision" -o "$scratch/bb-box.tar.gz"
-actual=$(sha256sum "$scratch/bb-box.tar.gz")
-if [[ ${actual%% *} != "$box_sha256" ]]; then
-    echo "BB Box source archive did not match the pinned SHA-256" >&2
-    exit 1
-fi
+pin=$(python3 -I scripts/box_pin.py controller/bb-box.json "$scratch/bb-box.tar.gz")
+read -r box_revision box_version box_sha256 <<<"$pin"
 
 # Keep upstream's context layout and add only the release inputs named here.
 setup=bb-box-$box_revision/setup
@@ -44,4 +36,5 @@ python3 -I worker/prepare_build.py "$context/docker/Dockerfile" "$context/proxmo
     cat worker/Dockerfile
 } >"$context/Dockerfile"
 DOCKER_BUILDKIT=1 docker build --target worker --tag "$tag" \
-    --build-arg "BB_BOX_REVISION=$box_revision" --build-arg "IMAGE_SOURCES_SHA256=$box_sha256" "$context"
+    --build-arg "BB_BOX_REVISION=$box_revision" --build-arg "BB_BOX_VERSION=$box_version" \
+    --build-arg "IMAGE_SOURCES_SHA256=$box_sha256" "$context"
