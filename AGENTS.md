@@ -23,6 +23,8 @@ every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
 link, latest commit and results for Validate, `e2e` and `e2e-full` to a
 human for review. Production deployment is a separate owner operation.
 
+For repeated local VM runs, see [the Lima build cache](docs/vm.md#reuse-a-local-build-cache).
+
 ## Scope and stopping conditions
 
 A question about tests or deployment grants no permission to publish.

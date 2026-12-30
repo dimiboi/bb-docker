@@ -3,12 +3,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
-from vm import check_claude, codex, run, suites
+from vm import cache, check_claude, codex, run, suites
 from vm.fixtures import box_bundles
 
 
@@ -193,6 +194,85 @@ class VMTests(unittest.TestCase):
                 Path(name).write_text("")
         Path("worker/check.sh").unlink()
         self.assertEqual(suites.suites("push", base), both)
+
+    @patch("vm.run.cache.try_clone", return_value=True)
+    def test_ci_and_an_explicit_cold_run_bypass_cache_reuse(self, clone):
+        guest = Mock()
+        for ci, cold in (("true", False), ("false", True)):
+            with self.subTest(ci=ci, cold=cold), patch.dict(os.environ, GITHUB_ACTIONS=ci):
+                self.assertFalse(run.start_disposable(guest, "a" * 40, cold=cold))
+        clone.assert_not_called()
+        with patch.dict(os.environ, GITHUB_ACTIONS="false"):
+            self.assertTrue(run.start_disposable(guest, "a" * 40))
+        clone.assert_called_once_with(run.VM, guest, "a" * 40)
+        self.assertEqual(guest.start.call_count, 3)
+        workflow = (run.HERE.parent / ".github/workflows/e2e.yaml").read_text()
+        self.assertIn('python3 -m vm.run "${{ matrix.suite }}" --cold', workflow)
+
+    def test_cache_clone_uses_a_stopped_sealed_base_and_a_distinct_disk(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        (base.directory / "disk").write_bytes(b"cache-only base")
+        original = cache.seal(base)
+        receipt = run.HOME / cache.RECEIPT
+        receipt.write_text(json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=original)))
+
+        def lima(vm, *args, capture=False):
+            if capture:
+                self.assertEqual((vm.name, args), (cache.BASE, ("list", "--json", cache.BASE)))
+                return json.dumps(dict(name=cache.BASE, status="Stopped"))
+            self.assertEqual(args, ("clone", "-y", "--start=false", "--ssh-port=0", cache.BASE, vm.name))
+            shutil.copytree(base.directory, vm.directory)
+
+        guest = run.VM("bb-e2e-12345678")
+        with patch.object(run.VM, "lima", autospec=True, side_effect=lima) as commands, \
+                patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""):
+            self.assertTrue(cache.try_clone(run.VM, guest, "a" * 40))
+            self.assertEqual(cache.seal(base), original)
+            self.assertFalse(cache.disk_file(base).samefile(cache.disk_file(guest)))
+            with self.assertRaisesRegex(SystemExit, "existing or non-disposable"):
+                cache.try_clone(run.VM, guest, "a" * 40)
+            with self.assertRaisesRegex(SystemExit, "existing or non-disposable"):
+                cache.try_clone(run.VM, self.vm, "a" * 40)
+            other = run.VM("bb-e2e-full-23456789")
+            with patch.object(cache, "fingerprint", return_value="stale"):
+                self.assertFalse(cache.try_clone(run.VM, other, "b" * 40))
+            self.assertEqual(commands.call_count, 2)
+            (base.directory / "disk").write_bytes(b"changed base")
+            self.assertFalse(cache.try_clone(run.VM, other, "a" * 40))
+            self.assertEqual(commands.call_count, 3)
+            self.assertFalse(other.directory.exists())
+
+    def test_cache_rejects_a_running_base_and_a_clone_with_the_same_disk(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        disk = base.directory / "disk"
+        disk.write_bytes(b"cache-only base")
+        (run.HOME / cache.RECEIPT).write_text(
+            json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=cache.seal(base))))
+        guest = run.VM("bb-e2e-12345678")
+        state = "Running"
+
+        def lima(vm, *args, capture=False):
+            if capture:
+                return json.dumps(dict(name=cache.BASE, status=state))
+            self.assertEqual(args[0], "clone")
+            vm.directory.mkdir()
+            shutil.copyfile(self.config, vm.directory / "lima.yaml")
+            os.link(disk, vm.directory / "disk")
+
+        with patch.object(run.VM, "lima", autospec=True, side_effect=lima) as commands, \
+                patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""):
+            self.assertFalse(cache.try_clone(run.VM, guest, "a" * 40))
+            with self.assertRaisesRegex(SystemExit, "unrecognized or running"):
+                cache.delete(base)
+            self.assertEqual(commands.call_count, 2)
+            self.assertFalse(guest.directory.exists())
+            state = "Stopped"
+            with self.assertRaisesRegex(RuntimeError, "independent Lima clone"):
+                cache.try_clone(run.VM, guest, "a" * 40)
 
     def test_native_browser_uses_worker_and_closes_on_failed_snapshot(self):
         calls = []

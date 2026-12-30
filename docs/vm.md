@@ -24,6 +24,14 @@ From the repository root, run `just e2e` for the fast suite. Run `just e2e-full`
 
 **Which code runs?** The local test driver and guest setup scripts come from your checkout. The deployment uses the same Git archive and remote Python program as `just deploy`, taken from the commit at `HEAD` when the test starts. Local edits to the deployment files do not enter that archive. Commit them first. The upgrade and failure fixtures use temporary commits in a throwaway local clone. They leave your branch untouched.
 
+### Reuse a local build cache
+
+From a clean, trusted commit, run `just vm-cache-prepare` once. Allow at least 16 GiB of free host storage for preparation. The command creates `bb-build-cache` from the same Debian template, provisions Docker and warms BuildKit with the committed controller, worker and policy and engine images. Preparation builds images without deploying services. The stopped base has empty controller and engine directories, no enrolled workers, no credentials and no deployment image tags.
+
+Creating the base opts local `just e2e` and `just e2e-full` into reuse. Each runner uses `limactl clone` to create an independent writable guest, then runs the same provisioning, deployment, checks and cleanup. The base stays stopped. BuildKit may reuse unchanged layers, while each suite still builds and verifies its own images. Changed build or provisioning inputs, a missing or changed base, or insufficient space for a clone select a fresh guest. Requests for dependencies of older fixture pins can still require downloads.
+
+Use `python3 -m vm.run e2e --cold` or `python3 -m vm.run e2e-full --cold` to force a fresh guest. GitHub Actions always uses `--cold` for both PR suites. Refresh with `just vm-cache-clean` followed by `just vm-cache-prepare` from the new reviewed commit. `vm-cache-clean` removes only the stopped build cache. Keep the cache for build inputs alone, and use the separate inspection guest for deployments and troubleshooting. See [Lima clone](https://lima-vm.io/docs/reference/limactl_clone/) and [Docker build exporters](https://docs.docker.com/build/exporters/).
+
 ## What the test proves
 
 - The guest installs Docker Engine 29.6.2, Compose 5.1.3 and Buildx 0.33.0. All image builds use Docker’s default build network.

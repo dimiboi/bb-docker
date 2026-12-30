@@ -29,6 +29,14 @@ recover:
 e2e-full:
     python3 -m vm.run e2e-full
 
+# Warm a stopped local Lima base for disposable suites.
+vm-cache-prepare:
+    python3 -m vm.run cache-prepare
+
+# Remove the stopped local Lima build cache.
+vm-cache-clean:
+    python3 -m vm.run cache-clean
+
 # Start or resume the private Debian test guest.
 vm-up:
     python3 -m vm.run up

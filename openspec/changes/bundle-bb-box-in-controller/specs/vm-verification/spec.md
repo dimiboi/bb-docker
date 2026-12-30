@@ -1,5 +1,22 @@
 # Spec Delta
 
+## ADDED Requirements
+
+### Requirement: Local build cache reuse preserves clean guest isolation
+
+Local suites MAY clone an explicitly prepared, stopped Lima base containing only provisioning and build cache from trusted inputs. Each clone SHALL be writable and independent and SHALL pass the same deployment and lifecycle checks as a fresh guest. Reuse MUST preserve the existing guest marker, loopback SSH and mount isolation checks. The base MUST contain no deployed BB state, credentials, worker enrollment or unrelated workloads and MUST remain unchanged during suite runs.
+
+#### Scenario: The local build cache is ready
+
+- **WHEN** the prepared base matches the build inputs and a local suite allows reuse
+- **THEN** it clones the stopped base into a new disposable guest and removes only that guest after the suite
+- **AND** the deployment still builds and verifies its own images and state
+
+#### Scenario: A fresh guest is needed
+
+- **WHEN** the cache is missing or stale, the operator requests a cold run or the suite runs in GitHub Actions
+- **THEN** the suite starts a fresh guest from the normal template without requiring a cache or changing suite coverage
+
 ## MODIFIED Requirements
 
 ### Requirement: Both suites verify the upstream BB Box source

@@ -16,7 +16,7 @@ import time
 
 from scripts.deploy import git, payload
 from scripts import box_pin
-from vm import scenarios
+from vm import cache, scenarios
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home() / ".bb-docker-lima"
@@ -39,11 +39,12 @@ class VM:
         self.name = name
         self.directory = HOME / name
 
-    def lima(self, *args):
+    def lima(self, *args, capture=False):
         env = {k: v for k, v in os.environ.items()
                if k in ("PATH", "HOME", "USER", "TMPDIR", "LANG", "TERM")}
         env["LIMA_HOME"] = str(HOME)
-        subprocess.run(["limactl", *args], env=env, check=True)
+        result = subprocess.run(["limactl", *args], env=env, check=True, capture_output=capture)
+        return result.stdout if capture else None
 
     def owned(self):
         config = self.directory / "lima.yaml"
@@ -550,15 +551,23 @@ def full_upgrade(vm, revision, target, fresh):
         vm.worker_check(upgraded)
 
 
-def e2e(revision, *, full=False):
+def start_disposable(vm, revision, *, cold=False):
+    cloned = not cold and os.getenv("GITHUB_ACTIONS") != "true" and cache.try_clone(VM, vm, revision)
+    vm.start()
+    return cloned
+
+
+def e2e(revision, *, full=False, cold=False):
     mode = "full" if full else "fast"
     prefix = "bb-e2e-full-" if full else "bb-e2e-"
     vm = VM(prefix + secrets.token_hex(4))
-    require(not vm.directory.exists(), "Test VM already exists")
+    require(not vm.directory.exists() and not vm.directory.is_symlink(), "Test VM already exists")
     print(f"Testing {revision} in {vm.name}", flush=True)
     try:
-        vm.start()
+        cloned = start_disposable(vm, revision, cold=cold)
         vm.script("provision", mode)
+        if cloned:
+            vm.script("cache-build", "check")
         if full:
             full_lifecycle(vm, revision)
         else:
@@ -571,11 +580,20 @@ def e2e(revision, *, full=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["up", "down", "destroy", "deploy", "test", "ssh", "e2e", "e2e-full"])
-    action = parser.parse_args().action
+    parser.add_argument("action", choices=["up", "down", "destroy", "deploy", "test", "ssh", "e2e", "e2e-full",
+                                           "cache-prepare", "cache-clean"])
+    parser.add_argument("--cold", action="store_true", help="Start a fresh guest for a disposable suite")
+    args = parser.parse_args()
+    action = args.action
+    if args.cold and action not in ("e2e", "e2e-full"):
+        parser.error("--cold applies only to e2e and e2e-full")
     os.chdir(HERE.parent)
     vm = VM()
-    if action == "up":
+    if action == "cache-prepare":
+        cache.create(VM(cache.BASE), git("rev-parse", "--verify", "HEAD").decode().strip())
+    elif action == "cache-clean":
+        cache.delete(VM(cache.BASE))
+    elif action == "up":
         vm.start()
         vm.script("provision")
     elif action in ("down", "destroy"):
@@ -585,7 +603,7 @@ def main():
     else:
         revision = git("rev-parse", "--verify", "HEAD").decode().strip()
         if action in ("e2e", "e2e-full"):
-            e2e(revision, full=action == "e2e-full")
+            e2e(revision, full=action == "e2e-full", cold=args.cold)
         elif action == "test":
             vm.test(revision)
         else:
