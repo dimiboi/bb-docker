@@ -200,14 +200,55 @@ class VMTests(unittest.TestCase):
         guest = Mock()
         for ci, cold in (("true", False), ("false", True)):
             with self.subTest(ci=ci, cold=cold), patch.dict(os.environ, GITHUB_ACTIONS=ci):
-                self.assertFalse(run.start_disposable(guest, "a" * 40, cold=cold))
+                with run.disposable_guest(guest, "a" * 40, cold=cold) as cloned:
+                    self.assertFalse(cloned)
         clone.assert_not_called()
         with patch.dict(os.environ, GITHUB_ACTIONS="false"):
-            self.assertTrue(run.start_disposable(guest, "a" * 40))
+            with run.disposable_guest(guest, "a" * 40) as cloned:
+                self.assertTrue(cloned)
         clone.assert_called_once_with(run.VM, guest, "a" * 40)
         self.assertEqual(guest.start.call_count, 3)
         workflow = (run.HERE.parent / ".github/workflows/e2e.yaml").read_text()
         self.assertIn('python3 -m vm.run "${{ matrix.suite }}" --cold', workflow)
+
+    def test_cache_preparation_uses_committed_inputs_after_worktree_edits(self):
+        repo = run.HOME / "repo"
+        scripts = repo / "vm"
+        scripts.mkdir(parents=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(repo)
+        inputs = {"debian.yaml": self.config.read_bytes(), "provision.sh": b"echo committed provision",
+                  "cache-build.sh": b"echo committed build check"}
+        for filename, data in inputs.items():
+            (scripts / filename).write_bytes(data)
+        subprocess.run(["git", "init", "-q"], check=True)
+        run.git("add", "vm")
+        run.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Prepare cache")
+        revision = run.git("rev-parse", "HEAD").decode().strip()
+        base = run.VM(cache.BASE)
+
+        def lima(vm, *args, capture=False):
+            if args[0] == "start":
+                for filename in inputs:
+                    (scripts / filename).write_text("mutated during boot")
+                template = Path(args[-1]).read_bytes()
+                self.assertEqual(template, inputs["debian.yaml"])
+                vm.directory.mkdir()
+                (vm.directory / "lima.yaml").write_bytes(template)
+                (vm.directory / "disk").write_bytes(b"cache disk")
+            elif args[0] == "list":
+                return json.dumps(dict(name=cache.BASE, status="Stopped"))
+            else:
+                self.assertEqual(args, ("stop", cache.BASE))
+
+        with patch.object(run, "HERE", scripts), patch.object(run.VM, "lima", lima), \
+                patch.object(run.VM, "ssh") as ssh, patch.object(cache.shutil, "disk_usage", return_value=Mock(
+                    free=32 * cache.GIB)):
+            cache.create(base, revision)
+        self.assertIn(call("sudo bash -s -- full", inputs["provision.sh"]), ssh.call_args_list)
+        self.assertIn(call("bash -s -- check", inputs["cache-build.sh"]), ssh.call_args_list)
+        self.assertEqual(cache.read_receipt(run.HOME / cache.RECEIPT)["inputs"], cache.fingerprint(revision))
 
     def test_cache_clone_uses_a_stopped_sealed_base_and_a_distinct_disk(self):
         base = run.VM(cache.BASE)
@@ -273,6 +314,67 @@ class VMTests(unittest.TestCase):
             state = "Stopped"
             with self.assertRaisesRegex(RuntimeError, "independent Lima clone"):
                 cache.try_clone(run.VM, guest, "a" * 40)
+
+    def test_cache_clone_failure_falls_back_only_after_verified_cleanup(self):
+        base = run.VM(cache.BASE)
+        base.directory.mkdir()
+        shutil.copyfile(self.config, base.directory / "lima.yaml")
+        base_disk = base.directory / "disk"
+        base_disk.write_bytes(b"cache-only base")
+        original = cache.seal(base)
+        (run.HOME / cache.RECEIPT).write_text(json.dumps(dict(base=cache.BASE, inputs="reviewed", seal=original)))
+
+        for index, kind in enumerate(("absent", "independent", "shared disk", "unmarked", "cleanup failed")):
+            token = f"{index:08x}"
+            guest = run.VM("bb-e2e-" + token)
+            actions = []
+
+            def lima(vm, *args, capture=False):
+                if capture:
+                    return json.dumps(dict(name=cache.BASE, status="Stopped"))
+                actions.append(args[0])
+                self.assertEqual(vm.name, guest.name)
+                if args[0] == "clone":
+                    if kind != "absent":
+                        vm.directory.mkdir()
+                        marker = run.MARKER if kind != "unmarked" else "plain: true"
+                        (vm.directory / "lima.yaml").write_text(marker)
+                        disk = vm.directory / "disk"
+                        if kind == "shared disk":
+                            os.link(base_disk, disk)
+                        else:
+                            disk.write_bytes(b"clone disk")
+                    raise subprocess.CalledProcessError(1, ["limactl", *args])
+                if args[0] == "delete":
+                    if kind != "cleanup failed":
+                        shutil.rmtree(vm.directory)
+                elif args[0] == "start":
+                    self.assertFalse(cache.exists(vm.directory))
+                    self.assertEqual(args[-1], str(run.HERE / "debian.yaml"))
+                    vm.directory.mkdir()
+                    (vm.directory / "lima.yaml").write_text(run.MARKER)
+
+            with self.subTest(kind=kind), patch.object(run.VM, "lima", lima), \
+                    patch.object(run.VM, "script") as script, patch.object(run, "lifecycle") as suite, \
+                    patch.object(run.secrets, "token_hex", return_value=token), \
+                    patch.object(cache, "fingerprint", return_value="reviewed"), patch.object(cache, "git", return_value=b""), \
+                    patch.object(cache.shutil, "disk_usage", return_value=Mock(free=32 * cache.GIB)), \
+                    patch.dict(os.environ, GITHUB_ACTIONS="false"):
+                if kind in ("absent", "independent"):
+                    run.e2e("a" * 40)
+                    self.assertEqual(actions, (["clone", "delete"] if kind == "independent" else ["clone"])
+                                     + ["start", "delete"])
+                    script.assert_called_once_with("provision", "fast")
+                    suite.assert_called_once()
+                    self.assertFalse(guest.directory.exists())
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unverified Lima clone|did not remove"):
+                        run.e2e("a" * 40)
+                    self.assertEqual(actions, ["clone", "delete"] if kind == "cleanup failed" else ["clone"])
+                    self.assertTrue(guest.directory.exists())
+                    script.assert_not_called()
+                    suite.assert_not_called()
+                self.assertEqual(cache.seal(base), original)
 
     def test_native_browser_uses_worker_and_closes_on_failed_snapshot(self):
         calls = []

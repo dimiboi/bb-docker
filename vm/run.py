@@ -52,15 +52,16 @@ class VM:
                 and config.is_file() and not config.is_symlink()
                 and MARKER in config.read_text())
 
-    def start(self):
+    def start(self, *, template=None):
         require(not HOME.is_symlink(), "Refusing a symlinked Lima home")
-        if self.directory.exists():
+        if cache.exists(self.directory):
+            require(template is None, "Refusing to start an existing VM with a new template")
             require(self.owned(), "Refusing unrecognized VM")
             self.lima("start", "-y", self.name)
         else:
             # Fit the smaller standard private-repository runner, including QEMU.
             limits = ("--cpus=2", "--memory=6") if os.getenv("GITHUB_ACTIONS") == "true" else ()
-            self.lima("start", "-y", "--name=" + self.name, *limits, str(HERE / "debian.yaml"))
+            self.lima("start", "-y", "--name=" + self.name, *limits, str(template or HERE / "debian.yaml"))
 
     def stop(self, destroy=False):
         require(self.owned(), "Refusing to stop or delete an unrecognized VM")
@@ -84,10 +85,11 @@ class VM:
             raise SystemExit(f"{self.name} command failed ({result.returncode})")
         return result
 
-    def script(self, name, *args):
+    def script(self, name, *args, revision=None):
+        filename = name + ".sh"
+        data = git("show", revision + ":vm/" + filename) if revision else (HERE / filename).read_bytes()
         command = "sudo bash" if name == "provision" else "bash"
-        self.ssh(command + " -s -- " + shlex.join(args),
-                 (HERE / (name + ".sh")).read_bytes())
+        self.ssh(command + " -s -- " + shlex.join(args), data)
 
     def deploy(self, revision, action="deploy", **opts):
         print(f"{action} {revision[:12]} on {self.name}", flush=True)
@@ -551,10 +553,15 @@ def full_upgrade(vm, revision, target, fresh):
         vm.worker_check(upgraded)
 
 
-def start_disposable(vm, revision, *, cold=False):
+@contextmanager
+def disposable_guest(vm, revision, *, cold=False):
     cloned = not cold and os.getenv("GITHUB_ACTIONS") != "true" and cache.try_clone(VM, vm, revision)
-    vm.start()
-    return cloned
+    try:
+        vm.start()
+        yield cloned
+    finally:
+        if vm.owned():
+            vm.stop(destroy=True)
 
 
 def e2e(revision, *, full=False, cold=False):
@@ -563,8 +570,7 @@ def e2e(revision, *, full=False, cold=False):
     vm = VM(prefix + secrets.token_hex(4))
     require(not vm.directory.exists() and not vm.directory.is_symlink(), "Test VM already exists")
     print(f"Testing {revision} in {vm.name}", flush=True)
-    try:
-        cloned = start_disposable(vm, revision, cold=cold)
+    with disposable_guest(vm, revision, cold=cold) as cloned:
         vm.script("provision", mode)
         if cloned:
             vm.script("cache-build", "check")
@@ -572,9 +578,6 @@ def e2e(revision, *, full=False, cold=False):
             full_lifecycle(vm, revision)
         else:
             lifecycle(vm, revision)
-    finally:
-        if vm.owned():
-            vm.stop(destroy=True)
     print(f"{mode} guest checks passed", flush=True)
 
 

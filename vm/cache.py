@@ -4,9 +4,11 @@ import fcntl
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from scripts.deploy import git, release
 
@@ -94,13 +96,16 @@ def create(vm, revision):
             json.dump(dict(base=BASE), stream)
         try:
             print(f"Preparing Lima build cache from {revision}", flush=True)
-            vm.start()
-            vm.script("provision", "full")
+            with tempfile.TemporaryDirectory(prefix="bb-lima-template-") as scratch:
+                template = Path(scratch) / "debian.yaml"
+                template.write_bytes(git("show", revision + ":vm/debian.yaml"))
+                vm.start(template=template)
+            vm.script("provision", "full", revision=revision)
             vm.ssh("umask 077 && mkdir /srv/bb/cache-source && tar -xf - -C /srv/bb/cache-source",
                    release(revision))
             vm.ssh("cd /srv/bb/cache-source && bash vm/cache-build.sh")
             vm.ssh("rm -rf /srv/bb/cache-source")
-            vm.script("cache-build", "check")
+            vm.script("cache-build", "check", revision=revision)
             vm.stop()
             if not stopped(vm):
                 raise RuntimeError("Lima base did not stop cleanly")
@@ -121,6 +126,16 @@ def delete(vm):
             raise SystemExit("Refusing to delete an unrecognized or running Lima base")
         vm.stop(destroy=True)
         receipt.unlink()
+
+
+def independent_clone(base, guest, original):
+    try:
+        if not guest.owned():
+            return False
+        disk = disk_file(guest)
+        return disk.stat().st_nlink == 1 and not disk.samefile(disk_file(base)) and seal(base) == original
+    except (OSError, RuntimeError):
+        return False
 
 
 def try_clone(factory, guest, revision):
@@ -148,8 +163,18 @@ def try_clone(factory, guest, revision):
         if shutil.disk_usage(home).free < disk.st_blocks * 512 + 4 * GIB:
             print("Insufficient free space to allow for a Lima clone. Starting a fresh guest.", flush=True)
             return False
-        guest.lima("clone", "-y", "--start=false", "--ssh-port=0", BASE, guest.name)
-        if not guest.owned() or disk_file(guest).samefile(disk_file(base)) or seal(base) != record["seal"]:
+        try:
+            guest.lima("clone", "-y", "--start=false", "--ssh-port=0", BASE, guest.name)
+        except subprocess.CalledProcessError as error:
+            if exists(guest.directory):
+                if not independent_clone(base, guest, record["seal"]):
+                    raise RuntimeError(f"Refusing to remove an unverified Lima clone: {guest.name}") from error
+                guest.stop(destroy=True)
+                if exists(guest.directory):
+                    raise RuntimeError(f"Lima did not remove the failed clone: {guest.name}") from error
+            print(f"Lima clone failed ({error.returncode}). Starting a fresh guest.", flush=True)
+            return False
+        if not independent_clone(base, guest, record["seal"]):
             raise RuntimeError("Could not verify the independent Lima clone")
     print(f"Using stopped Lima build cache {BASE} for {guest.name}", flush=True)
     return True

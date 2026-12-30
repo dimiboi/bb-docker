@@ -4,7 +4,7 @@
 
 ### Requirement: Local build cache reuse preserves clean guest isolation
 
-Local suites MAY clone an explicitly prepared, stopped Lima base containing only provisioning and build cache from trusted inputs. Each clone SHALL be writable and independent and SHALL pass the same deployment and lifecycle checks as a fresh guest. Reuse MUST preserve the existing guest marker, loopback SSH and mount isolation checks. The base MUST contain no deployed BB state, credentials, worker enrollment or unrelated workloads and MUST remain unchanged during suite runs.
+Local suites MAY clone an explicitly prepared, stopped Lima base containing only provisioning and build cache from a trusted commit. Preparation SHALL use the template, scripts and build inputs from that commit. Each clone SHALL be writable and independent and SHALL pass the same deployment and lifecycle checks as a fresh guest. Reuse MUST preserve the existing guest marker, loopback SSH and mount isolation checks. The base MUST contain no deployed BB state, credentials, worker enrollment or unrelated workloads and MUST remain unchanged during suite runs.
 
 #### Scenario: The local build cache is ready
 
@@ -16,6 +16,12 @@ Local suites MAY clone an explicitly prepared, stopped Lima base containing only
 
 - **WHEN** the cache is missing or stale, the operator requests a cold run or the suite runs in GitHub Actions
 - **THEN** the suite starts a fresh guest from the normal template without requiring a cache or changing suite coverage
+
+#### Scenario: The clone command fails
+
+- **WHEN** cloning fails during a local suite
+- **THEN** the suite starts a fresh guest if the destination is absent or the verified independent partial clone can be removed safely
+- **AND** the suite stops for inspection if the partial destination cannot be verified or removed
 
 ## MODIFIED Requirements
 
