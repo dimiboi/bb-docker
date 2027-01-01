@@ -33,6 +33,8 @@ Node 26 uses an image-owned npmrc that keeps the global prefix at `/home/box/.np
 
 Sign in interactively as `box` using each provider you intend to use. Examples include `codex login --device-auth` when enabled for the account, `claude` followed by `/login`, and `pi` followed by `/login`. For GitHub use `gh auth login` and choose the narrowest account permissions that support the job. Keep secrets out of images, Compose, prompts and shell history.
 
+BB's GitHub plugin runs in the controller, not on the worker. Deployment copies the worker's `gh` login file to the controller, so one `gh auth login` on the worker serves both, and it reloads the plugin after a change. Install and enable the plugin in BB yourself, and list the repositories it should watch in its Extra repositories setting. Deployment does not validate the token against GitHub, so the plugin reports its own status. See [the controller login lines](operations.md#github-login-on-the-controller) for what `just status` prints.
+
 ## OpenSpec and Chrome
 
 The managed image provides OpenSpec 2.3.0 at `/usr/local/bin/openspec`. The build generates ten skills under `/usr/local/share/openspec/skills`. Startup links missing entries into `~/.agents/skills` and `~/.claude/skills` as `box`. Existing personal skills take precedence.

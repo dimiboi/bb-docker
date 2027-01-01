@@ -1,0 +1,14 @@
+#!/bin/sh
+# Replace the mirrored GitHub CLI login file from standard input, atomically.
+# Run as the controller user. Never print the content.
+set -eu
+
+directory=$HOME/.config/gh
+umask 077
+mkdir -p "$directory"
+chmod 0700 "$directory"
+temporary=$(mktemp "$directory/.hosts.yml.XXXXXX")
+trap 'rm -f "$temporary"' EXIT
+cat >"$temporary"
+chmod 0600 "$temporary"
+mv -f "$temporary" "$directory/hosts.yml"

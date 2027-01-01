@@ -142,6 +142,8 @@ flowchart TB
 
 Both paths let commands act with the account's permissions. Use a narrowly scoped login. For the strict option, deny `hosts.yml` to Codex as described in the [Codex settings](agents.md#codex) and let Codex hand GitHub work to a Claude child thread. Codex's experimental credential broker was tested and rejected. Keep the development Docker key separate from untrusted work. Neither policy protects it from every process on the worker.
 
+Deployment also copies the worker's whole `hosts.yml` to the controller's data directory (`/home/node/.config/gh/hosts.yml`, mode 0600), so BB's GitHub plugin can use it. The copy holds the token of every host and account known to the worker's `gh`, not only `github.com`. Anyone who can read controller data or run commands in the `bb` container can read it, and the controller administrators already control the host. Backups of controller data contain it. Sign out on the worker and redeploy to remove the copy.
+
 Keep server data, CA keys, provider logins, environment dumps, machine snapshots and configuration backups private. Use a separate deployment copy. If a secret reaches a repository, revoke or rotate it before handling repository history.
 
 ## Known gaps

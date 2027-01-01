@@ -29,7 +29,7 @@ class ClientTests(unittest.TestCase):
             shutil.copy(ROOT / ".gitignore", root)
             shutil.copy(ROOT / "scripts/ssh.py", root / "scripts")
             (root / "scripts/lifecycle.py").write_text("journal")
-            for name in ("continuity", "sample", "box_pin", "controller"):
+            for name in ("continuity", "sample", "box_pin", "controller", "github_login"):
                 (root / f"scripts/{name}.py").write_text(name)
             box = "BOX = True\n"
             (root / "scripts/box.py").write_text(box)
@@ -38,7 +38,7 @@ class ClientTests(unittest.TestCase):
             (root / "worker/codex_guard.py").write_text("guard")
             program = {"__main__.py": host_program, "scripts/box.py": box, "scripts/lifecycle.py": "journal",
                        "scripts/sample.py": "sample", "scripts/continuity.py": "continuity", "scripts/box_pin.py": "box_pin",
-                       "scripts/controller.py": "controller",
+                       "scripts/controller.py": "controller", "scripts/github_login.py": "github_login",
                        "worker/codex_guard.py": "guard", "scripts/__init__.py": "", "worker/__init__.py": ""}
             (root / "scripts/host.py").write_text(host_program)
             (root / ".deploy.env").write_text("DEPLOY_HOST=test-host\nDEPLOY_ROOT=/srv/bb\n")

@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 
-from scripts import box as managed_box, box_pin, continuity, controller as required_controller, lifecycle
+from scripts import box as managed_box, box_pin, continuity, controller as required_controller, github_login, lifecycle
 from worker import codex_guard
 
 NAMES = {"bb-security": "bb-security", "setup": "bb-setup", "bb": "bb",
@@ -1127,6 +1127,12 @@ def deploy(root, action, sha, tmp):
         check_state(items, root, src, model, adoption)
 
     verify_mounts(live, not old)
+
+    def controller_sync(apply=True):
+        # Copy the worker's gh login file to the running controller, so BB's
+        # GitHub plugin shares it. Only after bb runs and its CLI answered.
+        github_login.report(github_login.controller_login(worker, apply))
+
     if not fresh and not offline:
         check_auth()
         check_box_image(previous_pin if on_source else pin)
@@ -1207,6 +1213,7 @@ def deploy(root, action, sha, tmp):
     if status:
         require(not changed, "Service drift: " + ", ".join(changed))
         verify(worker, engine)
+        controller_sync(False)
         if managed:
             print("BB Box", pin["version"], pin["commit"], "worker", state["image"])
             print("Provider inventory:", *(f"{tool}={provider_version(worker, tool)}"
@@ -1221,6 +1228,7 @@ def deploy(root, action, sha, tmp):
     if (changed or (managed or controller_changed) and action != "plan") and not fresh and not offline:
         idle()
     if action == "plan":
+        controller_sync(False)
         return
 
     build_pending = bool(managed and not state["image"])
@@ -1237,6 +1245,7 @@ def deploy(root, action, sha, tmp):
     if not needs_mutation and not journal.data.get("candidate"):
         if managed:
             check_codex(codex, worker, box, final=True)
+        controller_sync()
         verify(worker, engine and (not selected or managed_engine))
         journal.retire(current, old, docker, files)
         return
@@ -1533,6 +1542,7 @@ def deploy(root, action, sha, tmp):
             controller.converge(src, machine_id=state["machine"], apply=True)
         controller.converge(src, machine_id=state["machine"], status=True)
         check_codex(codex, worker, box, final=True)
+    controller_sync()
     verify(worker, engine and (not selected or managed_engine))
     if not managed:
         apply_browser()
