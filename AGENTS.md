@@ -23,6 +23,12 @@ every PR. Do not skip CI. Fix failures on the PR branch and hand the PR
 link, latest commit and results for Validate, `e2e` and `e2e-full` to a
 human for review. Production deployment is a separate owner operation.
 
+Publish a draft PR early and let CI run the VM suites. Do not run
+`just e2e` or `just e2e-full` locally as a gate before pushing. CI is
+faster, runs on the reference platform and is required anyway. Use a local
+VM only to reproduce a specific CI failure, with `just vm-up` and
+`just vm-test`.
+
 For repeated local VM runs, see [the Lima build cache](docs/vm.md#reuse-a-local-build-cache).
 
 ## Scope and stopping conditions
