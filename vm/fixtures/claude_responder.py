@@ -4,13 +4,16 @@ import json
 import re
 
 
-TOOL_IDS = {phase: "toolu_" + phase for phase in ("ordinary", "blocked", "resumed")}
+TOOL_IDS = {phase: "toolu_" + phase for phase in ("ordinary", "blocked", "resumed", "github")}
 BLOCKED = re.compile(r"blocked-thr_[a-zA-Z0-9_-]+")
 VERIFIED = re.compile(r"verified-thr_[a-zA-Z0-9_-]+")
 PROBE_FAILURES = {"missing-relay", "wrong-thread", "readable-canary"}
+GITHUB_FAILURES = {"wrong-thread", "no-fixture", "gh-token", "git-credential", "ls-remote", "push",
+                   "discovery", "network"}
 PHASE_FAILURES = {"ordinary": {"missing-engine", "missing-engine-tls"}, "blocked": {"unexpected-push"},
-                  "resumed": set()}
+                  "resumed": set(), "github": GITHUB_FAILURES}
 TOOL_COMMAND = "bb status --json | python3 -I /home/box/claude-check/claude_probe.py "
+GITHUB_COMMAND = "python3 -I /home/box/claude-check/claude_github.py "
 
 
 def blocks(content):
@@ -49,7 +52,7 @@ def prompts(messages):
         if any(block.get("type") == "tool_result" for block in blocks(message["content"])):
             continue
         for text in texts(message["content"]):
-            if text in ("fixture-ordinary", "fixture-blocked", "fixture-resumed"):
+            if text in ("fixture-ordinary", "fixture-blocked", "fixture-resumed", "fixture-github"):
                 yield index, text.removeprefix("fixture-"), None
             elif goal := blocked_goal(text):
                 yield index, "blocked", goal
@@ -197,7 +200,8 @@ class Handler(BaseHTTPRequestHandler):
             _, observed_blocker = self.server.observation
             kind, value = reply(messages, observed_blocker)
             if kind == "tool_use":
-                return encode_events(model, tool_id=TOOL_IDS[value], command=TOOL_COMMAND + value)
+                command = (GITHUB_COMMAND if value == "github" else TOOL_COMMAND) + value
+                return encode_events(model, tool_id=TOOL_IDS[value], command=command)
             if BLOCKED.fullmatch(value):
                 _, _, goal = list(prompts(messages))[-1]
                 self.server.observation = (goal, value)

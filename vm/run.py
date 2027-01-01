@@ -16,7 +16,7 @@ import time
 
 from scripts.deploy import git, payload
 from scripts import box_pin
-from vm import cache, scenarios
+from vm import cache, github_suite, scenarios
 
 HERE = Path(__file__).resolve().parent
 HOME = Path.home() / ".bb-docker-lima"
@@ -134,6 +134,10 @@ class VM:
         if ordinary_only:
             args.append("ordinary")
         self.ssh(shlex.join(args))
+
+    def claude_github(self, revision, token_digest):
+        self.ssh(shlex.join(["python3", "-I", f"{ROOT}/releases/{revision}/vm/check_claude.py",
+                             self.worker(), self.connected_machine(), "github", token_digest]))
 
     def machine_url(self):
         value = self.ssh("docker exec bb bb settings show --json", capture=True)
@@ -480,6 +484,8 @@ def full_upgrade(vm, revision, target, fresh):
     vm.deploy(target, "recover")
     scenarios.stable(vm, target)
     require(worker_state(vm) == current, "Recovery changed the upgraded worker")
+    login = github_suite.github_checks(vm, target)
+    require(worker_state(vm) == current, "The GitHub login checks changed the worker")
     revision, base, before = target, current, vm.ids()
 
     def drift(active):
@@ -537,6 +543,7 @@ def full_upgrade(vm, revision, target, fresh):
         drift(running)
         vm.deploy(upgraded, "recover")
         current_release(vm, upgraded)
+        login.survives(upgraded)
         require(vm.machine_url() == MACHINE_URL, "Recovery did not restore current settings")
         require(worker_state(vm) == running, "Recovery changed the active worker")
         vm.deploy(upgraded, "status")
@@ -547,10 +554,11 @@ def full_upgrade(vm, revision, target, fresh):
         vm.script("check", "persist")
         vm.worker_check(upgraded)
         cold_boot(vm, vm.ids(), restored)
-        vm.deploy(upgraded, "status")
+        login.survives(upgraded)
         vm.script("check", "persist")
         vm.script("check")
         vm.worker_check(upgraded)
+        login.finish(upgraded)
 
 
 @contextmanager

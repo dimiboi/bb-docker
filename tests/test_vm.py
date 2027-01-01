@@ -3,14 +3,16 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
-from vm import cache, check_claude, codex, run, suites
-from vm.fixtures import box_bundles
+from scripts import github_login
+from vm import cache, check_claude, codex, github_suite, run, suites
+from vm.fixtures import box_bundles, claude_github, claude_responder
 
 
 class BoxServerProbeTests(unittest.TestCase):
@@ -628,3 +630,276 @@ class VMTests(unittest.TestCase):
         self.assertEqual(result.returncode, 11)
         self.assertNotIn("synthetic contents", result.stdout + result.stderr)
         self.assertNotIn("policy-enforced", result.stdout)
+
+
+def done(code=0, out="", err=""):
+    as_bytes = lambda value: value.encode() if isinstance(value, str) else value
+    return subprocess.CompletedProcess([], code, as_bytes(out), as_bytes(err))
+
+
+def text(value):
+    return {"type": "text", "text": value}
+
+
+class GithubProbeTests(unittest.TestCase):
+    """The probe that runs in Claude's sandbox, with a fake subprocess and a synthetic login."""
+    TOKEN = b"gho_synthetic-probe-" + b"a" * 20
+    DIGEST = claude_github.digest(TOKEN)
+
+    def fake(self, *, token=None, password=None, listed=0, push=(1, b"remote: Invalid username or token."),
+             view=(1, b"HTTP 401: Bad credentials (https://api.github.com/graphql)")):
+        token, password = token or self.TOKEN, password or self.TOKEN
+
+        def run_command(*args, cwd=None, data=None):
+            if args[:3] == ("gh", "auth", "token"):
+                return done(0, token + b"\n")
+            if args[:3] == ("git", "credential", "fill"):
+                return done(0, b"protocol=https\nhost=github.com\nusername=x-access-token\npassword=" + password + b"\n")
+            if args[:2] == ("git", "ls-remote"):
+                return done(listed, b"", b"fatal: unable to access" if listed else b"")
+            if "push" in args:
+                return done(push[0], b"", push[1])
+            if args[:3] == ("gh", "repo", "view"):
+                return done(view[0], b"", view[1])
+            return done()
+        return run_command
+
+    def probe(self, **options):
+        with patch.object(claude_github, "run", self.fake(**options)):
+            return claude_github.credential(self.DIGEST) or claude_github.remote() or claude_github.push_and_discovery()
+
+    def test_a_worker_login_that_reaches_github_passes(self):
+        self.assertIsNone(self.probe())
+
+    def test_a_placeholder_token_fails_both_digest_checks(self):
+        self.assertEqual(self.probe(token=b"placeholder"), "gh-token")
+        self.assertEqual(self.probe(password=b"placeholder"), "git-credential")
+
+    def test_each_failure_is_one_word_and_no_token_reaches_the_output(self):
+        cases = [(dict(listed=128), "ls-remote"),
+                 (dict(push=(0, b"")), "push"),
+                 (dict(push=(1, b"remote: Repository not found.")), "push"),
+                 (dict(view=(0, b"")), "discovery"),
+                 (dict(view=(1, b"none of the git remotes point to a known GitHub host")), "discovery"),
+                 (dict(view=(1, b"HTTP 500")), "discovery"),
+                 (dict(push=(128, b"Could not resolve host: github.com")), "network")]
+        for options, word in cases:
+            with self.subTest(word=word, options=options):
+                self.assertEqual(self.probe(**options), word)
+
+    def test_main_prints_only_a_reason_word_or_the_verified_marker(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, BB_THREAD_ID="thr_probe"), \
+                patch.object(claude_github, "EXPECTED", Path(directory) / "github-digest"), \
+                patch.object(claude_github, "run", self.fake()):
+            claude_github.EXPECTED.write_text(self.DIGEST + "\n")
+            self.assertEqual(claude_github.main(), "verified-thr_probe")
+            claude_github.EXPECTED.write_text("0" * 64)
+            self.assertEqual(claude_github.main(), "gh-token")
+            claude_github.EXPECTED.unlink()
+            self.assertEqual(claude_github.main(), "no-fixture")
+        with patch.dict(os.environ, BB_THREAD_ID="nope"):
+            self.assertEqual(claude_github.main(), "wrong-thread")
+
+
+class GithubResponderTests(unittest.TestCase):
+    def test_the_github_phase_runs_its_probe_once_and_reports_its_result(self):
+        prompt = [{"role": "user", "content": [text("fixture-github")]}]
+        self.assertEqual(claude_responder.reply(prompt), ("tool_use", "github"))
+        result = {"type": "tool_result", "tool_use_id": "toolu_github", "content": "verified-thr_test"}
+        for value in ("verified-thr_test", *sorted(claude_responder.GITHUB_FAILURES)):
+            answered = prompt + [{"role": "user", "content": [dict(result, content=value)]}]
+            self.assertEqual(claude_responder.reply(answered), ("text", value), value)
+        unknown = prompt + [{"role": "user", "content": [dict(result, content="gho_leaked")]}]
+        self.assertEqual(claude_responder.reply(unknown), ("text", "tool-failed"))
+
+    def test_the_command_is_the_github_probe_and_the_checker_knows_its_reasons(self):
+        self.assertTrue(claude_responder.GITHUB_COMMAND.endswith("/claude_github.py "))
+        self.assertIn("claude_probe.py", claude_responder.TOOL_COMMAND)
+        source = Path(check_claude.__file__).read_text()
+        for reason in claude_responder.GITHUB_FAILURES - {"wrong-thread"}:
+            self.assertIn(f'"{reason}"', source)
+
+
+class GithubClaudeModeTests(unittest.TestCase):
+    worker = "b" * 64
+
+    def setUp(self):
+        self.commands = []
+        self.enterContext(patch.object(Path, "read_text", return_value="bb-docker-test-v1"))
+        self.enterContext(patch.object(check_claude, "command", side_effect=self.execute))
+        self.turn = self.enterContext(patch.object(check_claude, "turn", return_value=("thread", "session", 1)))
+
+    def execute(self, *args, data=None):
+        self.commands.append((args, data))
+        if args[-1] == "/etc/bb-sandbox-canary":
+            return b"synthetic"
+        if args[-1] == "/etc/claude-code/managed-settings.json":
+            return b"{}"
+        if args[-1].endswith("/checks"):
+            return b"0"
+        if args[5:7] == ("project", "create"):
+            return b'{"id":"proj_fixture"}'
+        return b""
+
+    def test_the_mode_needs_a_digest_and_runs_one_github_turn_without_the_engine(self):
+        with self.assertRaisesRegex(SystemExit, "SHA-256 digest"):
+            check_claude.main(self.worker, "machine", "github", "not-a-digest")
+        digest = "a" * 64
+        check_claude.main(self.worker, "machine", "github", digest)
+        self.turn.assert_called_once_with("proj_fixture", "github")
+        flat = [" ".join(args) for args, _ in self.commands]
+        self.assertFalse([c for c in flat if "bb-engine" in c or "context" in c])
+        self.assertIn(("docker", "exec", "-i", "-u", "box", self.worker, "sh", "-c", 'cat > "$1"', "sh",
+                       check_claude.PROJECT + "/github-digest"), [args for args, data in self.commands if data == digest.encode()])
+        self.assertTrue([1 for args, _ in self.commands if args[-1].endswith("claude_github.py") or "claude_github.py" in args[-1]])
+        self.assertTrue(any("rm" in args and args[-1] == check_claude.PROJECT for args, _ in self.commands))
+
+
+class FakeGuest:
+    """Just enough of the guest to exercise the suite: a worker login, a controller copy and a plugin."""
+
+    def __init__(self, *, leak=False, stale=False, rewrites=False, plugin="ok"):
+        self.events = []
+        self.argv = []      # every command line the suite issued
+        self.worker_login = self.controller_login = None
+        self.leak, self.stale, self.rewrites, self.plugin = leak, stale, rewrites, plugin
+        self.stamp_number = 5
+        self.claude = []
+
+    def worker(self):
+        return "w" * 64
+
+    def deploy(self, revision, action="deploy", **options):
+        self.events.append(("deploy", action))
+        self.argv.append(f"deploy {action} {revision}")
+        if action == "deploy":
+            if not (self.stale and self.controller_login):
+                self.controller_login = self.worker_login
+            if self.rewrites:
+                self.stamp_number += 1
+        state = ("missing login" if self.worker_login is None
+                 else "match" if self.controller_login == self.worker_login else "differs")
+        out = f"controller login: {state}\n" + (f"debug {self.worker_login}\n" if self.leak else "")
+        return done(0, out)
+
+    def claude_github(self, revision, token_digest):
+        self.events.append(("claude", token_digest))
+        self.argv.append(f"claude {revision} {token_digest}")
+        self.claude.append(token_digest)
+
+    def ssh(self, command, data=b"", *, capture=False, check=True, interactive=False):
+        self.argv.append(command)
+        if "hosts.yml" in command and "cat >" in command:
+            self.worker_login = re.search(r"oauth_token: (\S+)", data.decode())[1]
+            self.events.append(("sign-in", ""))
+        elif "rm -f" in command and "hosts.yml" in command:
+            self.worker_login = None
+            self.events.append(("sign-out", ""))
+        elif "gh auth token" in command:
+            login = self.worker_login if "-u box" in command else self.controller_login
+            if login is None:
+                return done(1, "", "no oauth token found for github.com\n")
+            return done(0, login + "\n")
+        elif "gh --version" in command:
+            return done(0, "gh version 2.106.1 (2026-01-01)\nhttps://github.com/cli/cli\n")
+        elif "stat -c" in command:
+            return done(0, "missing\n" if self.controller_login is None
+                        else f"{self.stamp_number} 7 {github_suite.digest(self.controller_login)}  -\n")
+        elif command.startswith("docker logs"):
+            return done(0, "")
+        elif "plugin search" in command:
+            return done(0, json.dumps([{"pluginId": "github"}]))
+        elif "plugin list" in command:
+            detail = "GitHub CLI not found" if self.plugin == "missing" else None
+            return done(0, json.dumps({"plugins": [{"id": "github", "status": "running", "statusDetail": detail}]}))
+        return done()
+
+
+REVISION = "a" * 40
+
+
+class GithubSuiteTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(github_suite.time, "sleep"))
+        self.issued = []
+
+        def issue():
+            login = "gho_vmsynthetic" + str(len(self.issued)).rjust(32, "0")
+            self.issued.append(login)
+            return login
+        self.enterContext(patch.object(github_suite, "synthetic_login", issue))
+
+    def suite(self, **options):
+        self.guest = FakeGuest(**options)
+        return github_suite.GithubChecks(self.guest, REVISION)
+
+    def test_a_full_pass_runs_in_order_and_tests_the_sandbox_with_the_first_login(self):
+        checks = self.suite()
+        checks.run()
+        events = self.guest.events
+        self.assertEqual(events[0], ("deploy", "status"))  # signed out first
+        self.assertLess(events.index(("sign-in", "")), events.index(("deploy", "deploy")))
+        self.assertEqual(self.guest.claude, [github_suite.digest(self.issued[0])])
+        # The sandbox check follows the repeat deployment and precedes the rotation.
+        deploys = [i for i, e in enumerate(events) if e == ("deploy", "deploy")]
+        claude = events.index(("claude", github_suite.digest(self.issued[0])))
+        self.assertLess(deploys[1], claude)
+        self.assertLess(claude, deploys[2])
+        self.assertEqual(len(self.issued), 3)
+        self.assertEqual(events.count(("sign-out", "")), 1)
+
+    def test_finish_removes_the_login_and_the_controller_copy(self):
+        checks = self.suite()
+        checks.run()
+        checks.survives(REVISION)
+        checks.finish(REVISION)
+        self.assertIsNone(self.guest.worker_login)
+        self.assertIsNone(self.guest.controller_login)
+        self.assertEqual(self.guest.events[-2:], [("sign-out", ""), ("deploy", "deploy")])
+
+    def test_logins_only_travel_on_stdin_and_never_on_a_command_line(self):
+        checks = self.suite()
+        checks.run()
+        self.assertEqual(len(self.issued), 3)
+        for login in self.issued:
+            self.assertFalse([a for a in self.guest.argv if login in a], "A synthetic login reached a command line")
+        self.assertRegex(github_suite.secrets.token_hex(16), "[0-9a-f]{32}")
+
+    def test_a_login_in_deployment_output_fails_the_suite(self):
+        with self.assertRaisesRegex(SystemExit, "reached deployment output or a log"):
+            self.suite(leak=True).run()
+
+    def test_a_controller_that_keeps_the_old_login_fails_the_suite(self):
+        with self.assertRaises(SystemExit):
+            self.suite(stale=True).run()
+
+    def test_a_repeat_deployment_that_rewrites_the_controller_file_fails(self):
+        with self.assertRaisesRegex(SystemExit, "repeat deployment rewrote"):
+            self.suite(rewrites=True).run()
+
+    def test_the_plugin_must_not_report_the_cli_missing(self):
+        with self.assertRaisesRegex(SystemExit, "still reports the GitHub CLI as missing"):
+            self.suite(plugin="missing").run()
+
+    def test_survival_needs_an_unchanged_controller_file(self):
+        checks = self.suite()
+        checks.run()
+        checks.survives(REVISION)
+        self.guest.stamp_number += 1  # something wrote the file again
+        with self.assertRaisesRegex(SystemExit, "login file was rewritten"):
+            checks.survives(REVISION)
+
+    def test_the_sign_out_message_matches_the_deployer(self):
+        self.assertEqual(github_login.SIGNED_OUT, "no oauth token found")
+
+
+class GithubWiringTests(unittest.TestCase):
+    def test_the_full_suite_runs_the_checks_and_survives_recovery_and_cold_boot(self):
+        source = (run.HERE / "run.py").read_text()
+        self.assertEqual(source.count("github_suite.github_checks("), 1)
+        self.assertEqual(source.count("login.survives(upgraded)"), 2)
+        self.assertEqual(source.count("login.finish(upgraded)"), 1)
+        self.assertLess(source.index("github_suite.github_checks("), source.index("login.survives(upgraded)"))
+        self.assertLess(source.rindex("login.survives(upgraded)"), source.index("login.finish(upgraded)"))
+        fast = source[source.index("def lifecycle("):source.index("class WorkerState")]
+        self.assertNotIn("github_suite", fast)
