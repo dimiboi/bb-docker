@@ -41,7 +41,7 @@ The controller image SHALL include a pinned GitHub CLI able to read the worker's
 
 - **WHEN** deployment finishes with a worker login
 - **THEN** the controller's GitHub CLI SHALL report the same token for `github.com` as the worker's
-- **AND** the GitHub plugin SHALL find the CLI installed and signed in
+- **AND** the GitHub plugin SHALL find the GitHub CLI installed with the worker's login file
 
 #### Scenario: The worker login changes or disappears
 

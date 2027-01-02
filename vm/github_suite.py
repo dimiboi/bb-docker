@@ -135,7 +135,7 @@ class GithubChecks:
         self.sign_in(second)
         self.report(self.deploy(), "match")
         self.shared_login()
-        self.check_plugin()  # the deployment reloaded it
+        self.check_plugin()  # only that the CLI is found. The offline tests cover the reload
 
         self.sign_out()
         self.report(self.deploy(), "missing login")

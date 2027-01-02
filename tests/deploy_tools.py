@@ -196,11 +196,14 @@ def fake_command(executable, args):
         if hosts is None:  # the file is missing
             sys.exit(1)
         sys.stdout.write(hosts)
-    elif args == ["exec", "-u", "node", "bb", "sha256sum", CONTROLLER_HOSTS]:
-        if state.get("controller_hosts") is None:
-            sys.stderr.write("No such file or directory\n")
+    elif args[:6] == ["exec", "-u", "node", "bb", "sh", "-c"] and args[-1] == CONTROLLER_HOSTS:
+        if state.get("controller_read_fails"):
+            sys.stderr.write("Error response from daemon: container is restarting\n")
             sys.exit(1)
-        print(sha256(bytes.fromhex(state["controller_hosts"])).hexdigest(), CONTROLLER_HOSTS)
+        if state.get("controller_hosts") is None:
+            print("absent")
+        else:
+            print(sha256(bytes.fromhex(state["controller_hosts"])).hexdigest(), CONTROLLER_HOSTS)
     elif args == ["exec", "-i", "-u", "node", "bb", "/usr/local/bin/write-gh-hosts"]:
         data = sys.stdin.buffer.read()
         if state.get("controller_write_fails"):

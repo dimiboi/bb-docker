@@ -484,6 +484,19 @@ class ControllerLoginTests(LoginFixture):
         self.run_action("deploy")
         self.assertEqual(self.hosts(), self.worker_hosts(LOGIN_ONE))
 
+    def test_a_failed_controller_read_is_unknown_in_every_action_and_changes_nothing(self):
+        self.settled()
+        for gh in ({"token": LOGIN_TWO}, {"signed_out": True}):
+            self.update(gh=gh, controller_read_fails=True)
+            before, start = self.state(), len(self.calls())
+            for action in ("plan", "status", "deploy"):
+                with self.subTest(gh=gh, action=action):
+                    self.assertIn("controller login: unknown", self.run_action(action))
+            self.assertEqual(self.mirror_calls(self.calls()[start:]), [])
+            self.assertEqual(self.hosts(), self.worker_hosts(LOGIN_ONE))
+            self.assertEqual({k: v for k, v in self.state().items() if k not in ("actions",)},
+                             {k: v for k, v in before.items() if k not in ("actions",)})
+
     def test_plan_and_status_compare_without_writing(self):
         self.settled()
         self.update(gh={"token": LOGIN_TWO})

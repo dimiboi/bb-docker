@@ -78,7 +78,7 @@ The full suite proves that Claude's sandbox and the controller use the worker's 
   - `git ls-remote` of `octocat/Hello-World` exits 0.
   - `git push --dry-run` to that public repository gets GitHub's own 401 with "Invalid username or token". That proves the request reached GitHub, and the synthetic token cannot publish anything.
   - `gh repo view` in a checkout whose origin is an `https://github.com/` URL gets past repository discovery and reaches the GitHub API, which answers 401.
-- A new login and a redeploy change the controller's copy and reload the plugin. Sign-out and a redeploy remove the copy.
+- A new login and a redeploy change the controller's copy. The offline tests cover the plugin reload. Sign-out and a redeploy remove the copy.
 - After the recovery and again after the cold boot, `status` reports `match` and the controller's login file is unchanged. At the end the suite signs out, redeploys, and requires the controller's copy to be gone.
 - No synthetic login appears in deployment output or in the controller and worker logs.
 

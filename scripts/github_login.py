@@ -68,10 +68,21 @@ def login(worker):
     return "unknown", None
 
 
+# The shell prints ABSENT only when the file does not exist. Any other outcome is a failed read,
+# so a daemon error or a refused exec cannot pass for a missing file.
+ABSENT = "absent"
+READ = 'if test -e "$1"; then sha256sum "$1"; else echo ' + ABSENT + "; fi"
+
+
 def _controller_digest():
-    status, out, _ = run("docker", "exec", "-u", "node", CONTROLLER, "sha256sum", CONTROLLER_HOSTS)
+    """Return the SHA-256 of the controller's login file, or "missing" when it does not exist."""
+    status, out, _ = run("docker", "exec", "-u", "node", CONTROLLER, "sh", "-c", READ, "sh", CONTROLLER_HOSTS)
     words = out.decode(errors="replace").split()
-    return words[0] if not status and words and DIGEST.fullmatch(words[0]) else "missing"
+    if not status and words == [ABSENT]:
+        return "missing"
+    if not status and words and DIGEST.fullmatch(words[0]) and words[0] != "missing":
+        return words[0]
+    raise RuntimeError("Could not read the controller login file")
 
 
 def _reload_plugin():

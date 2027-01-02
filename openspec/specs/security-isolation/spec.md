@@ -92,7 +92,7 @@ The owner MUST sign in interactively on the worker and keep account data, keys, 
 - **THEN** the controller's persistent home SHALL hold that file, including every host and account in it, with owner-only file permissions
 - **AND** the operator MUST protect controller data backups as containing the GitHub login
 
-#### Scenario: Claude Code cannot mask the GitHub login file
+#### Scenario: The Claude policy leaves the GitHub login file readable
 
 - **WHEN** the managed Claude policy is reviewed
 - **THEN** it SHALL contain no rule that masks the login file and no permission that denies reading it, because either one stops `gh` and the Git credential helper from using the login
