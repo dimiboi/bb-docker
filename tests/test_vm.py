@@ -687,6 +687,16 @@ class GithubProbeTests(unittest.TestCase):
             with self.subTest(word=word, options=options):
                 self.assertEqual(self.probe(**options), word)
 
+    def test_a_hung_command_is_a_timeout_not_a_missing_fixture(self):
+        def hang(*args, **kwargs):
+            raise subprocess.TimeoutExpired(args[:1], 120)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, BB_THREAD_ID="thr_probe"), \
+                patch.object(claude_github, "EXPECTED", Path(directory) / "github-digest"), \
+                patch.object(claude_github.subprocess, "run", side_effect=hang):
+            claude_github.EXPECTED.write_text(self.DIGEST)
+            self.assertEqual(claude_github.main(), "timeout")
+        self.assertIn("timeout", claude_responder.GITHUB_FAILURES)
+
     def test_main_prints_only_a_reason_word_or_the_verified_marker(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, BB_THREAD_ID="thr_probe"), \
                 patch.object(claude_github, "EXPECTED", Path(directory) / "github-digest"), \

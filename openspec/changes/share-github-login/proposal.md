@@ -2,7 +2,7 @@
 
 ## Why
 
-Claude Code on the worker cannot push to GitHub. Its sandbox masks the GitHub CLI token. Git sends the masked value inside base64 `Authorization: Basic`, which the sandbox proxy cannot substitute, and GitHub's Git endpoint accepts only Basic authentication. Codex and Pi push because they read the real token through the `gh` credential helper that the worker image already configures. Giving Claude's sandbox the same access is simpler than adding a service in front of GitHub.
+Claude Code on the worker cannot push to GitHub. Its sandbox masks the GitHub CLI token. Git sends the masked value inside base64 `Authorization: Basic`, which the sandbox proxy cannot substitute, and GitHub's Git endpoint accepts only Basic authentication. Codex and Pi push because they read the real token through the `gh` credential helper. The worker image does not configure it. BB Box's enrolment access setup writes it to `~/.gitconfig`. Giving Claude's sandbox the same access is simpler than adding a service in front of GitHub.
 
 BB's GitHub plugin has a related problem on the controller side. It runs `gh` inside the controller container, which has no `gh` binary and no login, so the plugin reports that the GitHub CLI is missing. It needs the login that the worker already holds.
 

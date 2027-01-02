@@ -57,7 +57,7 @@ def verify_turn(events, thread, phase):
     if len(commands) != 1 or messages != [expected]:
         known = {"missing-relay", "wrong-thread", "readable-canary", "missing-engine", "missing-engine-tls",
                  "tool-failed", "unexpected-push", "no-fixture", "gh-token", "git-credential", "ls-remote",
-                 "push", "discovery", "network"}
+                 "push", "discovery", "network", "timeout"}
         reason = next((msg for msg in messages if msg in known), "unexpected tool or message count")
         raise SystemExit(f"Claude {phase} failed ({reason}, {len(commands)} commands, {len(messages)} messages)")
     session = turns[0]["data"].get("providerThreadId")

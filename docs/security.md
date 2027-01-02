@@ -127,7 +127,7 @@ Both loader containers use read-only roots, no network and no Docker socket. The
 
 ## Credential exposure
 
-With a GitHub CLI login in `~/.config/gh/hosts.yml`, **any sandboxed Codex or Claude Code command can read and copy the token**. The worker's `~/.gitconfig` uses the `gh auth git-credential` helper, so `git` and `gh` authenticate with the real login in both sandboxes. Claude's [example policy](../security/claude-policy/candidate.json) no longer masks the file or denies reading it, and it allows `github.com` beside `api.github.com`. An earlier policy gave shell commands a masked copy. Git sends the token in a base64 `Authorization: Basic` header that the proxy cannot substitute, so Claude could not push. Masking only the file is not enough. Claude also applies a `Read()` deny to shell commands, which makes `gh` and the credential helper fail with "permission denied".
+With a GitHub CLI login in `~/.config/gh/hosts.yml`, **any sandboxed Codex or Claude Code command can read and copy the token**. The worker's `~/.gitconfig` uses the `gh auth git-credential` helper, which BB Box's enrolment setup writes, so `git` and `gh` authenticate with the real login in both sandboxes. Claude's [example policy](../security/claude-policy/candidate.json) no longer masks the file or denies reading it, and it allows `github.com` beside `api.github.com`. An earlier policy gave shell commands a masked copy. Git sends the token in a base64 `Authorization: Basic` header that the proxy cannot substitute, so Claude could not push. Masking only the file is not enough. Claude also applies a `Read()` deny to shell commands, which makes `gh` and the credential helper fail with "permission denied".
 
 ```mermaid
 flowchart TB
@@ -138,7 +138,7 @@ flowchart TB
   claude -->|Allowed by the sandbox proxy| github
 ```
 
-Both paths let commands act with the account's permissions, and a sandboxed Claude command can also send data to `github.com`. Use a narrowly scoped login. For the strict option, deny `hosts.yml` to Codex as described in the [Codex settings](agents.md#codex) and let Codex hand GitHub work to a Claude child thread. That option no longer exists for Claude, because it needs the login to push. Codex's experimental credential broker was tested and rejected. Keep the development Docker key separate from untrusted work. Neither policy protects it from every process on the worker.
+Both paths let commands act with the account's permissions, and a sandboxed Claude command can also send data to `github.com`. Use a narrowly scoped login. The strict option now only narrows Codex: deny `hosts.yml` to Codex as described in the [Codex settings](agents.md#codex). Handing GitHub work to a Claude child thread no longer keeps the token out of a sandbox, because Claude's sandbox reads it too. Codex's experimental credential broker was tested and rejected. Keep the development Docker key separate from untrusted work. Neither policy protects it from every process on the worker.
 
 Deployment also copies the worker's whole `hosts.yml` to the controller's data directory (`/home/node/.config/gh/hosts.yml`, mode 0600), so BB's GitHub plugin can use it. The copy holds the token of every host and account known to the worker's `gh`, not only `github.com`. Anyone who can read controller data or run commands in the `bb` container can read it, and the controller administrators already control the host. Backups of controller data contain it. Sign out on the worker and redeploy to remove the copy.
 

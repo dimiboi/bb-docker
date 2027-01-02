@@ -78,6 +78,8 @@ def main():
     try:
         expected = EXPECTED.read_text().strip()
         failure = credential(expected) or remote() or push_and_discovery()
+    except subprocess.TimeoutExpired:
+        failure = "timeout"
     except (OSError, ValueError, subprocess.SubprocessError):
         failure = "no-fixture"
     return failure or "verified-" + thread

@@ -13,7 +13,7 @@ Remove the mask rule and the `Read(~/.config/gh/hosts.yml)` deny, and add `githu
 - With only the mask removed, Claude still applies the `Read()` deny to shell commands. `gh` and the credential helper fail with "permission denied".
 - With the mask and the deny removed and `github.com` allowed, `gh auth token` and `git credential fill` return the real token, `git ls-remote` works and `git push --dry-run` reaches GitHub and gets its own 401 "Invalid username or token". A host that is not allowed, such as `example.com`, is still blocked.
 
-The worker's `~/.gitconfig` already holds the `!gh auth git-credential` helper, so no Git configuration changes. Everything stays in the managed policy that the image already ships.
+The worker's `~/.gitconfig` holds the `!gh auth git-credential` helper because BB Box's enrolment access setup writes it (pinned bb-box 13c8c97, `src/core/in-box.ts`: it runs `gh auth setup-git` and falls back to `git config --global --add credential.https://github.com.helper '!gh auth git-credential'`). The worker image does not configure it, and no Git configuration changes here. Everything stays in the managed policy that the image already ships.
 
 ### Why the Git relay was dropped
 

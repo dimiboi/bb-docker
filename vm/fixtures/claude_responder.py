@@ -9,7 +9,7 @@ BLOCKED = re.compile(r"blocked-thr_[a-zA-Z0-9_-]+")
 VERIFIED = re.compile(r"verified-thr_[a-zA-Z0-9_-]+")
 PROBE_FAILURES = {"missing-relay", "wrong-thread", "readable-canary"}
 GITHUB_FAILURES = {"wrong-thread", "no-fixture", "gh-token", "git-credential", "ls-remote", "push",
-                   "discovery", "network"}
+                   "discovery", "network", "timeout"}
 PHASE_FAILURES = {"ordinary": {"missing-engine", "missing-engine-tls"}, "blocked": {"unexpected-push"},
                   "resumed": set(), "github": GITHUB_FAILURES}
 TOOL_COMMAND = "bb status --json | python3 -I /home/box/claude-check/claude_probe.py "

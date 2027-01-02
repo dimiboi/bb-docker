@@ -8,7 +8,7 @@ Give every agent on the worker, including Claude Code inside its sandbox, Git ac
 
 ### Requirement: Every agent uses the worker's GitHub CLI login for Git
 
-The worker's Git SHALL authenticate to `github.com` through the GitHub CLI credential helper. Every agent, including Claude Code in its managed sandbox, SHALL read the real login and reach `github.com`. The Claude policy SHALL NOT mask the login file or deny reading it, and SHALL allow `github.com` beside `api.github.com`. Hosts that the policy does not allow SHALL stay blocked.
+The worker's Git SHALL authenticate to `github.com` through the GitHub CLI credential helper. Every agent, including Claude Code in its managed sandbox, SHALL read the real login and reach `github.com`. The Claude policy SHALL NOT mask the login file or deny reading it, and SHALL allow `github.com` beside `api.github.com`. Other hosts stay limited by the existing sandbox allowlist (`allowedDomains`), which this change only extends with `github.com`.
 
 #### Scenario: Claude Code uses the login from its sandbox
 
@@ -22,15 +22,16 @@ The worker's Git SHALL authenticate to `github.com` through the GitHub CLI crede
 - **WHEN** a sandboxed Claude command runs `gh repo view` in a checkout whose origin is an `https://github.com/` URL
 - **THEN** `gh` SHALL get past repository discovery and reach the GitHub API
 
-#### Scenario: Another host is still blocked
+#### Scenario: Other hosts stay limited by the allowlist
 
-- **WHEN** a sandboxed Claude command connects to a host that the policy does not allow
-- **THEN** the sandbox SHALL deny the connection
+- **WHEN** the managed Claude policy is reviewed
+- **THEN** `allowedDomains` SHALL list only `github.com` and `api.github.com`, and the existing sandbox SHALL enforce it for every other host
+- **AND** the suite SHALL NOT probe an unlisted host, because the sandbox answers such a connection with a BB approval prompt that would hold the turn, so enforcement rests on the sandbox and on the manual evidence from the policy test
 
 #### Scenario: Codex and Pi
 
 - **WHEN** Codex or Pi fetches or pushes a GitHub remote
-- **THEN** it SHALL use the same login through the same helper, as before
+- **THEN** it SHALL keep using the same login through the same helper, which this change does not alter and its tests do not cover
 
 ### Requirement: The controller's GitHub CLI shares the owner's login
 

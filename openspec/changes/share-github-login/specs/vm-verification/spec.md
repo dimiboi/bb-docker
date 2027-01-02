@@ -22,6 +22,12 @@ The full suite SHALL check Claude Code's sandboxed GitHub access and the control
 - **WHEN** a sandboxed Claude command runs `gh repo view` in a checkout whose origin is an `https://github.com/` URL
 - **THEN** `gh` SHALL get past repository discovery and reach the GitHub API
 
+#### Scenario: The suite does not probe unlisted hosts
+
+- **WHEN** the suite checks Claude's sandbox
+- **THEN** it SHALL NOT connect to a host outside `allowedDomains`, because the sandbox answers that with a BB approval prompt that holds the turn
+- **AND** the limit on other hosts SHALL rest on the existing sandbox policy and the manual evidence
+
 #### Scenario: The controller shares the login
 
 - **WHEN** the suite deploys with the synthetic login
