@@ -18,4 +18,12 @@
 
 ## 4. Gates
 
-- [ ] 4.1 Run `just test`, `just lint`, `git diff --check origin/main..HEAD` and `openspec validate --all --strict`, and let CI run the Validate, `e2e` and `e2e-full` checks. Do not archive until the PR is approved.
+- [ ] 4.1 Run `just test`, `just lint`, `git diff --check origin/main..HEAD` and `openspec validate --all --strict`, and let CI run the Validate, `e2e` and `e2e-full` checks. The local gates passed and CI passed on `7ba9d83`. CI on the final pushed commit is still pending, so this stays open until it passes.
+
+## Verification evidence
+
+A manual test in a disposable Lima guest used real Claude Code 2.1.353 on a deployed worker with a synthetic token. With main's policy, the sandbox blocked `github.com` and `gh` and the Git helper returned a per-session placeholder. With the new policy, the digests of `gh auth token`, `git credential fill` and `hosts.yml` all equalled the synthetic token's digest. `git ls-remote` of a public repository exited 0. `git push --dry-run` reached GitHub, which answered with its own 401 "Invalid username or token". `gh api` reached GitHub and got its 401. An unlisted host stayed blocked. Removing only the mask left `gh` and the helper with "permission denied", so the `Read()` deny had to go as well. The guest was deleted and nothing was published.
+
+The offline suite passed with 306 tests and five skips, and lint, strict OpenSpec validation and the diff check passed. An independent review of `7ba9d83` passed with fixes, which are in `33e4872`: the blocked-host scenario now rests on the existing allowlist instead of a suite probe, the Codex and credential-helper wording was corrected, the strict option text in `docs/security.md` was fixed and a hung sandbox probe reports `timeout`.
+
+CI run 53220358336 on `7ba9d83` passed. Validate took 3m46s and 5m9s, `e2e` 10m21s and `e2e-full` 38m43s. The `e2e-full` log shows "GitHub plugin reports running: no detail", "Claude sandbox verified the worker's GitHub login, Git and gh discovery", "Shared GitHub login checks passed", "controller login: match" and the controller-login survival lines. `33e4872` has not run in CI yet.
