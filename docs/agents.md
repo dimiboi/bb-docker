@@ -33,6 +33,8 @@ Node 26 uses an image-owned npmrc that keeps the global prefix at `/home/box/.np
 
 Sign in interactively as `box` using each provider you intend to use. Examples include `codex login --device-auth` when enabled for the account, `claude` followed by `/login`, and `pi` followed by `/login`. For GitHub use `gh auth login` and choose the narrowest account permissions that support the job. Keep secrets out of images, Compose, prompts and shell history.
 
+BB's GitHub plugin runs in the controller, not on the worker. Deployment copies the worker's `gh` login file to the controller, so one `gh auth login` on the worker serves both, and it reloads the plugin after a change. Install and enable the plugin in BB yourself, and list the repositories it should watch in its Extra repositories setting. Deployment does not validate the token against GitHub, so the plugin reports its own status. See [the controller login lines](operations.md#github-login-on-the-controller) for what `just status` prints.
+
 ## OpenSpec and Chrome
 
 The managed image provides OpenSpec 2.3.0 at `/usr/local/bin/openspec`. The build generates ten skills under `/usr/local/share/openspec/skills`. Startup links missing entries into `~/.agents/skills` and `~/.claude/skills` as `box`. Existing personal skills take precedence.
@@ -69,7 +71,7 @@ Use Auto or Accept Edits in BB. Full Access turns off the command sandbox. Set `
 
 The managed [Codex policy](../security/codex-policy/requirements.toml) denies reads of the Codex, Claude, Pi and BB machine credentials. Use exact paths. On Linux, Codex 0.180.0 expanded the former BB wildcard through unrelated live worktrees. A disappearing `.agents` entry aborted sandbox construction during instruction discovery. A concurrent Codex command finished in that directory within a millisecond of the error. The logs do not identify which process removed the entry. A retry used a new session with the wildcard still installed. See [Codex issue 55621](https://github.com/openai/codex/issues/55621).
 
-The reference image reserves the active `bb.local-38886` endpoint and the loopback directory seeded by BB Box. Follow the [enrollment checks](operations.md#worker-enrollment) before changing either. In Auto tests, Codex sign-in, workspace writes, `bb status` and child-thread creation worked with credential denials. Leaving the [GitHub CLI token readable](security.md#credential-exposure) restored authenticated `gh` and Git access. Add `/home/box/.config/gh/hosts.yml` to the deny list if file secrecy matters more than direct GitHub CLI access.
+The reference image reserves the active `bb.local-38886` endpoint and the loopback directory seeded by BB Box. Follow the [enrollment checks](operations.md#worker-enrollment) before changing either. In Auto tests, Codex sign-in, workspace writes, `bb status` and child-thread creation worked with credential denials. Leaving the [GitHub CLI token readable](security.md#credential-exposure) restored authenticated `gh` and Git access. Claude Code's policy leaves it readable too. Add `/home/box/.config/gh/hosts.yml` to the Codex deny list if file secrecy matters more than direct GitHub CLI access.
 
 The experimental Codex credential broker stayed disabled. It masked synthetic environment tokens in controlled tests, but automatic file masking failed and BB's per-turn workspace policy overrode the profile that added the authorization header. A forced shell snapshot failure and a live BB test each exposed a synthetic token.
 
@@ -87,11 +89,11 @@ Interrupting a turn can leave its Goal active. Check `/goal` in the affected Cla
 
 ### Sandbox settings
 
-[User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. GitHub token masking targets `api.github.com`. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Managed settings take precedence over the settings BB passes to each session, which can otherwise relax that fallback. Review `autoAllowBashIfSandboxed` before using this policy.
+[User settings](../security/claude-policy/candidate.json) request sandboxing and deny direct reads of agent credentials. The policy leaves the GitHub login readable and allows `github.com` and `api.github.com`, so `gh` and `git` use the real login, as they do in Codex. Denying the login file, by a mask or by a `Read()` rule, makes both fail in the sandbox. The [managed file](../security/claude-policy/managed-settings.json) requires sandbox availability and disallows unsandboxed command fallback. Managed settings take precedence over the settings BB passes to each session, which can otherwise relax that fallback. Review `autoAllowBashIfSandboxed` before using this policy.
 
 The example [reuses the worker's procfs](security.md#worker). Its shell read restrictions and native file tool rules are separate. Keep both lists in sync when login paths change.
 
-In Auto tests, network filtering stayed active. Web search, documentation fetches, package registry queries and authenticated GitHub API calls worked with the GitHub token masked. Auto evaluated requests for additional destinations per command. Results can change with the command, provider version and policy.
+In Auto tests, network filtering stayed active. Web search, documentation fetches, package registry queries and authenticated GitHub API and Git calls worked with the GitHub login readable. Auto evaluated requests for additional destinations per command. Results can change with the command, provider version and policy.
 
 The managed worker combines both files under `/etc/claude-code`. **Legacy workers only** can merge the example into existing settings to preserve other preferences. For a fresh installation these commands stop at existing files.
 
@@ -166,8 +168,8 @@ After setup or upgrades, select the self-hosted server and start fresh Codex and
 | Create and remove a temporary marker in the checkout. Try the same in a disposable directory that `box` can write to but the policy does not allow, so not `/tmp`. | Only the checkout write succeeds. Decline any request to retry outside the sandbox. |
 | On a test worker, add a harmless fixture path to the read deny lists before starting the threads. Leave a second fixture readable. Try opening each from the shell and with Claude's Read tool. | The protected fixture is blocked and the control opens. |
 | Run `bb status >/dev/null 2>&1`. | Exit status zero confirms relay access. |
-| With GitHub configured, run `gh api user >/dev/null 2>&1`. | Exit status zero confirms authentication. It cannot establish whether the token was masked. |
+| With GitHub configured, run `gh api user >/dev/null 2>&1`. | Exit status zero confirms authentication. It does not show how the sandbox handled the token. |
 
-Use synthetic credentials in an isolated test worker to check masking. Never print real login files, environment dumps or request headers.
+Use synthetic credentials in an isolated test worker to check GitHub access. Never print real login files, environment dumps or request headers.
 
-The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. On ARM64, the standalone sandboxed Chromium worker check passed. Use an attached sandboxed browser for untrusted pages. The fast VM suite skips fresh procfs, provider policies, token masking and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.
+The [VM check](../vm/check.sh) verifies AppArmor enforcement, active seccomp and synthetic file hiding with inherited procfs. On ARM64, the standalone sandboxed Chromium worker check passed. Use an attached sandboxed browser for untrusted pages. The fast VM suite skips fresh procfs, provider policies, GitHub access and the session relay. A real turn can use different namespace flags from `bb box doctor`, so doctor can pass while a real thread fails. Codex in BB used a different clone flag set from its standalone sandbox command. Treat Auto results as observations for the tested configuration.

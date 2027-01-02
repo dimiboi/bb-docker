@@ -33,7 +33,8 @@ jobs:
             dir --redact /src
       - name: Build all images without starting services
         run: |
-          docker build .
+          docker build -t bb-local/controller-check:ci .
+          sh tests/controller-image.sh bb-local/controller-check:ci
           docker build -t bb-local/security:v1 security/loader
           cd engine
           python3 generate.py

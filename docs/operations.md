@@ -81,6 +81,21 @@ Run `docker exec bb bb box install-id --json` and compare the live ID to the wor
 3. Match the live app URL and resource limits in the host env files. For an existing engine, create `config/engine.env` and carry over its effective extra blocked IPv4 ranges. Include an explicit `EXTRA_BLOCKED_CIDRS=` if there are none. Preserve required sign-in and the existing worker identity. If auto-detection is ambiguous, set `BB_BOX_ID` in `config/bb.env` to the intended worker’s Docker label.
 4. With the existing stack healthy, run `just plan`. Resolve differences in mounts, profiles, firewall rules or settings before deploying. The first SSH deployment can rebuild and recreate services so they use the release tree. Keep the original deployment copy until you have verified the adopted installation. The existing installation becomes the starting state, with no previous release on first adoption. Review [worker management](#worker-management) and [BB Box source and home checks](#existing-bb-box-source) before opting in.
 
+## GitHub login on the controller
+
+BB's GitHub plugin runs `gh` inside the controller, so the controller image includes a pinned GitHub CLI and deployment copies the worker's `gh` login file to it. To sign in for the first time or to rotate the token, run `gh auth login` on the worker, then redeploy. Deployment reads the token with `gh auth token` as `box`, copies `~/.config/gh/hosts.yml` byte for byte to the controller's `/home/node/.config/gh/hosts.yml` (mode 0600) through a helper that replaces the file atomically, and never prints it. Nothing contacts GitHub.
+
+`just plan` and `just status` compare the controller's copy with the worker's login without changing anything, and print one of these lines:
+
+| Line | Meaning |
+| --- | --- |
+| `controller login: match` | The controller's copy is identical to the worker's. |
+| `controller login: missing login` | The worker has no login and the controller has no copy. |
+| `controller login: differs from the worker login. Redeploy to refresh it` | The copy is missing or stale. This is a report. Neither command fails for it. |
+| `controller login: unknown. The worker login or the controller could not be read, so the controller login stays` | The worker or `bb` is stopped, or its login file or `gh` could not be read. Nothing changed and the deployment still finishes. |
+
+A redeploy writes the copy after the new controller answers and reloads the GitHub plugin if it is installed. It removes the copy only when `gh` on the worker reports that it is signed out. If the reload fails, deployment prints `Warning: could not reload the GitHub plugin` and continues. Reload the plugin in BB to probe the login again.
+
 ## Update and recover
 
 ### Reviewed controller upgrade

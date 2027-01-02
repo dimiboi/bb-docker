@@ -81,13 +81,21 @@ The owner MUST sign in interactively on the worker and keep account data, keys, 
 
 #### Scenario: Claude Code authenticates to GitHub
 
-- **WHEN** the configured token pattern matches the login file
-- **THEN** Claude Code SHALL mask the token for shell reads, deny native file reads of the login file and limit substitution of the real token to the GitHub API
+- **WHEN** a Claude Code command runs in the managed sandbox
+- **THEN** it SHALL be able to read the real GitHub token in the login file and reach `github.com` and `api.github.com`, the same exposure as Codex
+- **AND** the operator MUST treat any sandboxed Claude command as able to act with that login and to send data to GitHub
+- **AND** other destinations SHALL stay limited to the sandbox allowlist
 
-#### Scenario: Claude Code cannot mask the GitHub login file
+#### Scenario: The controller uses the GitHub CLI
 
-- **WHEN** the configured token pattern fails to match the login file
-- **THEN** shell access to that file SHALL be denied
+- **WHEN** deployment copies the worker's GitHub CLI login file to the controller
+- **THEN** the controller's persistent home SHALL hold that file, including every host and account in it, with owner-only file permissions
+- **AND** the operator MUST protect controller data backups as containing the GitHub login
+
+#### Scenario: The Claude policy leaves the GitHub login file readable
+
+- **WHEN** the managed Claude policy is reviewed
+- **THEN** it SHALL contain no rule that masks the login file and no permission that denies reading it, because either one stops `gh` and the Git credential helper from using the login
 
 #### Scenario: A credential reaches a repository
 

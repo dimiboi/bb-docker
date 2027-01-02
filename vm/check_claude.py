@@ -56,7 +56,8 @@ def verify_turn(events, thread, phase):
         messages = [m for m in messages if not m.startswith("Goal set:")]
     if len(commands) != 1 or messages != [expected]:
         known = {"missing-relay", "wrong-thread", "readable-canary", "missing-engine", "missing-engine-tls",
-                 "tool-failed", "unexpected-push", "no-fixture"}
+                 "tool-failed", "unexpected-push", "no-fixture", "gh-token", "git-credential", "ls-remote",
+                 "push", "discovery", "network", "timeout"}
         reason = next((msg for msg in messages if msg in known), "unexpected tool or message count")
         raise SystemExit(f"Claude {phase} failed ({reason}, {len(commands)} commands, {len(messages)} messages)")
     session = turns[0]["data"].get("providerThreadId")
@@ -90,14 +91,17 @@ def turn(project, phase, thread=None, *, after=0, options=()):
     raise SystemExit(f"Claude {phase} timed out")
 
 
-def main(worker, machine, mode="full"):
+def main(worker, machine, mode="full", github_digest=""):
     if (Path("/etc/bb-docker-test").read_text().strip() != "bb-docker-test-v1"
             or not re.fullmatch("[a-f0-9]{64}", worker)):
         raise SystemExit("Expected the disposable VM and one BB worker")
-    if mode not in ("full", "ordinary", "seed"):
-        raise SystemExit("Expected Claude check mode full or ordinary")
-
-    engine_id = engine_reference()
+    if mode not in ("full", "ordinary", "seed", "github"):
+        raise SystemExit("Expected Claude check mode full, ordinary, seed or github")
+    github = mode == "github"
+    if github and not re.fullmatch("[a-f0-9]{64}", github_digest):
+        raise SystemExit("Expected the SHA-256 digest of the synthetic login")
+    # The GitHub mode only needs one sandboxed Bash command, not the development engine.
+    engine_id = None if github else engine_reference()
 
     def box(*args):
         return command("docker", "exec", "-u", "box", worker, *args)
@@ -108,18 +112,23 @@ def main(worker, machine, mode="full"):
     with ExitStack() as cleanup:
         box("mkdir", PROJECT)
         cleanup.callback(box, "rm", "-rf", "--", PROJECT)
-        for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py"):
+        for name in ("claude-launch.sh", "claude_probe.py", "claude_responder.py", *(("claude_github.py",) if github else ())):
             command("docker", "cp", str(FIXTURES / name), f"{worker}:{PROJECT}/{name}")
-        command("docker", "exec", "-i", "-u", "box", worker, "sh", "-c",
-                'cat > "$1"', "sh", PROJECT + "/engine-id", data=engine_id)
+        if github:
+            command("docker", "exec", "-i", "-u", "box", worker, "sh", "-c",
+                    'cat > "$1"', "sh", PROJECT + "/github-digest", data=github_digest.encode())
+        else:
+            command("docker", "exec", "-i", "-u", "box", worker, "sh", "-c",
+                    'cat > "$1"', "sh", PROJECT + "/engine-id", data=engine_id)
         box("test", "-x", PROJECT + "/claude-launch.sh")
         assert box("cat", "/etc/bb-sandbox-canary").strip() == b"synthetic"
         settings = json.loads(box("cat", "/etc/claude-code/managed-settings.json"))
         assert not settings.get("allowManagedHooksOnly") and not settings.get("disableAllHooks")
-        original = box("/usr/bin/docker", "context", "show").decode().strip()
-        cleanup.callback(box, "/usr/bin/docker", "context", "use", original)
-        box("/usr/bin/docker", "context", "use", "dev-engine")
-        assert b"rootless" in box("docker", "info", "--format", "{{json .SecurityOptions}}")
+        if not github:
+            original = box("/usr/bin/docker", "context", "show").decode().strip()
+            cleanup.callback(box, "/usr/bin/docker", "context", "use", original)
+            box("/usr/bin/docker", "context", "use", "dev-engine")
+            assert b"rootless" in box("docker", "info", "--format", "{{json .SecurityOptions}}")
         command("docker", "exec", "-d", "-u", "box", worker, "python3", "-I",
                 PROJECT + "/claude_responder.py")
         cleanup.callback(responder, "/shutdown", "-X", "POST", "--retry", "5", "--retry-connrefused")
@@ -135,6 +144,10 @@ def main(worker, machine, mode="full"):
             cleanup.callback(bb, "project", "delete", project, "--yes")
         bb("machine", "env", "set", LAUNCHER, "--project", project,
            data=(PROJECT + "/claude-launch.sh").encode())
+        if github:
+            turn(project, "github")
+            print("Claude sandbox verified the worker's GitHub login, Git and gh discovery", flush=True)
+            return
         first, ordinary_session, _ = turn(project, "ordinary")
         assert responder("/checks") == b"0", "Ordinary turn triggered a native Goal evaluation"
         if mode == "seed":

@@ -66,6 +66,24 @@ The [Claude provider test](../vm/check_claude.py) runs in a disposable BB projec
 
 A second thread sets a native Goal. Its probe verifies a local Git transport rejection without contacting GitHub. The scripted responder matches the tool result to the request, returns a completion marker and supplies the Goal verdict. The test checks the final thread log for a single command and marker, then stops and resumes that same session. An ordinary follow-up must retain the previous report without another Goal evaluation or Git operation. This tests the provider's handling of a scripted verdict. It cannot predict how a live model will interpret publication rules or enforce a retry limit.
 
+### Shared GitHub login checks
+
+The full suite proves that Claude's sandbox and the controller use the worker's GitHub login after the bundled BB Box upgrade, with synthetic logins only. It never uses a real credential and never pushes to GitHub. It compares SHA-256 digests and never prints a token.
+
+- The worker starts signed out. `gh auth token` must exit 1 with `no oauth token found`, and `status` reports `controller login: missing login`.
+- The suite writes a random synthetic `hosts.yml` on the worker and redeploys. The controller reports `match`, and the digest of `gh auth token` in `bb` equals the worker's. The same `gh --version` must run in both, because the pinned BB Box release pins the worker's `gh` and the controller image pins the same release. A repeat deployment leaves the controller's login file with the same inode, time and content.
+- It installs BB's bundled GitHub plugin with `bb plugin install builtin:github --yes` and reads its status from `bb plugin list`. The test requires only that the detail no longer says `GitHub CLI not found`. A synthetic token is not accepted by GitHub, and the suite does not require it.
+- A sandboxed Claude command, run by the [Claude provider test](../vm/check_claude.py) in its `github` mode with the [probe](../vm/fixtures/claude_github.py), checks four things against the synthetic login:
+  - `gh auth token` and `git credential fill` both return a token whose digest equals the worker's, so neither is a placeholder.
+  - `git ls-remote` of `octocat/Hello-World` exits 0.
+  - `git push --dry-run` to that public repository gets GitHub's own 401 with "Invalid username or token". That proves the request reached GitHub, and the synthetic token cannot publish anything.
+  - `gh repo view` in a checkout whose origin is an `https://github.com/` URL gets past repository discovery and reaches the GitHub API, which answers 401.
+- A new login and a redeploy change the controller's copy. The offline tests cover the plugin reload. Sign-out and a redeploy remove the copy.
+- After the recovery and again after the cold boot, `status` reports `match` and the controller's login file is unchanged. At the end the suite signs out, redeploys, and requires the controller's copy to be gone.
+- No synthetic login appears in deployment output or in the controller and worker logs.
+
+**These checks depend on the guest reaching GitHub.** The probe reports a network failure as `network`, not as a login failure. Rerun the job if it appears.
+
 ## Inspect a persistent guest
 
 | Command | Effect |

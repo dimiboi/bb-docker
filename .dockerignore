@@ -9,3 +9,5 @@
 !controller/bb-box.json
 !controller/bundle.sh
 !scripts/box_pin.py
+!controller/install-gh.sh
+!controller/write-gh-hosts

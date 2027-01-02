@@ -114,10 +114,15 @@ class ClaudeGoalTests(unittest.TestCase):
         path = Path(__file__).resolve().parents[1] / "security/claude-policy/candidate.json"
         sandbox = json.loads(path.read_text())["sandbox"]
         self.assertEqual(sandbox["network"]["tlsTerminate"]["excludeDomains"], ["bb-engine"])
-        self.assertEqual(sandbox["network"]["allowedDomains"], ["api.github.com"])
-        rule, = sandbox["credentials"]["files"]
-        self.assertEqual(rule["mode"], "mask")
-        self.assertEqual(rule["injectHosts"], ["api.github.com"])
+        self.assertEqual(sandbox["network"]["allowedDomains"], ["github.com", "api.github.com"])
+
+    def test_the_github_login_is_readable_so_gh_and_the_git_helper_work(self):
+        path = Path(__file__).resolve().parents[1] / "security/claude-policy"
+        for name in ("managed-settings.json", "candidate.json"):
+            policy = json.loads((path / name).read_text())
+            self.assertNotIn("credentials", policy.get("sandbox", {}), name)
+            every_rule = json.dumps(policy)
+            self.assertNotIn(".config/gh", every_rule, name)
 
     def test_native_goals_remain_available(self):
         path = Path(__file__).resolve().parents[1] / "security/claude-policy"
